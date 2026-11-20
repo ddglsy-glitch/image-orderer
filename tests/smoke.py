@@ -1,0 +1,297 @@
+"""Test installation, native Shell drops and CLI handoff with synthetic files on Windows."""
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+from pathlib import Path
+
+from openpyxl import Workbook
+from PIL import Image
+
+from probe_desktop import run_isolated
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+INSTALL = "安装图序.cmd"
+LAUNCH = "启动图序.cmd"
+CLI = "图序CLI.cmd"
+HOST_FILES = (
+    "ImageOrderer.exe", "Microsoft.Web.WebView2.Core.dll",
+    "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll",
+)
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_entry(project, name, *args, expect=0):
+    cmd = str(Path(os.environ["WINDIR"]) / "System32/cmd.exe")
+    inner = subprocess.list2cmdline([str(project / name), *map(str, args)])
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"}}
+    completed = subprocess.run(
+        f'"{cmd}" /d /s /c "{inner}"', executable=cmd, cwd=project.parent,
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+        errors="replace", env=env, timeout=150,
+    )
+    if expect is None:
+        check(completed.returncode != 0, f"{name} should fail when its prerequisite is missing")
+    else:
+        check(completed.returncode == expect, f"{name} returned {completed.returncode}\n"
+              f"{completed.stdout}\n{completed.stderr}")
+    return completed
+
+
+def cli(project, *args):
+    return json.loads(run_entry(project, CLI, *args).stdout)
+
+
+def clean_copy(destination):
+    copy_ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "runtime", ".local", ".venv")
+    for name in ("app", "host", "tests"):
+        shutil.copytree(PROJECT / name, destination / name, ignore=copy_ignore)
+    for name in (INSTALL, LAUNCH, CLI, "setup.ps1", "start.ps1", "requirements.txt"):
+        shutil.copy2(PROJECT / name, destination / name)
+
+
+def install_twice(project):
+    missing = run_entry(project, INSTALL, "-PythonPath", project / "missing Python.exe",
+                        "-NonInteractive", expect=None)
+    check("CPython" in missing.stdout + missing.stderr or "Python" in missing.stdout + missing.stderr,
+          "Setup should explain the missing Python dependency")
+    check(not (project / ".venv").exists(), "Missing prerequisite should not create a partial environment")
+    run_entry(project, INSTALL, "-NonInteractive")
+    venv = project / ".venv"
+    host = project / ".local/runtime/host"
+    check((venv / "Scripts/python.exe").is_file(), "Setup did not create project-local Python")
+    check(all((host / name).is_file() for name in HOST_FILES), "Setup did not create the WebView2 host")
+    first = sha256(host / "ImageOrderer.exe")
+    run_entry(project, INSTALL, "-NonInteractive")
+    check(sha256(host / "ImageOrderer.exe") == first, "Repeating setup should reuse the built host")
+    print("PASS missing-Python check, clean installation and repeat installation", flush=True)
+
+
+def fixture(base):
+    original, extra = base / "ME1 合成商品图", base / "ME1 补图"
+    original.mkdir()
+    extra.mkdir()
+    samples = {
+        original / "Blue-1.jpg": (20, 40, 160),
+        original / "Red-1.jpg": (120, 20, 40),
+        original / "Red-2.jpg": (210, 60, 30),
+        extra / "Green-1.jpg": (20, 180, 70),
+    }
+    for path, color in samples.items():
+        Image.new("RGB", (28, 22), color).save(path)
+    report = base / "合成商品报告.xlsx"
+    sheet = Workbook()
+    sheet.active.append(["seller-sku", "asin1"])
+    for pair in [
+        ("ME1-Red-S", "B012345678"), ("ME1-Red-M", "B087654321"),
+        ("ME1-Blue-S", "B012345679"), ("ME1-Green-S", "B012345670"),
+    ]:
+        sheet.active.append(pair)
+    sheet.save(report)
+    hashes = {
+        "B012345679.MAIN.jpg": sha256(original / "Blue-1.jpg"),
+        "B012345670.MAIN.jpg": sha256(extra / "Green-1.jpg"),
+    }
+    for asin in ("B012345678", "B087654321"):
+        hashes[f"{asin}.MAIN.jpg"] = sha256(original / "Red-2.jpg")
+        hashes[f"{asin}.PT01.jpg"] = sha256(original / "Red-1.jpg")
+    return original, extra, report, hashes
+
+
+def drop_scenarios(original, extra, report):
+    idle = "typeof mayReceiveDrop==='function' && mayReceiveDrop()"
+    ready = "!nativeDrop.busy && S.files.length===5 && S.files.filter(f=>f.position===null).length===2"
+    return [
+        {"label": "WEBVIEW_IMPORT_SYNTHETIC_XLSX", "paths": [],
+         "before": idle + " && !S.session && Object.keys(S.catalog.products).length===0",
+         "after": "!S.session",
+         "advance": "$('report-button').click(); $('report-path').value="
+                    + json.dumps(str(report)) + "; $('report-preview').click();",
+         "done": "!$('report-apply').disabled",
+         "next": "$('report-apply').click()"},
+        {"label": "SHELL_FOLDER_TO_DRAFT", "paths": [str(original)],
+         "before": idle + " && !S.session && !!S.catalog.products.ME1",
+         "after": "S.files.length===3 && S.session.product==='ME1' && S.files.every(f=>f.position!==null)"},
+        {"label": "SHELL_REPEAT_DOES_NOT_DUPLICATE", "paths": [str(original)],
+         "before": idle + " && S.files.length===3",
+         "after": "S.files.length===3 && $('notice').textContent.includes('没有新图片')",
+         "add_fixture": [str(original / "Red-1.jpg"), str(original / "Red-99.jpg")]},
+        {"label": "SHELL_FOLDER_ADDS_NEW_IMAGE", "paths": [str(original)],
+         "before": idle + " && S.files.length===3",
+         "after": "S.files.length===4 && S.files.filter(f=>f.position===null).length===1 && !nativeDrop.busy"},
+        {"label": "SHELL_SUPPLEMENT_PREVIEW_AND_CONFIRM", "paths": [str(extra)],
+         "before": idle + " && S.files.length===4",
+         "after": "document.getElementById('drop-dialog').open", "advance": "$('drop-apply').click()",
+         "done": ready},
+        {"label": "WEBVIEW_SAVE_REORDERED_DRAFT_AND_END", "paths": [],
+         "before": ready,
+         "after": ready,
+         "advance": """change(()=>{const rows=M.clone(S.files);
+            const named=Object.fromEntries(rows.map(f=>[f.source_path.split(/[\\\\/]/).pop(),f]));
+            named['Red-1.jpg'].position=2;
+            named['Red-2.jpg'].position=1;
+            named['Green-1.jpg'].position=1;
+            return rows;}); $('end-session').click();""",
+         "done": "!S.session && !nativeDrop.busy && $('notice').textContent.includes('本次已保存')"},
+    ]
+
+
+def native_probe(project, work, origin, token, scenarios):
+    scenario = work / "scenarios.json"
+    scenario.write_text(json.dumps(scenarios, ensure_ascii=False), encoding="utf-8")
+    bin_dir = work / "probe"
+    bin_dir.mkdir()
+    built = project / ".local/runtime/host"
+    for member in HOST_FILES:
+        shutil.copy2(built / member, bin_dir / member)
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    references = [
+        *HOST_FILES[:3], "System.Windows.Forms.dll", "System.Drawing.dll",
+        "Microsoft.CSharp.dll", "System.Web.Extensions.dll",
+    ]
+    executable = bin_dir / "NativeDropProbe.exe"
+    subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64", "/out:" + executable.name,
+                    *("/reference:" + name for name in references), str(project / "tests/NativeDropProbe.cs")],
+                   check=True, cwd=bin_dir, creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
+    output = work / "probe.txt"
+    result = run_isolated([str(executable), f"http://{origin}/?key={token}", str(work / "profile"),
+                           str(scenario), "ole", str(output)], bin_dir)
+    log = output.read_text(encoding="utf-8-sig") if output.exists() else ""
+    print(log.rstrip(), flush=True)
+    check(result == 0 and log.count(" PASS") == len(scenarios), "Native Shell probe did not finish all scenarios")
+
+
+def verify_zip(task, expected, output):
+    check(task["status"] == "packaged" and task["image_count"] == len(expected),
+          "CLI did not package the expected number of images")
+    found = {}
+    for file in task["zip_files"]:
+        path = Path(file).resolve()
+        check(path.is_relative_to(output), "ZIP was written outside the test output directory")
+        with zipfile.ZipFile(path) as archive:
+            check(archive.testzip() is None, "ZIP CRC check failed")
+            for name in archive.namelist():
+                check(name not in found, f"Duplicate ZIP member: {name}")
+                found[name] = hashlib.sha256(archive.read(name)).hexdigest()
+    check(found == expected, f"ZIP names or SHA-256 values differ: {found}")
+
+
+def run_workflow(project):
+    workspace = (project / ".local/workspace").resolve()
+    runtime = project / ".local/runtime/server.json"
+    check(not runtime.exists(), "Smoke test requires a fresh local server")
+    check(not workspace.exists() or not any(workspace.iterdir()), "Smoke test requires an empty workspace")
+    work = Path(tempfile.mkdtemp(prefix="合成验收 ", dir=project / ".local"))
+    original, extra, report, expected = fixture(work)
+    output = (work / "输出 ZIP").resolve()
+    output.mkdir()
+    run_entry(project, LAUNCH, "--no-browser")
+    server = json.loads(runtime.read_text(encoding="utf-8"))
+    check(Path(server["workspace"]).resolve() == workspace, "Launcher selected a different workspace")
+    origin = f"127.0.0.1:{server['port']}"
+    connection = http.client.HTTPConnection("127.0.0.1", server["port"], timeout=5)
+    try:
+        run_entry(project, LAUNCH, "--no-browser")
+        check(json.loads(runtime.read_text(encoding="utf-8")) == server, "Repeated launcher should reuse its own service")
+        native_probe(project, work, origin, server["token"], drop_scenarios(original, extra, report))
+    except Exception:
+        service_log = runtime.with_name("server.log")
+        if service_log.exists():
+            print(service_log.read_text(encoding="utf-8", errors="replace")
+                  .replace(server["token"], "<local token>")[-4000:], flush=True)
+        raise
+    finally:
+        try:
+            connection.request("POST", "/api/exit", body=b"{}", headers={
+                "Origin": "http://" + origin, "Content-Type": "application/json",
+                "X-Glassbox-Token": server["token"],
+            })
+            response = connection.getresponse()
+            response.read()
+            check(response.status == 200, "Could not stop the synthetic workspace's service")
+        finally:
+            connection.close()
+        for _ in range(40):
+            if not runtime.exists():
+                break
+            time.sleep(0.1)
+        check(not runtime.exists(), "Synthetic workspace's service did not stop")
+
+    status = cli(project, "status")
+    check(status["catalog"]["version"] and "ME1" in status["catalog"]["products"], "CLI could not read the GUI report")
+    sessions = [row for row in status["recent_sessions"] if Path(row["root"]).resolve() == original.resolve()]
+    check(len(sessions) == 1, "CLI could not read exactly one draft from the desktop")
+    sid = sessions[0]["session_id"]
+    draft = cli(project, "export", "--session", sid, "--output", work / "桌面草稿.json")
+    check(draft["catalog_version"] == status["catalog"]["version"], "Draft report version differs from the imported report")
+    preview = cli(project, "preview", "--session", sid, "--action", "package", "--output-root", output)
+    check(preview["output_count"] == len(expected), "Unexpected number of ZIP members in CLI preview")
+    saved_hashes = {Path(row["source_path"]): row["sha256"] for row in draft["files"]}
+    check(all(sha256(path) == checksum for path, checksum in saved_hashes.items()),
+          "Read-only CLI preview modified the saved draft's files")
+    task = cli(project, "run", "--session", sid, "--action", "package", "--output-root", output)
+    verify_zip(task, expected, output)
+    check(sha256(extra / "Green-1.jpg") == expected["B012345670.MAIN.jpg"], "External source was modified")
+    restored = cli(project, "undo", "--task", task["task_id"])
+    restored_by_id = {row["id"]: row for row in restored["files"]}
+    for row in draft["files"]:
+        path = Path(restored_by_id[row["id"]]["source_path"]).resolve()
+        old = Path(row["source_path"]).resolve()
+        check(path.name == old.name and sha256(path) == row["sha256"], "Undo did not restore name and bytes")
+        if row["position"] is not None:
+            check(path == old, "A selected image was not restored at its original path")
+        else:
+            archive = Path(preview["archive_root"]).resolve().parent
+            check(path.is_relative_to(archive), "The unselected image should stay in the archive after filename undo")
+    verify_zip(task, expected, output)
+    print(f"PASS CLI read the GUI draft, previewed, verified {len(expected)} ZIP names and SHA-256 values, and undid file renaming")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepared", action="store_true",
+                      help="run only the workflow in this already-initialized empty test copy")
+    mode.add_argument("--demo", action="store_true", help="create a local synthetic report and photos for manual use")
+    args = parser.parse_args()
+    if args.demo:
+        directory = PROJECT / ".local"
+        directory.mkdir(exist_ok=True)
+        sample = Path(tempfile.mkdtemp(prefix="图序样例 ", dir=directory))
+        original, extra, report, _ = fixture(sample)
+        print(f"商品报告 {report}\n拖入主图文件夹 {original}\n可选补图文件夹 {extra}")
+        return
+    if args.prepared:
+        run_workflow(PROJECT)
+        return
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    with tempfile.TemporaryDirectory(prefix="ImageOrderer-Smoke-", dir=temp_root) as folder:
+        scratch = Path(folder).resolve()
+        check(scratch.parent == temp_root and scratch.name.startswith("ImageOrderer-Smoke-"),
+              "Unexpected temporary directory")
+        destination = scratch / "图序 独立验收"
+        destination.mkdir()
+        clean_copy(destination)
+        install_twice(destination)
+        run_workflow(destination)
+
+
+if __name__ == "__main__":
+    main()

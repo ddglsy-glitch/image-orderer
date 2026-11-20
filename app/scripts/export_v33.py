@@ -1,0 +1,265 @@
+"""Read-only ASIN output from explicit color/slot selections, including registered backups."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import threading
+import uuid
+import zipfile
+from pathlib import Path
+
+import image_zip
+import scope_v32 as scopes
+from image_zip import color_key, load_json, require, sha256
+from pipeline_v32 import copy_verified
+from preparation_v33 import remove_owned_tree
+from rename_files import durable_json, valid_name
+from session_v3 import check_file, now, path_key, position, slot
+
+
+class SlotExport:
+    def __init__(self, pipeline):
+        self.pipeline, self.sessions = pipeline, pipeline.sessions
+
+    def selection(self, state, colors=None, slots=None):
+        known = {}
+        for row in state['files']:
+            if row['color']:
+                known.setdefault(color_key(row['color']), set()).add(row['color'])
+        requested = list(dict.fromkeys(row['color'] for row in state['files'] if row['color'])) if colors is None else colors
+        require(isinstance(requested, list) and requested, '请选择至少一个有图片的颜色')
+        chosen = []
+        for color in requested:
+            require(isinstance(color, str) and color_key(color) in known and len(known[color_key(color)]) == 1,
+                    '找不到唯一的有图颜色：' + str(color))
+            label = next(iter(known[color_key(color)]))
+            require(label not in chosen, '所选颜色重复')
+            chosen.append(label)
+        values = ['MAIN'] if slots is None else slots
+        require(isinstance(values, list) and values, '请选择至少一个位置')
+        numbers = [position(value) for value in values]
+        require(len(set(numbers)) == len(numbers), '位置重复')
+        values = [slot(n) for n in sorted(numbers)]
+        rows = [row for row in state['files'] if row['color'] in chosen and row['position'] in numbers]
+        require(rows, '所选颜色和位置都没有图片，无法生成')
+        missing = [{'color': color, 'slots': [value for value in values if not any(
+            row['color'] == color and row['position'] == position(value) for row in rows)]} for color in chosen]
+        missing = [r for r in missing if r['slots']]
+        return chosen, values, rows, missing
+
+    def signature(self, state, colors, slots):
+        _, _, rows, missing = self.selection(state, colors, slots)
+        value = {'product': state['product'], 'catalog_version': state['catalog_version'], 'colors': colors, 'slots': slots,
+                 'files': [{k: row[k] for k in ('id', 'source_path', 'file_id', 'sha256', 'size', 'color', 'position')}
+                           for row in sorted(rows, key=lambda f: f['id'])], 'missing': missing}
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    def prepare(self, session_id, action='package', *, colors=None, slots=None, output_root=None,
+                mapping_override=None, mapping_path=None):
+        require(action in {'images', 'package'}, '按位置生成只支持 ASIN 图片或 ZIP')
+        with self.sessions.lock:
+            require(session_id not in self.sessions.busy, '任务正在执行')
+            state = self.sessions.load(session_id)
+            chosen, values, rows, missing = self.selection(state, colors, slots)
+            allowed = self.sessions.allowed(state)
+            for row in rows:
+                check_file(row, allowed)
+                require(row['supported'] and Path(row['source_path']).suffix.lower() in image_zip.SUPPORTED,
+                        '所选图片格式不能输出：' + Path(row['source_path']).name)
+            require(state['product'], '请先明确款号或 seller SKU')
+            participating = list(dict.fromkeys(r['color'] for r in rows))
+            scope = {'mode': 'colors', 'colors': participating}
+            if mapping_override is None:
+                mapping = scopes.mapping_for(self.sessions.catalog(state['catalog_version']), state['product'], scope, participating)
+                catalog_file = self.sessions.workspace / 'catalogs' / state['catalog_version'] / 'catalog.json'
+            else:
+                require(mapping_path, '临时映射需要记录来源文件')
+                mapping, catalog_file = mapping_override, Path(mapping_path).resolve()
+            normalized = scopes.normalize_mapping(mapping, [{'label': c, 'order': [r['id'] for r in rows if r['color'] == c]}
+                                                            for c in participating], scope)
+            entries, targets = [], set()
+            for row in rows:
+                for asin in normalized[color_key(row['color'])]:
+                    value = slot(row['position'])
+                    require((asin, value) not in targets, '重复目标槽位：' + asin + '.' + value)
+                    targets.add((asin, value))
+                    entries.append({'id': row['id'], 'source': row['source_path'], 'target': asin + '.' + value + Path(row['source_path']).suffix.lower(),
+                                    'color': row['color'], 'asin': asin, 'slot': value, 'size': row['size'], 'sha256': row['sha256'],
+                                    'file_id': row['file_id']})
+            image_zip.split_entries(entries)
+            output = Path(str(output_root or self.sessions.settings()['output_root'] or '')).resolve()
+            require((output_root or self.sessions.settings()['output_root']) and output.is_dir(), '请先选择已有输出目录')
+            require(not any(output.is_relative_to(p.resolve()) for p in allowed), '输出目录须位于原图和备用目录之外')
+            valid_name(state['product'])
+            job_id = 'v3-' + uuid.uuid4().hex[:24]
+            delivery = output / (state['product'] + '_' + job_id)
+            require(not delivery.exists(), '输出批次已存在')
+            plan = {'kind': 'slot-export', 'operation': 'export-only', 'tool_version': self.pipeline.version, 'preview_id': uuid.uuid4().hex,
+                    'job_id': job_id, 'session_id': session_id, 'root': state['root'], 'revision': state['revision'],
+                    'product': state['product'], 'catalog_version': state['catalog_version'], 'colors': chosen, 'slots': values,
+                    'output_mode': 'images' if action == 'images' else 'zip', 'action': action, 'missing': missing,
+                    'source_files': copy.deepcopy(rows), 'entries': entries, 'allowed_roots': [str(p) for p in allowed],
+                    'mapping': mapping, 'catalog_file': str(catalog_file), 'mapping_sha256': sha256(catalog_file),
+                    'output_root': str(output), 'delivery_root': str(delivery), 'created_at': now(),
+                    'output_count': len(entries), 'asin_count': len({e['asin'] for e in entries}),
+                    'signature': self.signature(state, chosen, values)}
+            durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
+            return plan
+
+    def validate(self, plan):
+        state = self.sessions.load(plan['session_id'])
+        require(self.signature(state, plan['colors'], plan['slots']) == plan['signature'], '所选图片、位置或数据版本已变化，请重新预览')
+        for row in plan['source_files']:
+            check_file(row, self.sessions.allowed(state))
+        require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '固定映射发生变化，请提供原版本或重新预览')
+        return state
+
+    def manifest(self, plan, confirmed=True):
+        return {'format': 'glassbox-image-order', 'format_version': 5, 'tool_version': self.pipeline.version,
+                'kind': 'confirmed' if confirmed else 'draft', 'operation': 'export-only', 'task_id': plan['session_id'],
+                'source_root': plan['root'], 'product': plan['product'], 'catalog_version': plan['catalog_version'],
+                'source_preview_id': plan['preview_id'],
+                'colors': plan['colors'], 'slots': plan['slots'], 'action': plan['action'], 'output_root': plan['output_root'],
+                'files': plan['source_files'], 'selection_signature': plan['signature'], 'missing': plan['missing'], 'exported_at': now()}
+
+    def from_manifest(self, data, *, output_root=None):
+        require(data.get('format') == 'glassbox-image-order' and data.get('format_version') == 5
+                and data.get('kind') == 'confirmed' and data.get('operation') == 'export-only', '需要第5版已确认的只读输出清单')
+        original = self.pipeline.preview(data['source_preview_id'])
+        require(original.get('operation') == 'export-only' and original['session_id'] == data['task_id']
+                and original['signature'] == data['selection_signature'] and original['colors'] == data['colors']
+                and original['slots'] == data['slots'] and original['action'] == data['action']
+                and original['output_root'] == data['output_root'], '确认单与本机预览记录不一致，请重新预览')
+        require(sha256(original['catalog_file']) == original['mapping_sha256'], '确认单使用的映射已变化')
+        plan = self.prepare(data['task_id'], data['action'], colors=data['colors'], slots=data['slots'],
+                            output_root=output_root or original['output_root'], mapping_override=original['mapping'],
+                            mapping_path=original['catalog_file'])
+        require(plan['signature'] == data['selection_signature'], '确认清单与当前所选图片不一致，请重新预览')
+        return plan
+
+    def start(self, preview_id, *, background=True, retry=False):
+        with self.pipeline.guard, self.sessions.lock:
+            plan = self.pipeline.preview(preview_id)
+            job = self.pipeline.task_path(plan['job_id'])
+            if (job / 'task.json').exists() and not retry:
+                return self.pipeline.task(plan['job_id'])
+            require(plan['session_id'] not in self.sessions.busy and path_key(plan['root']) not in self.pipeline.running_roots,
+                    '相关目录已有任务执行中')
+            self.validate(plan)
+            if retry:
+                require(self.pipeline.task(plan['job_id'])['status'] == 'package-failed', '本批不需要重试')
+            job.mkdir(exist_ok=True)
+            task = {'task_id': plan['job_id'], 'version': self.pipeline.version, 'operation': 'export-only', 'status': 'queued',
+                    'stage': 'exporting', 'session_id': plan['session_id'], 'root': plan['root'], 'product': plan['product'],
+                    'catalog_version': plan['catalog_version'], 'colors': plan['colors'], 'slots': plan['slots'], 'missing': plan['missing'],
+                    'scope': {'mode': 'colors', 'colors': plan['colors']}, 'output_mode': plan['output_mode'], 'action': plan['action'],
+                    'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
+                    'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid()}
+            durable_json(job / 'plan-v33.json', plan)
+            durable_json(job / 'input-order-v5.json', self.manifest(plan))
+            durable_json(job / 'task.json', task)
+            self.sessions.busy.add(plan['session_id'])
+            self.pipeline.running_roots.add(path_key(plan['root']))
+            if background:
+                threading.Thread(target=self._execute, args=(plan,), daemon=True).start()
+            else:
+                self._execute(plan)
+            return self.pipeline.task(plan['job_id'])
+
+    def _execute(self, plan):
+        job = self.pipeline.task_path(plan['job_id'])
+        task = self.pipeline.task(plan['job_id'])
+        parent, final = Path(plan['output_root']), Path(plan['delivery_root'])
+        stage = parent / ('.building-' + plan['job_id'])
+        published, stage_created = False, False
+        try:
+            with self.sessions.lock:
+                task.update(status='running', stage='exporting')
+                durable_json(job / 'task.json', task)
+                self.validate(plan)
+                require(final.resolve().parent == parent.resolve(), '输出目录超出本批范围')
+                if final.exists():
+                    self._adopt_completed(plan, task)
+                    self._finish(plan, task)
+                    return
+                if stage.exists():
+                    owner = stage / '.owner-v33.json'
+                    require(owner.is_file() and load_json(owner) == {'job_id': plan['job_id'], 'signature': plan['signature']},
+                            '临时目录被其他文件占用，不能清理')
+                    remove_owned_tree(stage, parent, stage.name)
+                stage.mkdir()
+                stage_created = True
+                durable_json(stage / '.owner-v33.json', {'job_id': plan['job_id'], 'signature': plan['signature']})
+                if plan['output_mode'] == 'images':
+                    images = stage / 'ASIN图片'
+                    images.mkdir()
+                    for index, entry in enumerate(plan['entries'], 1):
+                        copy_verified(entry['source'], images / entry['target'], entry)
+                        task['progress'] = index
+                        durable_json(job / 'task.json', task)
+                    inventory = self.pipeline._inventory(images, {e['asin'] for e in plan['entries']})
+                    durable_json(job / 'images-generated.json', inventory)
+                    task.update(images_dir=str(final / 'ASIN图片'), generated_inventory=inventory,
+                                allowed_asins=sorted({e['asin'] for e in plan['entries']}), status='images-ready')
+                else:
+                    packages = image_zip.write_archives(plan['entries'], stage, lambda e: Path(e['source']))
+                    for i, package in enumerate(packages, 1):
+                        name = plan['product'] + f'_ASIN_{i:02d}.zip'
+                        (stage / package['name']).rename(stage / name)
+                        package['name'] = name
+                    task.update(packages=packages, zip_files=[str(final / p['name']) for p in packages],
+                                zip_output=str(final), status='packaged')
+                self.validate(plan)
+                (stage / '.owner-v33.json').unlink()
+                stage.rename(final)
+                published = True
+                self._finish(plan, task)
+        except Exception as exc:
+            if not published and stage_created and stage.exists():
+                remove_owned_tree(stage, parent, stage.name)
+            task.update(status='package-failed', error=str(exc), stage='exporting')
+            durable_json(job / 'task.json', task)
+        finally:
+            with self.pipeline.guard:
+                self.sessions.busy.discard(plan['session_id'])
+                self.pipeline.running_roots.discard(path_key(plan['root']))
+
+    def _finish(self, plan, task):
+        task['stage'] = 'done'
+        durable_json(self.pipeline.task_path(plan['job_id']) / 'task.json', task)
+        state = self.sessions.load(plan['session_id'])
+        state['last_output_job'] = plan['job_id']
+        try:
+            self.sessions.persist(state)
+        except OSError as exc:
+            task['warning'] = '输出已完成，最近成果入口保存失败：' + str(exc)
+            durable_json(self.pipeline.task_path(plan['job_id']) / 'task.json', task)
+
+    def _adopt_completed(self, plan, task):
+        """Recover publication-before-journal crashes by verifying, never overwriting."""
+        final = Path(plan['delivery_root'])
+        if plan['output_mode'] == 'images':
+            require({p.name for p in final.iterdir()} == {'ASIN图片'}, '已有输出与本批不一致，不能覆盖')
+            images = final / 'ASIN图片'
+            inventory = self.pipeline._inventory(images, {e['asin'] for e in plan['entries']})
+            require({n:(v['size'],v['sha256']) for n,v in inventory.items()} ==
+                    {e['target']:(e['size'],e['sha256']) for e in plan['entries']}, '已有 ASIN 图片与本批不同')
+            task.update(status='images-ready', images_dir=str(images), generated_inventory=inventory,
+                        allowed_asins=sorted({e['asin'] for e in plan['entries']}))
+        else:
+            batches = image_zip.split_entries(plan['entries'])
+            names = [plan['product'] + f'_ASIN_{i:02d}.zip' for i in range(1,len(batches)+1)]
+            require({p.name for p in final.iterdir()} == set(names), '已有 ZIP 清单与本批不同')
+            packages = []
+            for name,batch in zip(names,batches):
+                path = final / name
+                require(path.stat().st_size < image_zip.MAX_BYTES, '已有 ZIP 超出大小限制')
+                with zipfile.ZipFile(path) as archive:
+                    require(archive.namelist() == [e['target'] for e in batch], '已有 ZIP 位置与本批不同')
+                    for entry in batch:
+                        with archive.open(entry['target']) as stream:
+                            require(hashlib.file_digest(stream,'sha256').hexdigest() == entry['sha256'], '已有 ZIP 图片已变化')
+                packages.append({'name':name,'images':len(batch),'bytes':path.stat().st_size,'sha256':sha256(path)})
+            task.update(status='packaged', zip_output=str(final), zip_files=[str(final/n) for n in names], packages=packages)

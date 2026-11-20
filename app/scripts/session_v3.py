@@ -1,0 +1,316 @@
+"""Persistent, local-only image identities and nine-slot layouts."""
+from __future__ import annotations
+
+import copy
+import os
+import re
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+import catalog_data
+import image_zip
+from image_validation import inspect_image
+from image_zip import InputError, color_key, load_json, require, sha256
+from rename_files import durable_json, valid_name
+
+VERSION = "3.0.0"
+BASIC_COLORS = [
+    ("Black", "黑色"), ("White", "白色"), ("Grey", "灰色"), ("Lightgrey", "浅灰"), ("Darkgrey", "深灰"),
+    ("Apricot", "杏色"), ("Beige", "米色"), ("Khaki", "卡其"), ("Brown", "棕色"), ("Coffee", "咖啡"),
+    ("Camel", "驼色"), ("Chocolate", "巧克力"), ("Red", "红色"), ("Winered", "酒红"), ("Burgundy", "酒红"),
+    ("Pink", "粉色"), ("Hotpink", "玫红"), ("Dustypink", "灰粉"), ("Purple", "紫色"), ("Lavender", "淡紫"),
+    ("Blue", "蓝色"), ("Navy", "藏蓝"), ("Royalblue", "宝蓝"), ("Lightblue", "浅蓝"), ("Dustyblue", "雾霾蓝"),
+    ("Skyblue", "天蓝"), ("Green", "绿色"), ("Armygreen", "军绿"), ("Forestgreen", "森林绿"),
+    ("Sage", "鼠尾草绿"), ("Sagegreen", "鼠尾草绿"), ("Olive", "橄榄绿"), ("Teal", "蓝绿"), ("Mint", "薄荷绿"),
+    ("Orange", "橙色"), ("Yellow", "黄色"), ("Mustard", "芥末黄"), ("Cream", "奶油色"), ("Ivory", "象牙白"),
+    ("Rust", "铁锈红"), ("Coral", "珊瑚色"),
+]
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def natural(value):
+    return [int(p) if p.isdigit() else p.casefold() for p in re.split(r"(\d+)", value)]
+
+
+def slot(position):
+    require(type(position) is int and 1 <= position <= 9, "图片位置必须为 MAIN 或 PT01–PT08")
+    return "MAIN" if position == 1 else f"PT{position - 1:02d}"
+
+
+def position(value):
+    require(isinstance(value, str) and (value == "MAIN" or re.fullmatch(r"PT0[1-8]", value)), f"超出九个位置或槽位无效：{value}")
+    return 1 if value == "MAIN" else int(value[2:]) + 1
+
+
+def infer_color(filename, colors):
+    stem = Path(filename).stem
+    candidates = []
+    for color in colors:
+        # Only accept a complete color followed by numeric/punctuation suffixes.
+        # Handles Apricot1, Burgundy-1 (10), Navy (9） (1), Khaki (3).1.
+        for end in range(1, len(stem) + 1):
+            if color_key(stem[:end]) == color_key(color) and re.fullmatch(r"[\s\d_().（）\-]*", stem[end:]):
+                candidates.append(color)
+                break
+    keys = {color_key(c) for c in candidates}
+    return candidates[0] if len(keys) == 1 else None
+
+
+def identity(path):
+    stat = Path(path).stat()
+    return [stat.st_dev, stat.st_ino]
+
+
+def path_key(path):
+    return os.path.normcase(str(Path(path).absolute())).casefold()
+
+
+def check_file(row, allowed):
+    path = Path(row["source_path"])
+    resolved = path.resolve()
+    require(any(resolved.is_relative_to(root) for root in allowed), f"图片超出已选择目录：{path}")
+    require(path.is_file() and identity(path) == row["file_id"] and path.stat().st_size == row["size"]
+            and sha256(path) == row["sha256"], f"图片缺失或已改动：{path.name}")
+    return path
+
+
+def scan_photo(path, root, known):
+    require(path.resolve().is_relative_to(root), "目录包含指向外部的图片，请选择实际图片目录")
+    before = path.stat()
+    supported = path.suffix.lower() in image_zip.SUPPORTED
+    validation = inspect_image(path) if supported else {"supported": False, "preview_error": None}
+    digest = sha256(path)
+    after = path.stat()
+    require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) ==
+            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns), "图片在读取期间变化：" + path.name)
+    return {"id": uuid.uuid4().hex, "source_path": str(path), "origin_relative": path.relative_to(root).as_posix(),
+            "file_id": [after.st_dev, after.st_ino], "size": after.st_size, "sha256": digest,
+            "color": infer_color(path.name, known), "position": None, "supported": validation["supported"],
+            "preview_error": validation["preview_error"]}
+
+
+class Sessions:
+    def __init__(self, workspace):
+        self.workspace = Path(workspace).resolve()
+        self.directory = self.workspace / "sessions-v3"
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.busy = set()
+        self.catalog_cache = {}
+
+    def file(self, session_id):
+        require(isinstance(session_id, str) and re.fullmatch(r"[0-9a-f]{32}", session_id), "无效任务标识")
+        return self.directory / session_id / "session.json"
+
+    def load(self, session_id):
+        path = self.file(session_id)
+        require(path.is_file(), "找不到这个任务，请重新选择目录")
+        return load_json(path)
+
+    def persist(self, state):
+        path = self.file(state["session_id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        state["updated_at"] = now()
+        durable_json(path, state)
+
+    def catalog(self, version=None):
+        if version is None:
+            pointer = self.workspace / "catalog-current.json"
+            if not pointer.exists():
+                return {"version": None, "source": {}, "products": {}, "sku_lookup": {}, "all_colors": []}
+            version = load_json(pointer)["version"]
+        require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
+        if version not in self.catalog_cache:
+            path = self.workspace / "catalogs" / version / "catalog.json"
+            require(path.is_file(), "任务所用的商品数据版本找不到")
+            self.catalog_cache[version] = load_json(path)
+        return self.catalog_cache[version]
+
+    def catalog_public(self, version=None):
+        data = self.catalog(version)
+        return {k: data[k] for k in ("version", "source", "products", "sku_lookup", "all_colors")} | {"basic_colors": BASIC_COLORS}
+
+    def recent(self):
+        paths = sorted(self.session_paths(), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
+        return [{k: row.get(k) for k in ("session_id", "root", "product", "updated_at", "history", "last_job")}
+                for row in map(load_json, paths)]
+
+    def session_paths(self):
+        return self.directory.glob("*/session.json")
+
+    def open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None):
+        root = Path(root).resolve()
+        require(root.is_dir(), "原图目录不存在")
+        require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
+        catalog = self.catalog()
+        match = re.match(r"^[A-Za-z]+\d[A-Za-z0-9_]*", root.name)
+        product = ""
+        if match:
+            try:
+                product = catalog_data.resolve_product(catalog, match[0])
+            except InputError:
+                pass
+        colors = list(catalog["products"].get(product, {}).get("colors", {}))
+        known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + catalog["all_colors"]))
+        files, counters = [], {}
+        for path in sorted(root.rglob("*") if paths is None else paths, key=lambda p: natural(p.relative_to(root).as_posix())):
+            if not path.is_file() or path.suffix.lower() not in image_zip.PHOTO_EXT:
+                continue
+            row = initial_rows[path_key(path)] if initial_rows is not None else scan_photo(path, root, known)
+            color = row["color"]
+            n = counters.get(color, 0) + 1 if color and row["supported"] else None
+            if n is not None:
+                counters[color] = n
+            row["position"] = n if n and n <= 9 else None
+            files.append(row)
+        require(files, "这个目录没有可识别的图片文件")
+        state = {"format": "glassbox-image-session", "format_version": 3, "tool_version": VERSION,
+                 "session_id": session_id or uuid.uuid4().hex, "root": str(root), "created_at": now(), "revision": 0,
+                 "catalog_version": catalog["version"], "product": product, "files": files, "archive_roots": [],
+                 "extra_colors": [], "mode": "drag", "display": "numbers", "active_color": next(iter(counters), colors[0] if colors else None),
+                 "history": [], "last_job": None}
+        if paths is not None:
+            state["input_mode"] = "selected-files"
+        if receipt:
+            state["drop_receipts"] = [receipt]
+        self.persist(state)
+        return state
+
+    def allowed(self, state):
+        root = Path(state["root"]).resolve()
+        allowed = [root]
+        archive_parent = root.parent / (root.name + "-未选用图片")
+        for value in state.get("archive_roots", []):
+            path = Path(value).resolve()
+            require(path.parent == archive_parent.resolve(), "任务备用目录记录无效")
+            allowed.append(path)
+        return allowed
+
+    def verify(self, state):
+        allowed = self.allowed(state)
+        for row in state["files"]:
+            check_file(row, allowed)
+        root = Path(state["root"])
+        actual = {path_key(p) for p in root.rglob("*") if p.is_file() and p.suffix.lower() in image_zip.PHOTO_EXT}
+        expected = {path_key(f["source_path"]) for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root.resolve())}
+        require(actual == expected, "原目录图片清单变化，请重新读取目录或恢复对应草稿")
+
+    def update(self, session_id, payload):
+        with self.lock:
+            require(session_id not in self.busy, "该任务正在执行，请稍候")
+            state = self.load(session_id)
+            require(payload.get("revision") == state["revision"], "页面数据已过期，请刷新任务后重试")
+            rows = payload.get("layout")
+            require(isinstance(rows, list) and len(rows) == len(state["files"]), "图片布局不完整")
+            original = {f["id"]: f for f in state["files"]}
+            used, positions = set(), set()
+            for row in rows:
+                uid, color, n = row.get("id"), row.get("color"), row.get("position")
+                require(uid in original and uid not in used, "图片重复或不属于当前任务")
+                used.add(uid)
+                require(color is None or isinstance(color, str) and color_key(color), "颜色名称无效")
+                if n is not None:
+                    slot(n)
+                    require(color and original[uid]["supported"], "图片未指定颜色或格式无法用于槽位")
+                    key = (color_key(color), n)
+                    require(key not in positions, f"同色同位置有多张图片：{color} {slot(n)}")
+                    positions.add(key)
+                original[uid].update(color=color, position=n)
+            version = payload.get("catalog_version", state["catalog_version"])
+            if version:
+                self.catalog(version)
+            product = payload.get("product", state["product"])
+            if product != state["product"]:
+                data = self.catalog(version)
+                product = catalog_data.resolve_product(data, product)
+            extra = payload.get("extra_colors", state["extra_colors"])
+            require(isinstance(extra, list) and all(isinstance(c, str) and color_key(c) for c in extra), "新增颜色列表无效")
+            state.update(product=product, catalog_version=version, extra_colors=list(dict.fromkeys(extra)), revision=state["revision"] + 1,
+                         mode="click" if payload.get("mode") == "click" else "drag",
+                         display="slots" if payload.get("display") == "slots" else "numbers",
+                         active_color=payload.get("active_color"))
+            self.persist(state)
+            return state
+
+    def export(self, state, *, confirmed=False):
+        groups = []
+        colors = list(dict.fromkeys(f["color"] for f in state["files"] if f["position"] is not None))
+        for i, color in enumerate(colors):
+            rows = sorted((f for f in state["files"] if f["color"] == color and f["position"] is not None), key=lambda f: f["position"])
+            groups.append({"id": f"g{i}", "label": color, "files": [r["id"] for r in rows],
+                           "slots": {r["id"]: slot(r["position"]) for r in rows}})
+        return {"format": "glassbox-image-order", "format_version": 3, "tool_version": VERSION,
+                "kind": "confirmed" if confirmed else "draft", "task_id": state["session_id"], "source_root": state["root"],
+                "folder_name": Path(state["root"]).name, "exported_at": now(), "catalog_version": state["catalog_version"],
+                "product": state["product"], "revision": state["revision"], "files": copy.deepcopy(state["files"]),
+                "archive_roots": copy.deepcopy(state["archive_roots"]),
+                "groups": groups, "extra_files": [f["id"] for f in state["files"] if f["position"] is None],
+                "extra_policy": "archive-to-parent", "ui": {k: state[k] for k in ("mode", "display", "active_color", "extra_colors")}}
+
+    def import_order(self, session_id, data):
+        with self.lock:
+            state = self.load(session_id)
+            saved_id = data.get("task_id") if data.get("format_version") == 3 else None
+            if saved_id and saved_id != session_id and self.file(saved_id).is_file():
+                saved = self.load(saved_id)
+                require(path_key(saved["root"]) == path_key(state["root"]), "清单任务与所选原目录不一致")
+                # A re-selected root contains only slot images after organizing;
+                # reuse its registered session so archived extras remain visible.
+                state, session_id = saved, saved_id
+            require(session_id not in self.busy, "任务正在执行")
+            self.verify(state)
+            require(data.get("format") == "glassbox-image-order" and data.get("format_version") in {1, 2, 3}, "不支持的清单格式")
+            actual = {Path(f["source_path"]).relative_to(Path(state["root"])).as_posix(): f
+                      for f in state["files"] if Path(f["source_path"]).is_relative_to(Path(state["root"]))}
+            by_id = {f["id"]: f for f in state["files"]}
+            assignments = {}
+            if data["format_version"] == 3:
+                require(data.get("source_root") == state["root"], "清单原图目录不一致，请选择正确目录")
+                source_records = data.get("files", [])
+                by_path = {path_key(f["source_path"]): f for f in state["files"]}
+                require(len(source_records) == len(state["files"]), "图片数量不一致")
+                seen = set()
+                for row in source_records:
+                    found = by_path.get(path_key(row["source_path"]))
+                    require(found and found["id"] not in seen and row.get("sha256") == found["sha256"]
+                            and row.get("size") == found["size"], "图片缺失、重复或内容变化")
+                    seen.add(found["id"])
+                    n = row.get("position")
+                    if n is not None:
+                        slot(n)
+                    assignments[found["id"]] = {"id": found["id"], "color": row.get("color"), "position": n}
+            else:
+                require(data.get("folder_name") == Path(state["root"]).name, "清单文件夹名称不一致")
+                records = data.get("files", [])
+                require(len(records) == len(actual), "旧清单图片数量不一致")
+                seen = set()
+                for row in records:
+                    f = actual.get(row["path"])
+                    require(f and row["path"] not in seen and f["sha256"] == row.get("sha256") and f["size"] == row.get("size"), "旧清单图片缺失或内容变化")
+                    seen.add(row["path"])
+                assignments = {f["id"]: {"id": f["id"], "color": f["color"], "position": None} for f in state["files"]}
+                chosen = set()
+                for group in data.get("groups", []):
+                    for i, path in enumerate(group["order"]):
+                        require(path in actual and path not in chosen, "旧清单源图重复或不存在")
+                        chosen.add(path)
+                        n = position(group.get("slots", {}).get(path, slot(i + 1)))
+                        f = actual[path]
+                        assignments[f["id"]] = {"id": f["id"], "color": group["label"], "position": n}
+            version = data.get("catalog_version")
+            if version:
+                self.catalog(version)  # Verify before updating the stored session.
+                state["catalog_version"] = version
+            # Update operates on the stored version; persist the catalog pin only after all layout checks succeed.
+            payload = {"revision": state["revision"], "layout": list(assignments.values()), "catalog_version": version or state["catalog_version"],
+                       "product": data.get("product") or state["product"], **data.get("ui", {})}
+            updated = self.update(session_id, payload)
+            if version:
+                updated["catalog_version"] = version
+                self.persist(updated)
+            return updated

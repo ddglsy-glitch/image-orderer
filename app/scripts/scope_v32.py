@@ -1,0 +1,85 @@
+"""One explicit scope for layout edits, original-file operations and delivery."""
+from __future__ import annotations
+import copy
+import hashlib
+import json
+
+import catalog_data
+import image_zip
+from image_zip import color_key, require
+
+ALL = {"mode": "all", "colors": []}
+
+
+def normalize(value=None, state=None, *, nonempty=False):
+    value = copy.deepcopy(ALL if value is None else value)
+    require(isinstance(value, dict) and value.get('mode') in {'all', 'colors'}, '处理范围无效')
+    colors = value.get('colors', [])
+    require(isinstance(colors, list) and all(isinstance(c, str) and color_key(c) for c in colors), '处理颜色列表无效')
+    if value['mode'] == 'all':
+        require(not colors, '全部颜色模式不应同时指定颜色')
+        return copy.deepcopy(ALL)
+    keys = [color_key(c) for c in colors]
+    require(len(keys) == len(set(keys)), '处理颜色重复或标准化后有歧义')
+    if state is not None:
+        known = {}
+        for color in [r.get('color') for r in state['files']] + state.get('extra_colors', []):
+            if color:
+                known.setdefault(color_key(color), set()).add(color)
+        resolved = []
+        for color in colors:
+            candidates = known.get(color_key(color), set())
+            require(len(candidates) == 1, '本任务找不到唯一颜色：' + color)
+            resolved.append(next(iter(candidates)))
+        colors = resolved
+    require(not nonempty or colors, '请至少选择一个处理颜色')
+    return {'mode': 'colors', 'colors': colors}
+
+
+def includes(scope, color):
+    return scope['mode'] == 'all' or bool(color) and color_key(color) in {color_key(c) for c in scope['colors']}
+
+
+def check_layout(before, rows, scope):
+    original = {r['id']: r for r in before}
+    for row in rows:
+        old = original.get(row.get('id'))
+        if old and (old['color'], old['position']) != (row.get('color'), row.get('position')):
+            require(includes(scope, old['color']) and includes(scope, row.get('color')), '未选颜色只读；请先将来源和目标颜色都加入本次范围')
+
+
+def signature(state, scope=None):
+    scope = normalize(scope if scope is not None else state.get('scope'))
+    value = {'scope': scope, 'product': state.get('product'), 'catalog_version': state.get('catalog_version'),
+             'files': [{k: r.get(k) for k in ('id','source_path','file_id','size','sha256','color','position')}
+                       for r in sorted(state['files'], key=lambda r:r['id']) if includes(scope,r['color'])]}
+    return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+
+
+def mapping_for(catalog, product, scope, colors):
+    if scope['mode'] == 'all':
+        return catalog_data.mapping_for(catalog, product)
+    product = catalog_data.resolve_product(catalog, product)
+    wanted = {color_key(c) for c in colors}
+    rows = [r for r in catalog['records'] if r['spu'] == product]
+    selected = [r for r in rows if color_key(r['color']) in wanted]
+    require(not any(not r['usable'] for r in selected), '所选颜色的 SKU/ASIN 存在无效数据或冲突，请核对报告')
+    index = catalog_data.build_index(selected)
+    require(product in index['products'], '所选颜色缺少 ASIN 映射')
+    mapping = catalog_data.mapping_for(index, product)
+    asins = {a for values in mapping.values() for a in values}
+    require(not any(r['asin'] in asins and color_key(r['color']) not in wanted for r in rows),
+            '所选 ASIN 同时对应范围外颜色，须先核对冲突')
+    return mapping
+
+
+def normalize_mapping(mapping, groups, scope):
+    result = image_zip.normalize_mapping(mapping, groups)
+    if scope['mode'] == 'colors':
+        asins = {a for values in result.values() for a in values}
+        for color, values in mapping.items():
+            if color_key(color) not in result:
+                values = [values] if isinstance(values,str) else values
+                if isinstance(values,list):
+                    require(not any(isinstance(a,str) and a.strip().upper() in asins for a in values), '所选 ASIN 同时对应范围外颜色，须先核对冲突')
+    return result

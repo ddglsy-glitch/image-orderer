@@ -1,0 +1,132 @@
+"""Resolve and freeze the color scope before any original-file operation."""
+from __future__ import annotations
+import copy
+import uuid
+from pathlib import Path
+
+import image_zip
+from image_zip import require, sha256, color_key
+from rename_files import durable_json, valid_name
+from session_v3 import path_key, now, slot
+from pipeline_v3 import in_scope
+import scope_v32 as scopes
+
+
+def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
+            operation='organize', targets=None, mapping_override=None, mapping_path=None):
+    require(action in {'organize','package','images'} and operation in {'organize','rename-only'},'未知执行方式')
+    require(operation!='rename-only' or action=='organize','高级替换仅负责改名')
+    sessions = pipeline.sessions
+    with sessions.lock:
+        require(session_id not in sessions.busy,'任务正在执行')
+        state = sessions.load(session_id)
+        sessions.verify(state)
+        scope = scopes.normalize(scope if scope is not None else state['scope'],state,nonempty=True)
+        rows = [r for r in state['files'] if scopes.includes(scope,r['color'])]
+        require(rows,'所选颜色没有可处理的图片')
+        root = Path(state['root'])
+        output = None
+        if action != 'organize':
+            chosen = output_root or sessions.settings()['output_root']
+            require(chosen,'请先选择输出目录')
+            output = Path(chosen).resolve()
+            require(output.is_dir(),'输出目录不存在，请重新选择')
+            require(not any(output.is_relative_to(p.resolve()) for p in sessions.allowed(state)),'输出目录必须位于原图和备用目录之外')
+        require(len({tuple(f['file_id']) for f in state['files']})==len(state['files']),'多张图片指向同一文件，无法安全整理')
+        job_id = 'v3-' + uuid.uuid4().hex[:24]
+        archive = root.parent / (root.name+'-未选用图片') / job_id
+        allowed = [str(p) for p in sessions.allowed(state)] + [str(archive)]
+        desired = {}
+        selected = [r for r in rows if r['position'] is not None]
+        if operation=='organize':
+            require(selected,'请至少选一张本次范围内的图片放入槽位')
+            positions = set()
+            for row in selected:
+                n,color = row['position'],row['color']
+                slot(n);valid_name(color)
+                require((color_key(color),n) not in positions,'同色同位置有多张图片')
+                positions.add((color_key(color),n))
+                desired[row['id']] = str(root / Path(row['origin_relative']).parent / f"{color}-{n}{Path(row['source_path']).suffix}")
+            for row in rows:
+                if row['id'] in desired:continue
+                current = Path(row['source_path'])
+                desired[row['id']] = str(archive / Path(row['origin_relative']).parent / current.name) if current.resolve().is_relative_to(root.resolve()) else row['source_path']
+        else:
+            require(isinstance(targets,list) and targets,'请勾选图片并输入替换规则')
+            by_id = {r['id']:r for r in rows};seen=set()
+            for target in targets:
+                uid,name=target.get('id'),target.get('name')
+                require(uid in by_id and uid not in seen,'高级替换包含重复、未知或范围外图片')
+                seen.add(uid);valid_name(name)
+                current = Path(by_id[uid]['source_path'])
+                require(Path(name).suffix==current.suffix,'高级替换必须保留扩展名')
+                desired[uid] = str(current.with_name(name))
+        entries,summary,destinations = [],[],set()
+        moving = {path_key(r['source_path']) for r in rows if r['id'] in desired}
+        for row in rows:
+            if row['id'] not in desired:continue
+            target=Path(desired[row['id']]);in_scope(target,allowed)
+            key=path_key(target)
+            require(key not in destinations,'多张图片将同名：'+target.name)
+            require(not target.exists() or key in moving,'目标名被未处理文件占用：'+str(target))
+            destinations.add(key)
+            if str(target)!=row['source_path']:
+                entries.append({'id':row['id'],'old':row['source_path'],'new':str(target),'temporary':None,
+                                **{k:row[k] for k in ('sha256','size','file_id')}})
+            summary.append({'id':row['id'],'old':row['source_path'],'new':str(target),'color':row['color'],
+                            'slot':slot(row['position']) if row['position'] else None,
+                            'extra':row['position'] is None and operation=='organize'})
+        mapping,catalog_file,output_count,asin_count=None,None,0,0
+        asin_by_color = {}
+        if action!='organize':
+            require(state['product'],'请输入款号或 seller SKU 后再输出')
+            colors=list(dict.fromkeys(r['color'] for r in selected))
+            if mapping_override is None:
+                mapping=scopes.mapping_for(sessions.catalog(state['catalog_version']),state['product'],scope,colors)
+                catalog_file=str(sessions.workspace/'catalogs'/state['catalog_version']/'catalog.json')
+            else:
+                require(mapping_path,'临时映射需要记录其来源文件')
+                mapping=mapping_override;catalog_file=str(Path(mapping_path).resolve())
+            groups=[{'label':c,'order':[r['id'] for r in selected if r['color']==c]} for c in colors]
+            normalized=scopes.normalize_mapping(mapping,groups,scope)
+            asin_by_color = {label: normalized[color_key(label)] for label in colors}
+            asin_count=len({a for values in normalized.values() for a in values})
+            estimates=[{'source':r['source_path'],'target':f"{asin}.{slot(r['position'])}{Path(r['source_path']).suffix.lower()}",'size':r['size']}
+                       for r in selected for asin in normalized[color_key(r['color'])]]
+            image_zip.split_entries(estimates)
+            output_count=len(estimates)
+        before=copy.deepcopy(state);before['scope']=scope
+        plan={'tool_version':pipeline.version,'preview_id':uuid.uuid4().hex,'job_id':job_id,'session_id':session_id,
+              'revision':state['revision'],'action':'organize' if action=='organize' else 'package',
+              'output_mode':'images' if action=='images' else 'zip','operation':operation,'root':state['root'],
+              'archive_root':str(archive),'allowed_roots':allowed,'created_at':now(),'entries':entries,
+              'desired':desired,'summary':summary,'mapping':mapping,'catalog_file':catalog_file,
+              'mapping_sha256':sha256(catalog_file) if catalog_file else None,'output_count':output_count,
+              'asin_count':asin_count,'asin_by_color':asin_by_color,'before':before,'scope':scope,'processed_ids':[r['id'] for r in rows],
+              'untouched_ids':[r['id'] for r in state['files'] if not scopes.includes(scope,r['color'])],
+              'handled_colors':list(dict.fromkeys(r['color'] for r in rows)),
+              'untouched_colors':list(dict.fromkeys(r['color'] for r in state['files'] if not scopes.includes(scope,r['color'])))}
+        if output:
+            delivery=output/(state['product']+'_'+job_id);valid_name(delivery.name)
+            require(not delivery.exists(),'本批输出目录已存在，请重新预览')
+            plan.update(output_root=str(output),delivery_root=str(delivery))
+        durable_json(pipeline.previews/(plan['preview_id']+'.json'),plan)
+        return plan
+
+
+def package_order(state, scope):
+    root=Path(state['root'])
+    selected=[r for r in state['files'] if scopes.includes(scope,r['color']) and r['position'] is not None]
+    records=[{'path':Path(r['source_path']).relative_to(root).as_posix(),'size':r['size'],'sha256':r['sha256'],'source_number':r['position']}
+             for r in state['files'] if Path(r['source_path']).is_relative_to(root)]
+    chosen={Path(r['source_path']).relative_to(root).as_posix() for r in selected}
+    groups=[]
+    for i,color in enumerate(dict.fromkeys(r['color'] for r in selected)):
+        rows=sorted((r for r in selected if r['color']==color),key=lambda r:r['position'])
+        paths=[Path(r['source_path']).relative_to(root).as_posix() for r in rows]
+        groups.append({'id':f'g{i}','label':color,'order':paths,'excluded':[],'confirmed':True,'confirmed_at':now(),
+                       'slots':{p:slot(r['position']) for p,r in zip(paths,rows)}})
+    return {'format':'glassbox-image-order','format_version':2,'kind':'confirmed','operation':'pack-only',
+            'folder_name':root.name,'product':state['product'],'catalog_version':state['catalog_version'],
+            'files':records,'groups':groups,'untouched':[r['path'] for r in records if r['path'] not in chosen],
+            'unmarked_policy':'keep'}

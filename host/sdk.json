@@ -1,0 +1,17 @@
+{
+  "name": "Microsoft.Web.WebView2",
+  "version": "1.0.4314.35",
+  "package_page": "https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4314.35",
+  "download": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4314.35/microsoft.web.webview2.1.0.4314.35.nupkg",
+  "bytes": 9818548,
+  "sha256": "90778deb1b77e36292828b4b5833c9255c27533f40e0ddd55891ae718944edc4",
+  "license": "LICENSE.txt from the verified package is copied to .local/runtime/host/LICENSE-WebView2.txt",
+  "build": "Windows x64 .NET Framework csc.exe, host/build.py; --fetch only for explicit package restoration",
+  "runtime": "Installed Microsoft Edge WebView2 Evergreen Runtime; application-specific profile",
+  "runtime_artifacts": {
+    "Microsoft.Web.WebView2.Core.dll": "acdd517b951829f763d1255f32df1e6a936cb8623a7ebff6b8b24172dede6bd6",
+    "Microsoft.Web.WebView2.WinForms.dll": "c66437f80886aecf074804b61af4cc10ad90a95310c8e0a717f31ea377c26b03",
+    "WebView2Loader.dll": "d3fce90bdeecb08596e377dea6a316354dd8949e32ff09b89d51be00c14e21b6",
+    "LICENSE-WebView2.txt": "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55"
+  }
+}

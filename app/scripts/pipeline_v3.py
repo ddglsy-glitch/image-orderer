@@ -1,0 +1,438 @@
+"""Previewed, journaled organize/package batches over registered local sessions."""
+from __future__ import annotations
+
+import copy
+import csv
+import os
+import re
+import threading
+import uuid
+from pathlib import Path
+
+import catalog_data
+import image_zip
+from image_zip import InputError, color_key, load_json, require, sha256, write_json
+from rename_files import durable_json, valid_name
+from session_v3 import Sessions, check_file, identity, now, path_key, slot
+
+
+def process_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel.CloseHandle(handle)
+        return code.value == 259
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def matches(path, entry):
+    path = Path(path)
+    return path.is_file() and identity(path) == entry["file_id"] and path.stat().st_size == entry["size"] and sha256(path) == entry["sha256"]
+
+
+def locate(entry):
+    hits = set()
+    for name in dict.fromkeys(v for v in (entry["old"], entry.get("temporary"), entry["new"]) if v):
+        candidate = Path(name)
+        if matches(candidate, entry):
+            for actual in candidate.parent.iterdir():
+                if actual.name.casefold() == candidate.name.casefold() and matches(actual, entry):
+                    hits.add(str(actual.absolute()))
+    require(len(hits) == 1, f"找不到唯一且未改动的图片：{entry['old']}")
+    return Path(hits.pop())
+
+
+def in_scope(path, allowed):
+    require(any(Path(path).resolve().is_relative_to(Path(root).resolve()) for root in allowed), f"文件超出本任务范围：{path}")
+
+
+def transition(record, record_path, destination, *, fault_after=None):
+    entries, allowed = record["entries"], record["allowed_roots"]
+    locations = [locate(entry) for entry in entries]
+    moving = {path_key(p) for p in locations}
+    for entry, current in zip(entries, locations):
+        desired = Path(entry[destination])
+        in_scope(current, allowed)
+        in_scope(desired, allowed)
+        require(not desired.exists() or path_key(desired) in moving, f"目标名称已被其他文件占用：{desired}")
+    count = 0
+    for index, (entry, current) in enumerate(zip(entries, locations)):
+        if str(current) == entry[destination]:
+            continue
+        temporary = current.with_name(f".__glassbox_v3_{uuid.uuid4().hex}_{index}.tmp")
+        entry["temporary"] = str(temporary)
+        record["status"] = "moving"
+        durable_json(record_path, record)
+        require(not temporary.exists(), "临时文件名已存在")
+        current.rename(temporary)
+        durable_json(record_path, record)
+        count += 1
+        if fault_after == count:
+            raise OSError("Injected organize failure")
+    for entry in entries:
+        current, desired = locate(entry), Path(entry[destination])
+        if str(current) != str(desired):
+            in_scope(desired.parent, allowed)
+            desired.parent.mkdir(parents=True, exist_ok=True)
+            require(not desired.exists(), f"目标文件已存在：{desired}")
+            current.rename(desired)
+            durable_json(record_path, record)
+    for entry in entries:
+        require(matches(entry[destination], entry), f"操作后图片校验失败：{entry[destination]}")
+
+
+class Pipeline:
+    def __init__(self, sessions):
+        self.sessions: Sessions = sessions
+        self.workspace = sessions.workspace
+        self.tasks = self.workspace / "tasks"
+        self.tasks.mkdir(parents=True, exist_ok=True)
+        self.previews = self.workspace / "previews-v3"
+        self.previews.mkdir(parents=True, exist_ok=True)
+        self.guard = threading.RLock()
+        self.running_roots = set()
+
+    def task_path(self, job_id):
+        require(isinstance(job_id, str) and re.fullmatch(r"v3-[0-9a-f]{24}", job_id), "无效批次标识")
+        return self.tasks / job_id
+
+    def task(self, job_id):
+        path = self.task_path(job_id) / "task.json"
+        require(path.is_file(), "找不到该执行批次")
+        task = load_json(path)
+        unfinished = task["status"] in {"queued", "running"} or task["status"] == "organized" and task["action"] == "package"
+        if unfinished and not process_alive(task.get("worker_pid")):
+            record_path = path.parent / "organize-record.json"
+            record = load_json(record_path) if record_path.exists() else {"status": "prepared"}
+            state = self.sessions.load(task["session_id"])
+            if record["status"] == "applied" and state["last_job"] == job_id:
+                task.update(status="package-failed" if task["action"] == "package" else "organized",
+                            revision_after=state["revision"], stage="packaging" if task["action"] == "package" else "organized")
+            else:
+                task.update(status="organize-failed", recovery_status="needs-recovery" if record["status"] in {"moving", "needs-recovery", "applied"} else record["status"])
+            task["error"] = "上次执行意外中断；请按本批记录恢复，或在整理成功后只重试 ZIP"
+            durable_json(path, task)
+        return task
+
+    def pending_job(self, session_id):
+        paths = sorted(self.tasks.glob("v3-*/task.json"), key=lambda p:p.stat().st_mtime, reverse=True)
+        for path in paths:
+            if load_json(path).get("session_id") != session_id:
+                continue
+            task = self.task(path.parent.name)
+            if task["status"] in {"queued", "running"} or task.get("recovery_status") == "needs-recovery" and task["status"] != "undone":
+                return task["task_id"]
+        return None
+
+    def prepare(self, session_id, action="package", *, operation="organize", targets=None, mapping_override=None, mapping_path=None):
+        require(action in {"organize", "package"} and operation in {"organize", "rename-only"}, "未知执行方式")
+        require(operation != "rename-only" or action == "organize", "高级替换仅负责改名，请另行确认图片位置后生成 ZIP")
+        with self.sessions.lock:
+            require(session_id not in self.sessions.busy, "任务正在执行")
+            state = self.sessions.load(session_id)
+            self.sessions.verify(state)
+            root = Path(state["root"])
+            require(len({tuple(f["file_id"]) for f in state["files"]}) == len(state["files"]), "多张图片指向同一文件，无法安全整理")
+            job_id = "v3-" + uuid.uuid4().hex[:24]
+            archive = root.parent / (root.name + "-未选用图片") / job_id
+            require(archive.resolve().parent == (root.parent / (root.name + "-未选用图片")).resolve(), "备用目录不合法")
+            allowed = [str(p) for p in self.sessions.allowed(state)] + [str(archive)]
+            desired = {}
+            selected = [f for f in state["files"] if f["position"] is not None]
+            if operation == "organize":
+                require(selected, "请至少选一张图片放入槽位")
+                positions = set()
+                for row in selected:
+                    n, color = row["position"], row["color"]
+                    slot(n)
+                    valid_name(color)
+                    require((color_key(color), n) not in positions, "同色同位置有多张图片")
+                    positions.add((color_key(color), n))
+                    relative = Path(row["origin_relative"])
+                    target = root / relative.parent / f"{color}-{n}{Path(row['source_path']).suffix}"
+                    desired[row["id"]] = str(target.absolute())
+                for row in state["files"]:
+                    if row["id"] in desired:
+                        continue
+                    current = Path(row["source_path"])
+                    if current.resolve().is_relative_to(root.resolve()):
+                        desired[row["id"]] = str(archive / Path(row["origin_relative"]).parent / current.name)
+                    else:
+                        desired[row["id"]] = row["source_path"]  # Already archived in an earlier batch.
+            else:
+                require(isinstance(targets, list) and targets, "请勾选图片并输入替换规则")
+                by_id = {r["id"]: r for r in state["files"]}
+                used = set()
+                for entry in targets:
+                    uid, name = entry.get("id"), entry.get("name")
+                    require(uid in by_id and uid not in used, "高级替换包含重复或未知图片")
+                    used.add(uid)
+                    valid_name(name)
+                    current = Path(by_id[uid]["source_path"])
+                    require(Path(name).suffix == current.suffix, "高级替换必须保留扩展名")
+                    desired[uid] = str(current.with_name(name))
+            destinations = set()
+            old_keys = {path_key(f["source_path"]) for f in state["files"] if f["id"] in desired}
+            entries, summary = [], []
+            for row in state["files"]:
+                if row["id"] not in desired:
+                    continue
+                target = Path(desired[row["id"]])
+                in_scope(target, allowed)
+                key = path_key(target)
+                require(key not in destinations, f"多张图片将同名：{target.name}")
+                require(not target.exists() or key in old_keys, f"目标名被未处理文件占用：{target}")
+                destinations.add(key)
+                if str(target) != row["source_path"]:
+                    entries.append({"id": row["id"], "old": row["source_path"], "new": str(target), "temporary": None,
+                                    "sha256": row["sha256"], "size": row["size"], "file_id": row["file_id"]})
+                summary.append({"id": row["id"], "old": row["source_path"], "new": str(target), "color": row["color"],
+                                "slot": slot(row["position"]) if row["position"] else None,
+                                "extra": row["position"] is None and operation == "organize"})
+            mapping, catalog_file, output_count, asin_count = None, None, 0, 0
+            if action == "package":
+                require(state["product"], "请输入款号或 seller SKU 后再生成 ZIP；也可先仅整理")
+                if mapping_override is None:
+                    catalog = self.sessions.catalog(state["catalog_version"])
+                    mapping = catalog_data.mapping_for(catalog, state["product"])
+                else:
+                    require(mapping_path, "临时映射需要记录其来源文件")
+                    mapping = mapping_override
+                groups = [{"label": c, "order": [r["id"] for r in selected if r["color"] == c]}
+                          for c in dict.fromkeys(f["color"] for f in selected)]
+                normalized = image_zip.normalize_mapping(mapping, groups)
+                asin_count = len({a for values in normalized.values() for a in values})
+                estimates = []
+                for row in selected:
+                    for asin in normalized[color_key(row["color"])]:
+                        estimates.append({"source": row["source_path"], "target": f"{asin}.{slot(row['position'])}{Path(row['source_path']).suffix.lower()}", "size": row["size"]})
+                image_zip.split_entries(estimates)  # Single-image and archive limits before any file mutation.
+                output_count = len(estimates)
+                catalog_file = str(Path(mapping_path).resolve()) if mapping_path else str(self.workspace / "catalogs" / state["catalog_version"] / "catalog.json")
+            plan = {"preview_id": uuid.uuid4().hex, "job_id": job_id, "session_id": session_id, "revision": state["revision"],
+                    "action": action, "operation": operation, "root": state["root"], "archive_root": str(archive),
+                    "allowed_roots": allowed, "created_at": now(), "entries": entries, "desired": desired, "summary": summary,
+                    "mapping": mapping, "catalog_file": catalog_file, "output_count": output_count,
+                    "mapping_sha256": sha256(catalog_file) if catalog_file else None,
+                    "asin_count": asin_count,
+                    "before": state}
+            durable_json(self.previews / (plan["preview_id"] + ".json"), plan)
+            return plan
+
+    def preview(self, preview_id):
+        require(isinstance(preview_id, str) and re.fullmatch(r"[0-9a-f]{32}", preview_id), "预览标识无效")
+        path = self.previews / (preview_id + ".json")
+        require(path.is_file(), "预览已丢失，请重新预览")
+        return load_json(path)
+
+    def start(self, preview_id, *, background=True):
+        with self.guard, self.sessions.lock:
+            plan = self.preview(preview_id)
+            job = self.task_path(plan["job_id"])
+            if (job / "task.json").exists():
+                return self.task(plan["job_id"])  # Idempotent repeated clicks.
+            state = self.sessions.load(plan["session_id"])
+            require(state["revision"] == plan["revision"], "预览之后布局已变更，请重新预览")
+            require(plan["session_id"] not in self.sessions.busy and path_key(plan["root"]) not in self.running_roots, "这个图片目录已有任务正在执行")
+            self.sessions.verify(state)
+            if plan.get("catalog_file"):
+                require(sha256(plan["catalog_file"]) == plan["mapping_sha256"], "映射文件在预览后已变化，请重新预览")
+            job.mkdir(exist_ok=False)
+            task = {"task_id": plan["job_id"], "version": "3.0.0", "session_id": plan["session_id"], "root": plan["root"],
+                    "created_at": now(), "status": "queued", "stage": "organizing", "action": plan["action"],
+                    "product": state["product"], "catalog_version": state["catalog_version"], "output": str(job),
+                    "record": str(job / "organize-record.json"), "zip_files": []}
+            task["worker_pid"] = os.getpid()
+            durable_json(job / "task.json", task)
+            durable_json(job / "plan-v3.json", plan)
+            durable_json(job / "input-order-v3.json", self.sessions.export(state, confirmed=True))
+            self.sessions.busy.add(plan["session_id"])
+            self.running_roots.add(path_key(plan["root"]))
+            if background:
+                threading.Thread(target=self._execute, args=(plan,), daemon=True).start()
+            else:
+                self._execute(plan)
+            return self.task(plan["job_id"])
+
+    def _release(self, plan):
+        with self.guard:
+            self.sessions.busy.discard(plan["session_id"])
+            self.running_roots.discard(path_key(plan["root"]))
+
+    def _execute(self, plan, *, fault_after=None):
+        try:
+            # Image streaming uses this same lock, so our own previews cannot hold
+            # Windows file handles open while the transaction renames a picture.
+            with self.sessions.lock:
+                return self._execute_locked(plan, fault_after=fault_after)
+        finally:
+            self._release(plan)
+
+    def _execute_locked(self, plan, *, fault_after=None):
+        job = self.task_path(plan["job_id"])
+        task = self.task(plan["job_id"])
+        record_path = job / "organize-record.json"
+        record = {"format": "glassbox-organize-record", "format_version": 3, "status": "prepared", "created_at": now(),
+                  "session_id": plan["session_id"], "root": plan["root"], "allowed_roots": plan["allowed_roots"],
+                  "entries": copy.deepcopy(plan["entries"])}
+        try:
+            durable_json(record_path, record)
+            task.update(status="running", stage="organizing")
+            durable_json(job / "task.json", task)
+            try:
+                self.sessions.verify(plan["before"])
+                transition(record, record_path, "new", fault_after=fault_after)
+                state = copy.deepcopy(plan["before"])
+                for row in state["files"]:
+                    row["source_path"] = plan["desired"].get(row["id"], row["source_path"])
+                if Path(plan["archive_root"]).exists():
+                    state["archive_roots"] = list(dict.fromkeys(state["archive_roots"] + [plan["archive_root"]]))
+                state["history"].append(plan["job_id"])
+                state.update(revision=state["revision"] + 1, last_job=plan["job_id"])
+                self.sessions.verify(state)
+                durable_json(job / "order-after-organize-v3.json", self.sessions.export(state, confirmed=True))
+                with (job / "file-changes.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=["old", "new", "sha256", "size"], extrasaction="ignore")
+                    writer.writeheader()
+                    writer.writerows(record["entries"])
+                self.sessions.persist(state)
+                record["status"] = "applied"
+                durable_json(record_path, record)
+                task.update(status="organized", stage="organized", revision_after=state["revision"],
+                            selected_images=sum(f["position"] is not None for f in state["files"]),
+                            extra_images=sum(f["position"] is None for f in state["files"]), archive_roots=state["archive_roots"],
+                            order=str(job / "order-after-organize-v3.json"))
+                durable_json(job / "task.json", task)
+            except Exception as exc:
+                record["error"] = str(exc)
+                try:
+                    transition(record, record_path, "old")
+                    self.sessions.verify(plan["before"])
+                    self.sessions.persist(copy.deepcopy(plan["before"]))
+                    record["status"] = "rolled-back"
+                except Exception as rollback:
+                    record.update(status="needs-recovery", recovery_error=str(rollback))
+                durable_json(record_path, record)
+                raise
+            if plan["action"] == "package":
+                self._package(plan, state, task)
+        except Exception as exc:
+            latest = self.task(plan["job_id"])
+            latest.update(status="package-failed" if latest.get("stage") == "packaging" else "organize-failed", error=str(exc))
+            latest["recovery_status"] = record["status"]
+            durable_json(job / "task.json", latest)
+    def _package(self, plan, state, task):
+        job = self.task_path(plan["job_id"])
+        task.update(status="running", stage="packaging")
+        durable_json(job / "task.json", task)
+        self.sessions.verify(state)
+        require(sha256(plan["catalog_file"]) == plan["mapping_sha256"], "已固定的映射文件发生变化，请提供原版本后重试")
+        order = package_order(state)
+        write_json(job / "package-order-v2.json", order)
+        output, report = image_zip.build(state["root"], order, plan["mapping"], job / "packages",
+                                        order_path=job / "package-order-v2.json", mapping_path=plan["catalog_file"])
+        for index, item in enumerate(report["packages"], 1):
+            old = output / item["name"]
+            name = f"{state['product']}_ASIN_{index:02d}.zip"
+            valid_name(name)
+            new = output / name
+            require(not new.exists(), "ZIP 交付名称已存在")
+            old.rename(new)
+            item.update(name=name, path=str(new))
+        write_json(output / "report.json", report)
+        task.update(status="packaged", stage="done", zip_output=str(output), packages=report["packages"],
+                    zip_files=[r["path"] for r in report["packages"]], image_count=report["image_count"])
+        durable_json(job / "task.json", task)
+
+    def retry_package(self, job_id, *, background=True):
+        with self.guard, self.sessions.lock:
+            task = self.task(job_id)
+            require(task["status"] == "package-failed", "只有打包失败的批次可以重试 ZIP")
+            job = self.task_path(job_id)
+            plan = load_json(job / "plan-v3.json")
+            state = self.sessions.load(plan["session_id"])
+            require(state["last_job"] == job_id and state["revision"] == task["revision_after"], "整理后任务已有变化，不能用过期批次重试")
+            require(state["session_id"] not in self.sessions.busy, "任务正在执行")
+            require(path_key(state["root"]) not in self.running_roots, "同一图片目录有其他批次正在执行")
+            self.sessions.verify(state)
+            self.sessions.busy.add(state["session_id"])
+            self.running_roots.add(path_key(state["root"]))
+            task.update(status="queued", stage="packaging", worker_pid=os.getpid())
+            durable_json(job / "task.json", task)
+            def run():
+                try:
+                    self._package(plan, state, task)
+                except Exception as exc:
+                    latest = self.task(job_id)
+                    latest.update(status="package-failed", error=str(exc))
+                    durable_json(job / "task.json", latest)
+                finally:
+                    self._release(plan)
+            if background:
+                threading.Thread(target=run, daemon=True).start()
+            else:
+                run()
+            return self.task(job_id)
+
+    def undo(self, job_id):
+        with self.guard, self.sessions.lock:
+            task = self.task(job_id)
+            session_id = task["session_id"]
+            require(session_id not in self.sessions.busy, "任务正在执行")
+            state = self.sessions.load(session_id)
+            require(path_key(state["root"]) not in self.running_roots, "同一图片目录有其他批次正在执行")
+            record_path = self.task_path(job_id) / "organize-record.json"
+            record = load_json(record_path)
+            require(record["status"] in {"applied", "moving", "needs-recovery"}, "该批次尚未执行或已经撤销")
+            require(state["last_job"] == job_id or record["status"] in {"moving", "needs-recovery"}, "请先撤销较新的整理批次")
+            if record["status"] == "applied":
+                self.sessions.verify(state)
+            try:
+                transition(record, record_path, "old")
+            except Exception as exc:
+                record["undo_error"] = str(exc)
+                if record["status"] == "moving":
+                    record["status"] = "needs-recovery"
+                durable_json(record_path, record)
+                raise
+            record.update(status="undone", undone_at=now())
+            durable_json(record_path, record)
+            before = load_json(self.task_path(job_id) / "plan-v3.json")["before"]
+            before["revision"] = state["revision"] + 1
+            before["last_job"] = before["history"][-1] if before["history"] else None
+            self.sessions.verify(before)
+            self.sessions.persist(before)
+            task.update(status="undone", stage="undone")
+            durable_json(self.task_path(job_id) / "task.json", task)
+            return before
+
+
+def package_order(state):
+    root = Path(state["root"])
+    selected = [f for f in state["files"] if f["position"] is not None]
+    records = [{"path": Path(f["source_path"]).relative_to(root).as_posix(), "size": f["size"], "sha256": f["sha256"],
+                "source_number": f["position"]} for f in selected]
+    groups = []
+    for i, color in enumerate(dict.fromkeys(f["color"] for f in selected)):
+        rows = sorted((f for f in selected if f["color"] == color), key=lambda f: f["position"])
+        paths = [Path(f["source_path"]).relative_to(root).as_posix() for f in rows]
+        groups.append({"id": f"g{i}", "label": color, "order": paths, "excluded": [], "confirmed": True,
+                       "confirmed_at": now(), "slots": {p: slot(f["position"]) for p, f in zip(paths, rows)}})
+    return {"format": "glassbox-image-order", "format_version": 2, "kind": "confirmed", "operation": "pack-only",
+            "folder_name": root.name, "product": state["product"], "catalog_version": state["catalog_version"],
+            "files": records, "groups": groups, "untouched": [], "unmarked_policy": "keep"}

@@ -1,0 +1,434 @@
+'use strict';
+
+const nativeDrop = {busy: false, plan: null, depth: 0};
+const fileName = path => String(path || '').split(/[\\/]/).pop();
+const isRunning = task => ['queued', 'running'].includes(task?.status);
+
+const colorSwatches = {
+  black:'#252525', white:'#fdfdfa', cream:'#f4e6c9', ivory:'#f9f5e5', offwhite:'#f1efe6',
+  apricot:'#e8b999', beige:'#d7c5a7', khaki:'#beaa80', camel:'#bb8c62', tan:'#ccab86',
+  red:'#b9343d', burgundy:'#791d37', wine:'#7f2945', winered:'#82233a', brickred:'#a54737',
+  blue:'#3f70b2', royalblue:'#3155b5', lightblue:'#a4cde7', navy:'#263650', navyblue:'#263650',
+  skyblue:'#8bc4e6', denim:'#52768f', teal:'#307e83', turquoise:'#4eafa8',
+  green:'#478058', darkgreen:'#315646', olive:'#828452', sage:'#9aa98b', forestgreen:'#335e47',
+  armygreen:'#6c7352', mint:'#addaca', grey:'#919598', gray:'#919598', charcoal:'#52575a',
+  lightgray:'#c9cccd', lightgrey:'#c9cccd', darkgrey:'#64696c', darkgray:'#64696c',
+  brown:'#82583e', coffee:'#76503d', chocolate:'#623e32', pink:'#e4a1b8', hotpink:'#d45f95',
+  blush:'#e7baba', rose:'#c97b8f', purple:'#806096', lavender:'#b1a0cd', lilac:'#bea6d3',
+  yellow:'#e4c854', mustard:'#b79b36', orange:'#df9853', coral:'#d78372', silver:'#b4bdc2', gold:'#c4a558',
+  黑:'#252525', 白:'#fdfdfa', 杏:'#e8b999', 米:'#d7c5a7', 卡其:'#beaa80', 棕:'#82583e',
+  红:'#b9343d', 酒红:'#7f2945', 蓝:'#3f70b2', 浅蓝:'#a4cde7', 藏蓝:'#263650', 深蓝:'#263650',
+  绿:'#478058', 灰:'#919598', 浅灰:'#c9cccd', 粉:'#e4a1b8', 紫:'#806096', 黄:'#e4c854', 橙:'#df9853'
+};
+paint = function(color) {
+  const key = String(color || '').toLowerCase().replace(/[\s_-]/g,'').replace(/色$/,'');
+  return Object.hasOwn(colorSwatches,key) ? colorSwatches[key] : '#90958e';
+};
+
+function prettyTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(+date) ? '' : date.toLocaleString('zh-CN', {hour12:false, timeZone:'Asia/Shanghai'});
+}
+
+recent = async function() {
+  const values = await api('/api/recent');
+  $('recent').innerHTML = values.map(row => {
+    const name = fileName(row.root), sku = row.product && name !== row.product ? row.product + ' · ' : '';
+    return `<button class="recent" data-session="${esc(row.session_id)}" title="${esc(row.root)}"><b>${esc(name)}</b><br><small>${esc(sku + prettyTime(row.updated_at))}</small></button>`;
+  }).join('') || '<small>还没有排图记录。</small>';
+};
+
+const previousRender34 = render;
+render = function() {
+  previousRender34();
+  $('task-heading').hidden = $('task-sidebar').hidden = !S.session;
+  $('end-session').disabled = S.working || nativeDrop.busy;
+  for (const button of $('recent').querySelectorAll('button')) button.disabled = S.working || nativeDrop.busy;
+  if (S.session) {
+    $('folder-title').textContent = S.session.product || fileName(S.session.root);
+    $('root-path').textContent = S.session.root;
+  }
+};
+
+const baseNotice34 = notice;
+notice = function(message, error=false) {
+  const dialog = document.activeElement?.closest('dialog[open]') || [...document.querySelectorAll('dialog[open]')].pop();
+  if (error && dialog) {
+    let alert = dialog.querySelector('.dialog-error');
+    if (!alert) {
+      alert = document.createElement('p');
+      alert.className = 'dialog-error';
+      alert.setAttribute('role','alert');
+      const buttons = [...dialog.children].findLast(node => node.classList.contains('actions'));
+      dialog.insertBefore(alert, buttons || null);
+    }
+    alert.textContent = message;
+    alert.scrollIntoView({block:'nearest'});
+    return;
+  }
+  if (error && S.job?.status?.endsWith('failed') && !$('result').hidden && message === S.job.error) {
+    $('notice').hidden = true;
+    return;
+  }
+  baseNotice34(message,error);
+};
+for (const dialog of document.querySelectorAll('dialog')) {
+  dialog.addEventListener('close', () => dialog.querySelector('.dialog-error')?.remove());
+  dialog.addEventListener('click', event => {
+    if (event.target.closest('button')) dialog.querySelector('.dialog-error')?.remove();
+  }, true);
+}
+
+// Use the shortest unambiguous end of each path, including parent directories only for homonyms.
+function fileLabels(paths) {
+  const names = new Map(), labels = new Map();
+  for (const path of new Set(paths)) {
+    const key = fileName(path).toLowerCase(), group = names.get(key) || [];
+    group.push({path,parts:path.split(/[\\/]/)});
+    names.set(key,group);
+  }
+  for (const group of names.values()) {
+    for (const item of group) {
+      let n = 1;
+      while (n < item.parts.length && group.some(other => other !== item &&
+          other.parts.slice(-n).join('/').toLowerCase() === item.parts.slice(-n).join('/').toLowerCase())) n++;
+      labels.set(item.path,item.parts.slice(-n).join('/'));
+    }
+  }
+  return labels;
+}
+
+function asinDetails(values) {
+  const list = document.createElement('details'), summary = document.createElement('summary');
+  list.className = 'asin-list';
+  summary.textContent = values.length + ' 个 ASIN';
+  list.append(summary);
+  list.addEventListener('toggle', () => {
+    if (!list.open || list.children.length > 1) return;
+    const names = document.createElement('small');
+    names.textContent = values.join('、');
+    list.append(names);
+  });
+  return list;
+}
+
+function showReviewGroups(mount, rows) {
+  const groups = new Map(), labels = fileLabels(rows.map(row => row.source));
+  for (const row of rows) {
+    const color = row.color || '待指定颜色';
+    if (!groups.has(color)) groups.set(color,[]);
+    groups.get(color).push(row);
+  }
+  mount.replaceChildren();
+  for (const [color,files] of groups) {
+    const group = document.createElement('details'), heading = document.createElement('summary');
+    group.className = 'review-group';
+    const count = files.reduce((total,row) => total + (row.asins?.length || 0),0);
+    heading.textContent = `${color} · ${files.length} 张源图` + (count ? ` → ${count} 张成品` : '');
+    group.append(heading);
+    group.addEventListener('toggle', () => {
+      if (!group.open || group.children.length > 1) return;
+      const ul = document.createElement('ul');
+      ul.className = 'review-files';
+      for (const row of files) {
+        const li = document.createElement('li');
+        li.textContent = labels.get(row.source) + ' → ' + row.description;
+        if (row.asins?.length) li.append(asinDetails(row.asins));
+        ul.append(li);
+      }
+      group.append(ul);
+    });
+    mount.append(group);
+  }
+}
+
+function drawOrganizePreview34(plan, action) {
+  const rows = plan.summary;
+  const renamed = rows.filter(r => fileName(r.old) !== fileName(r.new)).length;
+  const moving = rows.filter(r => r.extra && r.old !== r.new).length;
+  const archived = rows.filter(r => r.extra && r.old === r.new).length;
+  const restoring = rows.filter(r => !r.extra && r.old !== r.new &&
+    r.old.split(/[\\/]/).slice(0,-1).join('/') !== r.new.split(/[\\/]/).slice(0,-1).join('/')).length;
+  const lines = [`${plan.handled_colors.map(c=>c||'待指定颜色').join('、')} · ${rows.length} 张源图`];
+  if (action !== 'organize') lines[0] += ` → ${plan.asin_count} 个 ASIN、${plan.output_count} 张成品`;
+  lines.push(`改名 ${renamed} 张 · 移入备用目录 ${moving} 张 · 已在备用目录 ${archived} 张` +
+    (restoring ? ` · 从备用目录取回 ${restoring} 张` : ''));
+  if (plan.untouched_colors.length) lines.push('本次跳过 ' + plan.untouched_colors.map(c=>c||'待指定颜色').join('、'));
+  $('preview-summary').textContent = lines.join('\n');
+  $('preview-root').textContent = (plan.delivery_root ? '输出目录 ' + plan.delivery_root : '原图目录 ' + plan.root);
+  showReviewGroups($('preview-rows'), rows.map(r => {
+    let description = fileName(r.new);
+    if (r.extra) description = r.old === r.new ? '已在备用目录' : '移入备用目录';
+    else if (r.slot) description = `${r.slot} · ${description}`;
+    return {color:r.color,source:r.old,description,asins:!r.extra && action !== 'organize' ? plan.asin_by_color?.[r.color] : []};
+  }));
+}
+
+function drawSlotPreview34(plan) {
+  const rows = new Map();
+  for (const e of plan.entries) {
+    if (!rows.has(e.id)) rows.set(e.id,{source:e.source,color:e.color,description:e.slot,asins:[]});
+    rows.get(e.id).asins.push(e.asin);
+  }
+  const summary = [
+    `仅生成 ${plan.slots.join('、')} · ${plan.colors.length} 个颜色 · ${rows.size} 张源图 → ${plan.asin_count} 个 ASIN、${plan.output_count} 张成品`,
+    plan.missing.length ? '缺位 ' + plan.missing.map(m=>m.color+' 缺 '+m.slots.join('、')).join('；') + '。本次只生成已有位置。' : '所选位置齐全。'
+  ];
+  $('slot-preview-summary').textContent = summary.join('\n');
+  $('slot-preview-path').textContent = '输出目录 ' + plan.delivery_root;
+  showReviewGroups($('slot-preview-rows'), [...rows.values()]);
+}
+
+function drawPreparationPreview34(plan) {
+  const merge = plan.mode === 'merge', names = fileLabels(plan.rows.map(r=>r.source));
+  const changed = plan.rows.filter(r=>fileName(r.source) !== fileName(r.destination)).length;
+  $('prep-summary').textContent = merge
+    ? `${plan.sources.length} 个源文件夹 · 复制 ${plan.rows.length} 张图片 · ${changed} 张避让重名 · 跳过 ${plan.skipped_non_images} 个非图片文件\n合并目录 ${plan.destination}`
+    : `将给 ${changed} 张图片加后缀 · 跳过 ${plan.skipped_non_images} 个非图片文件\n原图目录 ${plan.sources[0]}`;
+  $('prep-table').open = false;
+  $('prep-rows').replaceChildren();
+  $('prep-table').ontoggle = () => {
+    if (!$('prep-table').open || $('prep-rows').childElementCount) return;
+    for (const r of plan.rows) {
+      const li = document.createElement('li');
+      li.textContent = `${names.get(r.source)} → ${fileName(r.destination)}`;
+      $('prep-rows').append(li);
+    }
+  };
+}
+
+renderResult = function() {
+  const el = $('result'), job = S.job;
+  if (!job) { el.hidden = true; el.replaceChildren(); return; }
+  const running = isRunning(job), status = job.status, failed = status.endsWith('failed');
+  const imageCount = job.image_count ?? 0, zips = job.zip_files || [];
+  const reviewed = status === 'review-pack-failed', retry = status === 'package-failed';
+  const scope = job.operation === 'export-only'
+    ? `仅生成 ${job.slots.join('、')} · ${job.colors.join('、')}`
+    : job.scope?.mode === 'colors' ? '处理颜色 ' + job.scope.colors.join('、') : '本批处理全部颜色';
+  const path = status === 'packaged' ? (job.zip_output || job.delivery_root)
+    : job.images_dir || job.delivery_root;
+  let message;
+  if (running) message = job.stage === 'organizing' ? '正在整理原图…' : '正在处理并校验文件…';
+  else if (status === 'packaged') message = `已生成 ${zips.length} 个 ZIP · 共 ${imageCount} 张图`;
+  else if (status === 'images-ready') message = `已生成 ${imageCount} 张 ASIN 图片`;
+  else if (status === 'organized') message = '原图整理完成';
+  else if (status === 'undone') message = '已撤销本批操作';
+  else if (retry) message = (job.operation === 'export-only' ? '成品输出失败' : '已整理原图，成品输出失败') + ' · ' + job.error;
+  else if (reviewed) message = '检查后打包失败 · ' + job.error;
+  else message = '本批未完成 · ' + (job.error || status);
+  if (job.naming_undo_status === 'undone') message += ' · 本批命名已撤销';
+  const button = (action,label) => `<button data-job-action="${action}">${label}</button>`;
+  const primary = [];
+  if (retry) primary.push(button('retry','只重试输出'));
+  if (reviewed) primary.push(button('pack','重新检查并打包'));
+  if (status === 'packaged') primary.push(button('open','打开输出目录'));
+  if (status === 'images-ready') primary.push(button('images','打开 ASIN 图片'),button('pack','检查后生成 ZIP'));
+  if (job.recovery_status === 'needs-recovery' && job.operation !== 'export-only') primary.push(button('undo','恢复中断操作'));
+  const links = zips.map((p,i) => `<a href="/api/download/${esc(job.task_id)}/${i}">${esc(fileName(p))}</a>`);
+  if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
+  if (job.operation !== 'export-only' && ['organized','packaged','images-ready','package-failed'].includes(status)
+      && job.naming_undo_status !== 'undone' && job.recovery_status !== 'needs-recovery') links.push(button('undo','撤销本批命名'));
+  const isOpen = el.dataset.task === job.task_id && el.querySelector('.result-info')?.open;
+  el.dataset.task = job.task_id;
+  el.hidden = false;
+  el.className = 'result' + (failed ? ' error' : '');
+  el.innerHTML = `<div class="result-head"><b>${esc(message)}</b><div class="result-actions">${primary.join('')}</div></div>` +
+    (job.warning ? `<p>${esc(job.warning)}</p>` : '') +
+    (running ? '<div class="progress-bar"><i></i></div>' :
+      `<details class="result-info"${isOpen ? ' open':''}><summary>本批详情</summary><p>${esc(scope)}</p>${path?`<p class="path">${esc(path)}</p>`:''}<div class="actions">${links.join('')}</div></details>`);
+};
+
+function hideDropHint() {
+  nativeDrop.depth = 0;
+  $('external-drop-hint').hidden = true;
+}
+function externalFiles(event) {
+  const types = [...(event.dataTransfer?.types || [])];
+  return types.includes('Files') && !types.includes('application/x-glassbox-image') && !dragId;
+}
+function mayReceiveDrop() {
+  return !S.working && !nativeDrop.busy && $('busy').hidden && !document.querySelector('dialog[open]');
+}
+document.addEventListener('dragenter', event => {
+  if (!externalFiles(event)) return;
+  event.preventDefault();
+  if (!mayReceiveDrop()) return;
+  nativeDrop.depth++;
+  $('external-drop-hint').textContent = S.session ? '松手，给当前款补图' : '松手，打开拖入的素材';
+  $('external-drop-hint').hidden = false;
+},true);
+document.addEventListener('dragover', event => {
+  if (!externalFiles(event)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.dataTransfer.dropEffect = mayReceiveDrop() ? 'copy' : 'none';
+},true);
+document.addEventListener('dragleave', event => {
+  if (externalFiles(event) && --nativeDrop.depth <= 0) hideDropHint();
+},true);
+document.addEventListener('dragend', hideDropHint);
+window.addEventListener('blur',hideDropHint);
+document.addEventListener('drop', event => {
+  if (!externalFiles(event)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  hideDropHint();
+  if (!mayReceiveDrop()) return;
+  try {
+    const bridge = window.chrome?.webview;
+    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.0 启动入口直接拖入，或点击“选择图片目录”。');
+    const files = [...event.dataTransfer.files];
+    if (!files.length) throw Error('没有读到可用的本地文件或文件夹，请从资源管理器重新拖入。');
+    bridge.postMessageWithAdditionalObjects({kind:'glassbox-drop'},files);
+  } catch (error) { notice(error.message,true); }
+},true);
+
+async function installDropSession(plan, result) {
+  const state = result.session;
+  if (plan.kind === 'append' && S.session?.session_id === state.session_id) {
+    const previous = new Set(S.files.map(f=>f.id)), history = S.history;
+    const checked = new Set(S.checked), failed = new Set(S.failed);
+    const added = state.files.filter(f=>!previous.has(f.id));
+    setSession(state);
+    // Undoing an earlier layout change must keep newly registered files.
+    S.history = history.map(h => ({...h, files:[...h.files,...M.clone(added)]}));
+    S.checked = checked;
+    S.failed = failed;
+    render();
+  } else {
+    await syncCatalog(state);
+    setSession(state);
+    S.job = null;
+    const last = state.pending_job || state.last_output_job || state.last_job;
+    if (last) {
+      S.job = await api('/api/task/' + last);
+      if (isRunning(S.job)) await pollJob(last);
+    }
+    renderResult();
+    window.scrollTo({top:0});
+  }
+  await recent();
+}
+
+async function applyDrop(plan, choice) {
+  const result = await api('/api/drop/apply',{preview_id:plan.preview_id,...(choice ? {choice} : {})});
+  await installDropSession(plan, result);
+  if ($('drop-dialog').open) $('drop-dialog').close();
+  const count = result.added_count;
+  notice(plan.kind === 'append' ? (count ? `已补入 ${count} 张图片，原有排位已保留。` : '没有新图片')
+    : choice === 'resume' ? '已继续上次排图' : `已打开 ${result.session.files.length} 张图片`);
+}
+
+function describeDrop(plan) {
+  nativeDrop.plan = plan;
+  const resume = plan.kind === 'resume';
+  $('drop-title').textContent = resume ? '这个文件夹有排图草稿' : plan.kind === 'append' ? '确认补入当前款' : '将所选图片复制到新任务';
+  $('drop-resume').hidden = $('drop-new').hidden = !resume;
+  $('drop-apply').hidden = resume;
+  $('drop-apply').textContent = plan.kind === 'append' ? '确认补图' : '确认复制并开始排图';
+  $('drop-summary').textContent = resume
+    ? `${fileName(plan.root)}\n上次排图 ${prettyTime(plan.recent?.updated_at)}`
+    : `新增 ${plan.added_count} 张 · 其中 ${plan.copy_count} 张从外部复制 · ${plan.collision_count} 张避让重名\n复制位置 ${plan.copy_to}`;
+  const changes = plan.conflicts || [];
+  $('drop-conflicts').replaceChildren();
+  if (changes.length) {
+    const info = document.createElement('details'), title = document.createElement('summary');
+    title.textContent = '查看重名对照';
+    const list = document.createElement('ul'), labels = fileLabels(changes.map(c=>c.source));
+    for (const c of changes) {
+      const li = document.createElement('li'); li.textContent = `${labels.get(c.source)} → ${fileName(c.name)}`; list.append(li);
+    }
+    info.append(title,list);
+    $('drop-conflicts').append(info);
+  }
+  $('drop-dialog').showModal();
+}
+
+async function receivePaths(paths, append=true) {
+  if (!mayReceiveDrop()) return;
+  if (!Array.isArray(paths) || !paths.length || paths.some(p=>typeof p !== 'string' || !p.trim())) throw Error('请拖入本地图片或文件夹。');
+  nativeDrop.busy = true;
+  busy(true,'正在读取拖入的素材…');
+  try {
+    await scopeQueue.catch(()=>{});
+    await flush();
+    const plan = await api('/api/drop/preview',{paths,session_id:append ? S.session?.session_id : undefined});
+    if (plan.kind === 'merge') {
+      $('prep-mode').value = 'merge';
+      $('prep-sources').value = plan.paths.join('\n');
+      $('prep-summary').textContent = '选择合并副本的保存位置，然后预览。';
+      $('prep-table').hidden = true;
+      T33.prepTask = null;
+      prepMode(); renderPrepTask();
+      await prepHistory();
+      $('prep-dialog').showModal();
+    } else if (plan.kind === 'resume' || plan.copy_count > 0) {
+      describeDrop(plan);
+    } else if (plan.kind === 'append' && !plan.added_count) {
+      notice('没有新图片');
+    } else await applyDrop(plan);
+  } finally {
+    nativeDrop.busy = false;
+    busy(false); render();
+  }
+}
+
+for (const [id,choice] of [['drop-new','new'],['drop-resume','resume'],['drop-apply',null]]) {
+  $(id).onclick = guarded(async () => {
+    if (!nativeDrop.plan || nativeDrop.busy) return;
+    nativeDrop.busy = true;
+    const buttons = [...$('drop-dialog').querySelectorAll('button')];
+    for (const b of buttons) b.disabled = true;
+    try { await applyDrop(nativeDrop.plan,choice); }
+    finally { for (const b of buttons) b.disabled = false; nativeDrop.busy = false; render(); }
+  });
+}
+$('drop-dialog').addEventListener('cancel', e => { if (nativeDrop.busy) e.preventDefault(); });
+$('drop-dialog').addEventListener('close', () => { nativeDrop.plan = null; });
+window.chrome?.webview?.addEventListener('message', event => {
+  const message = event.data;
+  if (message?.kind === 'glassbox-paths') receivePaths(message.paths).catch(e=>notice(e.message,true));
+  if (message?.kind === 'glassbox-drop-error') notice(message.error,true);
+});
+
+async function pickFolder34() {
+  if (!mayReceiveDrop()) return;
+  busy(true,'请选择商品图片目录…');
+  let selection;
+  try { selection = await api('/api/select',{kind:'images'}); }
+  finally { busy(false); }
+  if (selection.path) await receivePaths([selection.path],false);
+}
+$('open-folder').onclick = $('open-empty').onclick = guarded(pickFolder34);
+$('open-path').onclick = guarded(() => receivePaths([$('input-path').value.trim().replace(/^"|"$/g,'')],false));
+$('recent').onclick = guarded(e => {
+  const button = e.target.closest('[data-session]');
+  if (button && mayReceiveDrop()) return loadSession(button.dataset.session);
+});
+
+$('end-session').onclick = guarded(async () => {
+  if (!S.session || !mayReceiveDrop()) return;
+  nativeDrop.busy = true;
+  busy(true,'正在保存本次排图…');
+  try {
+    await scopeQueue.catch(()=>{});
+    await flush();
+    localStorage.removeItem('glassbox-v32-last');
+    S.session = null;
+    S.files = []; S.extra = []; S.history = [];
+    S.active = null; S.job = null; S.preview = null; S.checked.clear(); S.failed.clear();
+    S.scope = {mode:'all',colors:[]}; S.catalog = S.latestCatalog; S.dirty = S.saved = 0;
+    $('input-path').value = $('sku-input').value = '';
+    $('more-actions').open = false;
+    renderResult(); render();
+    window.scrollTo({top:0});
+    await recent(); notice('本次已保存，可以拖入下一款。');
+  } finally { nativeDrop.busy = false; busy(false); render(); }
+});
+
+$('more-actions').addEventListener('click', e => { if (e.target.closest('button')) $('more-actions').open = false; });
+document.addEventListener('click', e => { if (!e.target.closest('#more-actions')) $('more-actions').open = false; });
+render();
+initializePage().catch(e=>notice(e.message,true));

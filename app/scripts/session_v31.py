@@ -1,0 +1,116 @@
+"""3.1 sessions: output settings and content revisions independent of UI state."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+
+import catalog_data
+from image_zip import color_key, load_json, require
+from rename_files import durable_json
+from session_v3 import Sessions as LegacySessions, slot
+
+VERSION = "3.1.0"
+
+
+def content_signature(state):
+    value = {"product": state.get("product"), "catalog_version": state.get("catalog_version"),
+             "files": [{k: row.get(k) for k in ("id", "source_path", "file_id", "size", "sha256", "color", "position")}
+                       for row in sorted(state["files"], key=lambda row: row["id"])]}
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+class Sessions(LegacySessions):
+    def load(self, session_id):
+        value = super().load(session_id)
+        value.setdefault("content_revision", value["revision"])
+        value.setdefault("drag_behavior", "insert")
+        return value
+
+    def persist(self, state):
+        path = self.file(state["session_id"])
+        previous = load_json(path) if path.exists() else None
+        old_revision = previous.get("content_revision", previous["revision"]) if previous else -1
+        changed = previous is None or content_signature(previous) != content_signature(state)
+        state["content_revision"] = old_revision + int(changed)
+        state["tool_version"] = VERSION
+        state.setdefault("drag_behavior", "insert")
+        super().persist(state)
+
+    def update(self, session_id, payload):
+        with self.lock:
+            require(session_id not in self.busy, "该任务正在执行，请稍候")
+            state = self.load(session_id)
+            require(payload.get("revision") == state["revision"], "页面数据已过期，请重新载入任务")
+            rows = payload.get("layout")
+            require(isinstance(rows, list) and len(rows) == len(state["files"]), "图片布局不完整")
+            original = {row["id"]: row for row in state["files"]}
+            used, occupied = set(), set()
+            for row in rows:
+                uid, color, n = row.get("id"), row.get("color"), row.get("position")
+                require(uid in original and uid not in used, "图片重复或不属于当前任务")
+                used.add(uid)
+                require(color is None or isinstance(color, str) and color_key(color), "颜色名称无效")
+                if n is not None:
+                    slot(n)
+                    require(color and original[uid]["supported"], "图片缺少颜色或格式无法用于槽位")
+                    key = color_key(color), n
+                    require(key not in occupied, "同色同位置有多张图片")
+                    occupied.add(key)
+                original[uid].update(color=color, position=n)
+            version = payload.get("catalog_version", state["catalog_version"])
+            if version:
+                self.catalog(version)
+            product = payload.get("product", state["product"])
+            if product and (product != state["product"] or version != state["catalog_version"]):
+                product = catalog_data.resolve_product(self.catalog(version), product)
+            extra = payload.get("extra_colors", state["extra_colors"])
+            require(isinstance(extra, list) and all(isinstance(c, str) and color_key(c) for c in extra), "新增颜色无效")
+            behavior = payload.get("drag_behavior", state["drag_behavior"])
+            require(behavior in {"insert", "swap"}, "未知拖动方式")
+            state.update(product=product, catalog_version=version, extra_colors=list(dict.fromkeys(extra)),
+                         revision=state["revision"] + 1, drag_behavior=behavior,
+                         mode="click" if payload.get("mode") == "click" else "drag",
+                         display="slots" if payload.get("display") == "slots" else "numbers",
+                         active_color=payload.get("active_color", state.get("active_color")))
+            self.persist(state)
+            return state
+
+    def export(self, state, *, confirmed=False):
+        value = super().export(state, confirmed=confirmed)
+        value.update(tool_version=VERSION, content_revision=state.get("content_revision", state["revision"]))
+        value["ui"]["drag_behavior"] = state.get("drag_behavior", "insert")
+        return value
+
+    def settings(self):
+        path = self.workspace / "preferences-v31.json"
+        return load_json(path) if path.exists() else {"output_root": None}
+
+    def set_output(self, directory):
+        with self.lock:
+            require(not self.busy, "请等待当前文件操作完成后修改输出目录")
+            path = Path(str(directory).strip().strip('"')).resolve()
+            require(path.is_dir(), "输出目录不存在，请选择已有目录")
+            data = {"output_root": str(path), "version": VERSION}
+            durable_json(self.workspace / "preferences-v31.json", data)
+            return data
+
+    def switch_preview(self, session_id, version=None):
+        state = self.load(session_id)
+        current = self.catalog(version)
+        require(current["version"], "尚未导入商品报告")
+        if state["product"]:
+            catalog_data.resolve_product(current, state["product"])
+        old = self.catalog(state["catalog_version"]) if state["catalog_version"] else {}
+        changes = catalog_data.diff_catalog(old, current)
+        return {"session_id": session_id, "revision": state["revision"], "version": current["version"],
+                "source": current["source"], "changes": {k: len(v) for k, v in changes.items()},
+                "change_details": {k: v[:50] for k, v in changes.items()}}
+
+    def switch_catalog(self, session_id, version, revision):
+        with self.lock:
+            self.switch_preview(session_id, version)
+            state = self.load(session_id)
+            return self.update(session_id, {"revision": revision, "catalog_version": version,
+                "layout": copy.deepcopy(state["files"]), **{k: state.get(k) for k in ("product", "extra_colors", "mode", "display", "active_color", "drag_behavior")}})

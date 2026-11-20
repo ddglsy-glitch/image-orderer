@@ -1,0 +1,4 @@
+interface:
+  display_name: "图序与本地图包工作流"
+  short_description: "拖入文件夹排图、补图与改名，按颜色和槽位生成 ASIN 图片或 ZIP"
+  default_prompt: "使用 $amazon-image-zip，根据需要准备文件夹、排图整理，或按颜色与槽位只生成成品；先区分是否需要改原图。"

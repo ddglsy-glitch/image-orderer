@@ -1,0 +1,264 @@
+"""Authenticated loopback-only GUI bridge. No arbitrary path or command endpoint."""
+from __future__ import annotations
+
+import argparse
+import copy
+import hmac
+import json
+import mimetypes
+import os
+import secrets
+import subprocess
+import sys
+import threading
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+from image_zip import InputError, load_json, require
+from pipeline_v3 import Pipeline
+from rename_files import durable_json
+from session_v3 import Sessions, VERSION
+
+ASSETS = Path(__file__).resolve().parent.parent / "assets"
+
+
+def native_picker():
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    executable = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
+    result = subprocess.run([str(executable), "-X", "utf8", str(Path(__file__).with_name("folder_picker_v3.py"))],
+                            capture_output=True, text=True, encoding="utf-8", creationflags=flags)
+    require(result.returncode == 0, "选择目录失败：" + result.stderr[-800:])
+    return json.loads(result.stdout)["path"]
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, workspace, *, port=0, picker=None, token=None):
+        self.sessions = Sessions(workspace)
+        self.pipeline = Pipeline(self.sessions)
+        self.picker = picker or native_picker
+        self.token = token or secrets.token_hex(32)
+        self.picker_lock = threading.Lock()
+        super().__init__(("127.0.0.1", port), Handler)
+        self.origin = f"http://127.0.0.1:{self.server_port}"
+
+    @property
+    def start_url(self):
+        return self.origin + "/?key=" + self.token
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: LocalServer
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *_):
+        pass  # Never log URLs containing the bootstrap token or image paths.
+
+    def send_data(self, value, code=200, content_type="application/json; charset=utf-8", *, filename=None, cookie=False):
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        elif isinstance(value, str):
+            value = value.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(value)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'nonce-" + self.server.token + "'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'")
+        if cookie:
+            self.send_header("Set-Cookie", f"glassbox={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
+        if filename:
+            self.send_header("Content-Disposition", "attachment; filename=order.json; filename*=UTF-8''" + quote(filename))
+        self.end_headers()
+        self.wfile.write(value)
+
+    def send_file(self, path, *, download=False):
+        path = Path(path)
+        require(path.is_file(), "文件找不到")
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(path.stat().st_size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if download:
+            self.send_header("Content-Disposition", "attachment; filename=images.zip; filename*=UTF-8''" + quote(path.name))
+        self.end_headers()
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                self.wfile.write(chunk)
+
+    def authenticate(self, *, write=False):
+        require(self.headers.get("Host") == self.server.origin.removeprefix("http://"), "请求主机不合法")
+        origin = self.headers.get("Origin")
+        require(origin is None or origin == self.server.origin, "不接受其他网页发起的请求")
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except Exception:
+            pass
+        cookie = cookies.get("glassbox")
+        token = self.headers.get("X-Glassbox-Token", "")
+        has_header = hmac.compare_digest(token, self.server.token)
+        has_cookie = bool(cookie) and hmac.compare_digest(cookie.value, self.server.token)
+        require(has_header if write else has_header or has_cookie, "本机会话已失效，请通过启动器重新打开")
+
+    def body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        require(0 <= length <= 32 * 1024 * 1024, "请求数据过大")
+        value = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        require(isinstance(value, dict), "请求格式无效")
+        return value
+
+    def do_GET(self):
+        try:
+            url = urlsplit(self.path)
+            if url.path == "/":
+                require(self.headers.get("Host") == self.server.origin.removeprefix("http://"), "请求主机不合法")
+                key = parse_qs(url.query).get("key", [""])[0]
+                if not hmac.compare_digest(key, self.server.token):
+                    self.authenticate()
+                template = (ASSETS / "image-orderer-v3.html").read_text(encoding="utf-8")
+                boot = json.dumps({"token": self.server.token, "version": VERSION}, ensure_ascii=False).replace("<", "\\u003c")
+                template = template.replace("<!--BOOT-->", '<script nonce="' + self.server.token + '">window.BOOT=' + boot + ";</script>")
+                self.send_data(template, content_type="text/html; charset=utf-8", cookie=True)
+                return
+            self.authenticate()
+            if url.path in {"/assets/order-model-v3.js", "/assets/app-v3.js"}:
+                self.send_data((ASSETS / Path(url.path).name).read_bytes(), content_type="text/javascript; charset=utf-8")
+            elif url.path == "/api/health":
+                self.send_data({"version": VERSION, "workspace": str(self.server.sessions.workspace), "status": "ok"})
+            elif url.path == "/api/catalog":
+                self.send_data(self.server.sessions.catalog_public(parse_qs(url.query).get("version", [None])[0]))
+            elif url.path == "/api/recent":
+                self.send_data(self.server.sessions.recent())
+            elif url.path.startswith("/api/session/"):
+                state = self.server.sessions.load(url.path.split("/")[-1])
+                state["pending_job"] = self.server.pipeline.pending_job(state["session_id"])
+                self.send_data(state)
+            elif url.path.startswith("/api/task/"):
+                self.send_data(self.server.pipeline.task(url.path.split("/")[-1]))
+            elif url.path.startswith("/api/image/"):
+                with self.server.sessions.lock:
+                    parts = url.path.split("/")
+                    require(len(parts) == 5, "图片标识无效")
+                    state = self.server.sessions.load(parts[3])
+                    row = next((f for f in state["files"] if f["id"] == parts[4]), None)
+                    require(row is not None, "图片不属于该任务")
+                    from session_v3 import identity
+                    path = Path(row["source_path"])
+                    require(any(path.resolve().is_relative_to(p) for p in self.server.sessions.allowed(state)), "图片超出任务范围")
+                    require(path.is_file() and identity(path) == row["file_id"], "图片缺失或被替换")
+                    self.send_file(path)
+            elif url.path.startswith("/api/download/"):
+                parts = url.path.split("/")
+                require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
+                task = self.server.pipeline.task(parts[3])
+                require(task["status"] == "packaged", "这个批次没有可用的当前 ZIP")
+                index = int(parts[4])
+                require(0 <= index < len(task["zip_files"]), "ZIP 不存在")
+                path = Path(task["zip_files"][index])
+                require(path.resolve().is_relative_to(self.server.pipeline.task_path(task["task_id"]).resolve()), "ZIP 超出任务输出目录")
+                self.send_file(path, download=True)
+            else:
+                self.send_data({"error": "找不到此入口"}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (InputError, KeyError, ValueError, OSError, TypeError) as exc:
+            self.send_data({"error": str(exc)}, 403 if isinstance(exc, InputError) else 400)
+
+    def do_POST(self):
+        try:
+            self.authenticate(write=True)
+            data = self.body()
+            path = urlsplit(self.path).path
+            if path == "/api/open-folder":
+                require(not self.server.sessions.busy, "请等待当前文件操作结束再选择目录")
+                require(self.server.picker_lock.acquire(blocking=False), "目录选择窗口已经打开")
+                try:
+                    root = self.server.picker()
+                    result = self.server.sessions.open_root(root) if root else {"cancelled": True}
+                finally:
+                    self.server.picker_lock.release()
+            elif path == "/api/save":
+                result = self.server.sessions.update(data["session_id"], data)
+            elif path == "/api/import":
+                result = self.server.sessions.import_order(data["session_id"], data["order"])
+            elif path == "/api/preview":
+                plan = self.server.pipeline.prepare(data["session_id"], data.get("action", "package"),
+                                                    operation=data.get("operation", "organize"), targets=data.get("targets"))
+                result = {k: plan[k] for k in ("preview_id", "job_id", "revision", "action", "operation", "root", "archive_root", "summary", "output_count", "asin_count")}
+            elif path == "/api/export":
+                state = self.server.sessions.load(data["session_id"])
+                confirmed = data.get("kind") == "confirmed"
+                if confirmed:
+                    plan = self.server.pipeline.preview(data["preview_id"])
+                    require(plan["session_id"] == state["session_id"] and plan["revision"] == state["revision"], "预览已过期")
+                result = self.server.sessions.export(state, confirmed=confirmed)
+                if confirmed:
+                    result.update(operation=plan["operation"], action=plan["action"])
+                    if plan["operation"] == "rename-only":
+                        result["rename_targets"] = [{"id": r["id"], "name": Path(r["new"]).name} for r in plan["summary"]]
+                directory = self.server.sessions.file(state["session_id"]).parent / "exports"
+                directory.mkdir(exist_ok=True)
+                name = f"{Path(state['root']).name}-{'确认清单' if confirmed else '草稿'}-{secrets.token_hex(4)}.json"
+                durable_json(directory / name, result)
+                self.send_data(result, filename=name)
+                return
+            elif path == "/api/run":
+                result = self.server.pipeline.start(data["preview_id"])
+            elif path == "/api/retry":
+                result = self.server.pipeline.retry_package(data["job_id"])
+            elif path == "/api/undo":
+                result = self.server.pipeline.undo(data["job_id"])
+            elif path == "/api/open-output":
+                task = self.server.pipeline.task(data["job_id"])
+                job_root = self.server.pipeline.task_path(task["task_id"])
+                directory = Path(task.get("zip_output") or job_root)
+                require(directory.resolve().is_relative_to(job_root.resolve()), "输出目录超出该批次范围")
+                require(directory.is_dir(), "输出目录不存在")
+                if os.name == "nt":
+                    os.startfile(str(directory))
+                result = {"path": str(directory)}
+            elif path == "/api/exit":
+                require(not self.server.sessions.busy, "任务正在运行，结束后再退出")
+                self.send_data({"status": "stopping"})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            else:
+                self.send_data({"error": "不支持的操作"}, 404)
+                return
+            self.send_data(result)
+        except (InputError, KeyError, ValueError, OSError, TypeError) as exc:
+            self.send_data({"error": str(exc)}, 400)
+
+
+def serve(workspace, *, port=0, runtime=None):
+    server = LocalServer(workspace, port=port)
+    if runtime:
+        runtime = Path(runtime)
+        runtime.parent.mkdir(parents=True, exist_ok=True)
+        durable_json(runtime, {"port": server.server_port, "token": server.token, "pid": os.getpid(),
+                               "workspace": str(server.sessions.workspace), "version": VERSION})
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        server.server_close()
+        if runtime and runtime.exists():
+            data = load_json(runtime)
+            if data.get("pid") == os.getpid():
+                runtime.unlink()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--workspace", required=True)
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--runtime")
+    args = parser.parse_args()
+    serve(args.workspace, port=args.port, runtime=args.runtime)

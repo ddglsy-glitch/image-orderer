@@ -1,0 +1,19 @@
+{
+  "application": "ImageOrderer",
+  "version": "3.4.0",
+  "edition": "standalone",
+  "baseline": {
+    "source": "GlassBox",
+    "commit": "346f8e0b1eb04c9d9ce47df72a04b6f97f41ca56",
+    "application": "tools/amazon-image-zip/3.4.0",
+    "host": "tools/image-orderer/3.4.0"
+  },
+  "runtime": {
+    "platform": "Windows x64",
+    "python": "CPython 3.13 x64 with Tcl/Tk",
+    "python_wheels": "requirements.txt",
+    "webview2_runtime": "Evergreen",
+    "webview2_sdk": "host/sdk.json"
+  },
+  "data_location": ".local/workspace"
+}
