@@ -82,6 +82,11 @@ def clean_report(source):
     return records, issues
 
 
+def color_spelling(value):
+    """Compare cosmetic spelling differences while preserving punctuation."""
+    return "".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
 def build_index(records):
     products, lookup, all_colors = {}, {}, set()
     for row in records:
@@ -96,9 +101,7 @@ def build_index(records):
         spu = row["spu"]
         # Preserve source spelling; only resolve case-insensitive product aliases when unique.
         product = products.setdefault(spu, {"colors": {}, "blocked": []})
-        def spelling(value):
-            return "".join(unicodedata.normalize("NFKC", value).casefold().split())
-        canonical = next((c for c in product["colors"] if spelling(c) == spelling(row["color"])), row["color"])
+        canonical = next((c for c in product["colors"] if color_spelling(c) == color_spelling(row["color"])), row["color"])
         product.setdefault("color_aliases", {})[row["color"]] = canonical
         product["colors"].setdefault(canonical, [])
         if row["asin"] not in product["colors"][canonical]:

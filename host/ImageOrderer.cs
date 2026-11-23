@@ -23,7 +23,7 @@ namespace GlassBox.ImageOrderer
                 throw new ArgumentException("启动地址必须是本机图序首页");
             entry = entryPoint;
             profile = Path.GetFullPath(profileDirectory);
-            Text = "图序 3.4.0 · 独立版";
+            Text = "图序 3.4.1 · 独立版";
             Size = new Size(1380, 880);
             MinimumSize = new Size(780, 480);
             StartPosition = FormStartPosition.CenterScreen;

@@ -4,4 +4,4 @@ from session_v34 import VERSION
 
 class Pipeline(PreviousPipeline):
     version = VERSION
-    supported_versions = PreviousPipeline.supported_versions | {VERSION}
+    supported_versions = PreviousPipeline.supported_versions | {'3.4.0', VERSION}

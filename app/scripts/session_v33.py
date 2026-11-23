@@ -70,7 +70,10 @@ class Sessions(BaseSessions):
         entry = (self.hints() if hints is None else hints).get(self.hint_key(Path(path).name, digest))
         if not entry:
             return None
-        colors = {color_key(c): c for c in entry['colors'] if color_key(c)}
+        colors = {}
+        for label in entry['colors']:
+            if color_key(label):
+                colors.setdefault(catalog_data.color_spelling(label), label)
         return {'color': next(iter(colors.values())) if len(colors) == 1 else None,
                 'ambiguous': len(colors) > 1, 'products': entry.get('products', [])}
 
@@ -100,9 +103,10 @@ class Sessions(BaseSessions):
                 counters = {}
                 for row in state['files']:
                     color = row['color']
-                    n = counters.get(color_key(color), 0) + 1 if color and row['supported'] else None
+                    key = catalog_data.color_spelling(color) if color else None
+                    n = counters.get(key, 0) + 1 if key and row['supported'] else None
                     if n:
-                        counters[color_key(color)] = n
+                        counters[key] = n
                     row['position'] = n if n and n <= 9 else None
                 state['color_hint_warnings'] = warnings
                 state['active_color'] = next((f['color'] for f in state['files'] if f['color']), None)

@@ -163,16 +163,18 @@ class Sessions:
                 continue
             row = initial_rows[path_key(path)] if initial_rows is not None else scan_photo(path, root, known)
             color = row["color"]
-            n = counters.get(color, 0) + 1 if color and row["supported"] else None
+            key = catalog_data.color_spelling(color) if color else None
+            n = counters.get(key, 0) + 1 if key and row["supported"] else None
             if n is not None:
-                counters[color] = n
+                counters[key] = n
             row["position"] = n if n and n <= 9 else None
             files.append(row)
         require(files, "这个目录没有可识别的图片文件")
         state = {"format": "glassbox-image-session", "format_version": 3, "tool_version": VERSION,
                  "session_id": session_id or uuid.uuid4().hex, "root": str(root), "created_at": now(), "revision": 0,
                  "catalog_version": catalog["version"], "product": product, "files": files, "archive_roots": [],
-                 "extra_colors": [], "mode": "drag", "display": "numbers", "active_color": next(iter(counters), colors[0] if colors else None),
+                 "extra_colors": [], "mode": "drag", "display": "numbers", "active_color": next(
+                     (row["color"] for row in files if row["position"] is not None), colors[0] if colors else None),
                  "history": [], "last_job": None}
         if paths is not None:
             state["input_mode"] = "selected-files"

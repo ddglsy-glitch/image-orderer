@@ -3,15 +3,47 @@ from itertools import chain
 from pathlib import Path
 import re
 
+from catalog_data import color_spelling
 from image_zip import load_json, require
 from session_v3 import check_file, path_key
 from session_v33 import Sessions as PreviousSessions
 
-VERSION = '3.4.0'
+VERSION = '3.4.1'
+
+
+def _groups(labels):
+    groups = {}
+    for label in labels:
+        if isinstance(label, str) and label.strip():
+            choices = groups.setdefault(color_spelling(label), [])
+            if label not in choices:
+                choices.append(label)
+    return groups
+
+
+def _labels(state):
+    return [r.get('color') for r in state['files']] + state.get('extra_colors', [])
+
+
+def _label(value, names):
+    if isinstance(value, str):
+        return names.get(color_spelling(value), value)
+    return value
+
+
+def _set_preferences(data, names):
+    if isinstance(data.get('extra_colors'), list):
+        data['extra_colors'] = list(dict.fromkeys(_label(c, names) for c in data['extra_colors']))
+    if 'active_color' in data:
+        data['active_color'] = _label(data['active_color'], names)
+    scope = data.get('scope')
+    if isinstance(scope, dict) and isinstance(scope.get('colors'), list):
+        data['scope'] = {**scope, 'colors': [_label(c, names) for c in scope['colors']]}
 
 
 class Sessions(PreviousSessions):
     version = VERSION
+    selected_file_orders = True
 
     def file(self, session_id):
         if isinstance(session_id, str) and re.fullmatch(r'sel-[0-9a-f]{32}', session_id):
@@ -44,7 +76,95 @@ class Sessions(PreviousSessions):
             state = super().load(session_id)
             from drops_v34 import recover_pending
             recover_pending(self, state)
+            names = self._mixed_color_names(state)
+            if names and self._can_normalize(session_id):
+                changed_layout = any(_label(row['color'], names) != row['color'] for row in state['files'])
+                original_scope = state.get('scope')
+                self._apply_color_names(state, names)
+                if changed_layout or state.get('scope') != original_scope:
+                    state['revision'] += 1
+                super().persist(state)
             return state
+
+    def _unfinished_job(self, session_id):
+        # Keep an unfinished batch's recorded layout usable for recovery.
+        for path in (self.workspace / 'tasks').glob('v3-*/task.json'):
+            job = load_json(path)
+            if job.get('session_id') != session_id:
+                continue
+            status = job.get('status')
+            if (status in {'queued', 'running'}
+                    or status == 'organized' and job.get('action') == 'package'
+                    or status != 'undone' and job.get('recovery_status') == 'needs-recovery'):
+                return True
+        return False
+
+    def _can_normalize(self, session_id):
+        return session_id not in self.busy and not self._unfinished_job(session_id)
+
+    def require_color_editable(self, state):
+        sid = state.get('session_id')
+        if sid and self._mixed_color_names(state):
+            require(self._can_normalize(sid), '存在待修复的同色标签，请先完成旧批次或恢复任务，再调整排图')
+
+    def _catalog_color_names(self, state):
+        version, product = state.get('catalog_version'), state.get('product')
+        if not version or not product:
+            return {}
+        labels = self.catalog(version)['products'].get(product, {}).get('colors', {})
+        return {key: values[0] for key, values in _groups(labels).items() if len(values) == 1}
+
+    def _mixed_color_names(self, state):
+        files = _groups(row.get('color') for row in state['files'])
+        scope = state.get('scope') or {}
+        others = [state.get('active_color'), *scope.get('colors', [])]
+        mixed = {key: values for key, values in _groups([*_labels(state), *others]).items() if len(values) > 1}
+        if not mixed:
+            return {}
+        catalog = self._catalog_color_names(state) if any(len(files.get(key, [])) > 1 for key in mixed) else {}
+        return {key: files[key][0] if len(files.get(key, [])) == 1 else catalog.get(key, values[0])
+                for key, values in mixed.items()}
+
+    @staticmethod
+    def _apply_color_names(state, names):
+        for row in state['files']:
+            row['color'] = _label(row['color'], names)
+        _set_preferences(state, names)
+
+    def persist(self, state):
+        names = self._mixed_color_names(state)
+        if names and self._can_normalize(state['session_id']):
+            self._apply_color_names(state, names)
+        super().persist(state)
+
+    def _incoming_color_names(self, state, labels):
+        previous = _groups(_labels(state))
+        catalog = self._catalog_color_names(state)
+        return {
+            key: previous[key][0] if len(previous.get(key, [])) == 1 else catalog.get(key, values[0])
+            for key, values in _groups(labels).items()
+        }
+
+    def normalize_added_colors(self, state, rows):
+        self.require_color_editable(state)
+        names = self._incoming_color_names(state, (row.get('color') for row in rows))
+        for row in rows:
+            row['color'] = _label(row['color'], names)
+
+    def layout_payload(self, state, payload):
+        self.require_color_editable(state)
+        rows = payload.get('layout')
+        extras = payload.get('extra_colors', [])
+        # Let the existing validation report malformed input.
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return payload
+        if not isinstance(extras, list) or not all(isinstance(c, str) for c in extras):
+            return payload
+        labels = _labels(state) + [row.get('color') for row in rows] + extras
+        names = self._incoming_color_names(state, labels)
+        payload = {**payload, 'layout': [{**row, 'color': _label(row.get('color'), names)} for row in rows]}
+        _set_preferences(payload, names)
+        return payload
 
     def export(self, state, *, confirmed=False):
         value = super().export(state, confirmed=confirmed)

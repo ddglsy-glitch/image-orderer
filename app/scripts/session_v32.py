@@ -17,6 +17,9 @@ class Sessions(BaseSessions):
         state.setdefault('scope', copy.deepcopy(scope_rules.ALL))
         return state
 
+    def layout_payload(self, state, payload):
+        return payload
+
     def persist(self, state):
         path = self.file(state['session_id'])
         old = load_json(path) if path.exists() else None
@@ -32,6 +35,7 @@ class Sessions(BaseSessions):
             require(session_id not in self.busy, '该任务正在执行，请稍候')
             state = self.load(session_id)
             require(payload.get('revision') == state['revision'], '页面数据已过期，请重新载入任务')
+            payload = self.layout_payload(state, payload)
             rows = payload.get('layout')
             require(isinstance(rows,list) and len(rows) == len(state['files']), '图片布局不完整')
             candidate = {**state, 'extra_colors':payload.get('extra_colors',state['extra_colors'])}

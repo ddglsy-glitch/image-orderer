@@ -88,6 +88,7 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
                 conflicts.append({'source': str(path), 'name': name})
         by_identity[uid] = row
         result.append(dict(row, destination=str(destination), copy=not local))
+    sessions.normalize_added_colors(state, result)
     return result, duplicates, conflicts
 
 
@@ -221,6 +222,7 @@ class Drops:
             if kind == 'append' or plan.get('new_copies'):
                 if state:
                     require(state['revision'] == plan['revision'], '排图已变化，请重新拖入')
+                    s.require_color_editable(state)
                     _check_recorded(state, s)
                 state = self._commit(plan, state)
             else:

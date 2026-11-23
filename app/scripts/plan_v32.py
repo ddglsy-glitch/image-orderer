@@ -81,6 +81,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         if action!='organize':
             require(state['product'],'请输入款号或 seller SKU 后再输出')
             colors=list(dict.fromkeys(r['color'] for r in selected))
+            require(len({color_key(c) for c in colors}) == len(colors),
+                    '所选颜色标准化后冲突，请先核对颜色，再生成图片或 ZIP')
             if mapping_override is None:
                 mapping=scopes.mapping_for(sessions.catalog(state['catalog_version']),state['product'],scope,colors)
                 catalog_file=str(sessions.workspace/'catalogs'/state['catalog_version']/'catalog.json')

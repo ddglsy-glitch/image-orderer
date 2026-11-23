@@ -66,13 +66,12 @@ $('prep-execute').onclick=guarded(async()=>{if(S.working||!T33.prepPreview)retur
 $('prep-result').onclick=guarded(async e=>{const button=e.target.closest('[data-prep-action]');if(!button||!T33.prepTask)return;if(button.dataset.prepAction==='open')await api('/api/prep-open',{job_id:T33.prepTask.task_id});else{T33.prepTask=await api('/api/prep-undo',{job_id:T33.prepTask.task_id});await refreshPaths();renderPrepTask();await prepHistory();}});
 $('prep-history').onclick=guarded(async e=>{const button=e.target.closest('[data-prep-history]');if(!button)return;invalidatePrep();T33.prepTask=await api('/api/prep-task/'+button.dataset.prepHistory);renderPrepTask();});
 
-function actualColors(){return [...new Set(S.files.map(f=>f.color).filter(Boolean))];}
 function slotButtons(){const chosen=[...$('export-slots').querySelectorAll('input:checked')];const valid=chosen.length&&($('export-color-mode').value==='all'||$('export-colors').querySelector('input:checked'));$('slot-images').disabled=!valid||S.working;$('slot-zip').disabled=!valid||S.working;T33.slotPreview=null;T33.slotEpoch=(T33.slotEpoch||0)+1;}
 function showSlotSelection(order=null){
  const colors=actualColors(),selectedSlots=order?.slots||['MAIN'];
  $('export-slots').innerHTML=Array.from({length:9},(_,i)=>{const label=M.slot(i+1);return `<label><input type="checkbox" value="${label}" ${selectedSlots.includes(label)?'checked':''}> ${label}${i===0?'（主图）':''}</label>`;}).join('');
  $('export-color-mode').value=order?'colors':'all';$('export-colors-box').hidden=!order;
- $('export-colors').innerHTML=colors.map(c=>`<label><input type="checkbox" value="${esc(c)}" ${order?.colors.includes(c)?'checked':''}> ${esc(c)}</label>`).join('');
+ $('export-colors').innerHTML=colors.map(c=>`<label><input type="checkbox" value="${esc(c)}" ${order?.colors.some(color=>M.sameColor(color,c))?'checked':''}> ${esc(c)}</label>`).join('');
  const unknown=S.files.filter(f=>!f.color).length;$('export-colors-note').textContent=`实际有图颜色 ${colors.length} 个；报告中的空颜色不加入。${unknown?'另有 '+unknown+' 张待指定颜色图片，不参与输出。':''}`;
  slotButtons();$('slot-dialog').showModal();
 }
@@ -83,7 +82,7 @@ for(const [id,value] of [['export-colors-all',true],['export-colors-none',false]
 async function previewSlotOutput(action){
  await flush();if(!S.output_root&&!await chooseOutput())return;
  const epoch=T33.slotEpoch,slots=[...$('export-slots').querySelectorAll('input:checked')].map(e=>e.value),colors=$('export-color-mode').value==='all'?null:[...$('export-colors').querySelectorAll('input:checked')].map(e=>e.value);
- if(S.files.some(f=>(colors===null||colors.includes(f.color))&&f.position!==null&&slots.includes(M.slot(f.position))&&S.failed.has(f.id)))throw Error('本次选中的图片无法预览，请检查源文件或选择其他位置');
+ if(S.files.some(f=>(colors===null||colors.some(color=>M.sameColor(color,f.color)))&&f.position!==null&&slots.includes(M.slot(f.position))&&S.failed.has(f.id)))throw Error('本次选中的图片无法预览，请检查源文件或选择其他位置');
  busy(true,'正在核对所选位置和 ASIN…');try{
   const p=await api('/api/slot-preview',{session_id:S.session.session_id,action,colors,slots,output_root:S.output_root});if(epoch!==T33.slotEpoch||!$('slot-dialog').open)return notice('位置或颜色选择已更改，请重新预览');T33.slotPreview=p;
   if (window.drawSlotPreview34) window.drawSlotPreview34(p); else {

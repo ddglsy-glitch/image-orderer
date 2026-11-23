@@ -12,7 +12,7 @@ from pathlib import Path
 
 import catalog_data
 import image_zip
-from image_zip import InputError, color_key, load_json, require, sha256
+from image_zip import InputError, load_json, require, sha256
 from pipeline_v3 import transition, process_alive
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
@@ -62,9 +62,9 @@ class Preparation:
         keys = {path_key(p) for p in paths}
         states = []
         for file in self.sessions.session_paths():
-            state = self.sessions.load(file.parent.name)
+            state = load_json(file)
             if any(path_key(f['source_path']) in keys for f in state['files']):
-                states.append(state)
+                states.append(self.sessions.load(file.parent.name))
         return sorted(states, key=lambda s: s.get('updated_at', ''), reverse=True)
 
     def _scan(self, root, active_session=None):
@@ -95,10 +95,9 @@ class Preparation:
             if old and old['file_id'] == file_id and old['sha256'] == digest:
                 color = old['color']
             else:
-                hint = hints.get(self.sessions.hint_key(path.name, digest))
+                hint = self.sessions.color_hint(path, digest, hints)
                 if hint:
-                    labels = {color_key(c): c for c in hint['colors']}
-                    color = next(iter(labels.values())) if len(labels) == 1 else None
+                    color = hint['color']
             rows.append({'id': uuid.uuid4().hex, 'source': str(path), 'size': path.stat().st_size,
                          'sha256': digest, 'file_id': file_id, 'color': color, 'product': product})
         return root, rows, len(paths) - len(photos), states

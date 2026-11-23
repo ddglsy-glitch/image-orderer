@@ -21,7 +21,7 @@ def context(sessions, args):
     order = load_json(args.order) if args.order else None
     targets = None
     if order:
-        versions = {3, 4, 6} if getattr(sessions, "version", "") == "3.4.0" else {3, 4}
+        versions = {3, 4, 6} if getattr(sessions, "selected_file_orders", False) else {3, 4}
         require(order.get("format_version") in versions and order.get("kind") == "confirmed", "需要受支持的确认清单，草稿须先预览确认")
         sid = order.get("task_id")
         if sid and sessions.file(sid).is_file():
