@@ -9,10 +9,11 @@ from export_v33 import SlotExport
 class Pipeline(BasePipeline):
     version = '3.3.1'
     supported_versions = {'3.2.0', '3.2.1', '3.3.0', '3.3.1'}
+    slot_export_type = SlotExport
 
     def __init__(self, sessions):
         super().__init__(sessions)
-        self.exports = SlotExport(self)
+        self.exports = self.slot_export_type(self)
 
     def task(self, job_id):
         path = self.task_path(job_id) / 'task.json'
@@ -32,8 +33,7 @@ class Pipeline(BasePipeline):
 
     def retry_package(self, job_id, *, background=True):
         if self.task(job_id).get('operation') == 'export-only':
-            plan = load_json(self.task_path(job_id) / 'plan-v33.json')
-            return self.exports.start(plan['preview_id'], background=background, retry=True)
+            return self.exports.retry(job_id, background=background)
         return super().retry_package(job_id, background=background)
 
     def undo(self, job_id):

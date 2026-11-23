@@ -105,6 +105,6 @@ $('import-file').onchange=guarded(async e=>{
  if(data.format_version!==5)return import32(e);
  await flush();const plan=await api('/api/slot-from-order',{order:data});
  if(S.session?.session_id!==plan.session_id){const state=await api('/api/session/'+plan.session_id);await syncCatalog(state);setSession(state);}
- showSlotSelection(data);notice('已恢复按位置输出选择；主页面排图未更改。');e.target.value='';
+ showSlotSelection(plan);notice('已恢复按位置输出选择；主页面排图未更改。');e.target.value='';
 });
 render();

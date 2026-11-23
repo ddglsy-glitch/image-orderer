@@ -108,9 +108,13 @@ class SlotExport:
             durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
             return plan
 
-    def validate(self, plan):
+    def retry_state(self, state, plan):
+        return state
+
+    def validate(self, plan, *, retry=False):
         state = self.sessions.load(plan['session_id'])
-        require(self.signature(state, plan['colors'], plan['slots']) == plan['signature'], '所选图片、位置或数据版本已变化，请重新预览')
+        candidate = self.retry_state(state, plan) if retry else state
+        require(self.signature(candidate, plan['colors'], plan['slots']) == plan['signature'], '所选图片、位置或数据版本已变化，请重新预览')
         for row in plan['source_files']:
             check_file(row, self.sessions.allowed(state))
         require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '固定映射发生变化，请提供原版本或重新预览')
@@ -139,36 +143,46 @@ class SlotExport:
         require(plan['signature'] == data['selection_signature'], '确认清单与当前所选图片不一致，请重新预览')
         return plan
 
-    def start(self, preview_id, *, background=True, retry=False):
+    def start(self, preview_id, *, background=True):
         with self.pipeline.guard, self.sessions.lock:
-            plan = self.pipeline.preview(preview_id)
-            job = self.pipeline.task_path(plan['job_id'])
-            if (job / 'task.json').exists() and not retry:
-                return self.pipeline.task(plan['job_id'])
-            require(plan['session_id'] not in self.sessions.busy and path_key(plan['root']) not in self.pipeline.running_roots,
-                    '相关目录已有任务执行中')
-            self.validate(plan)
-            if retry:
-                require(self.pipeline.task(plan['job_id'])['status'] == 'package-failed', '本批不需要重试')
+            return self._start(self.pipeline.preview(preview_id), background=background)
+
+    def retry(self, job_id, *, background=True):
+        with self.pipeline.guard, self.sessions.lock:
+            task = self.pipeline.task(job_id)
+            require(task['status'] == 'package-failed', '本批不需要重试')
+            plan = load_json(self.pipeline.task_path(job_id) / 'plan-v33.json')
+            require(plan['operation'] == 'export-only' and plan['job_id'] == job_id
+                    and plan['session_id'] == task['session_id'], '本批按位置输出记录不匹配')
+            return self._start(plan, background=background, retry=True)
+
+    def _start(self, plan, *, background, retry=False):
+        job = self.pipeline.task_path(plan['job_id'])
+        if (job / 'task.json').exists() and not retry:
+            return self.pipeline.task(plan['job_id'])
+        require(plan['session_id'] not in self.sessions.busy and path_key(plan['root']) not in self.pipeline.running_roots,
+                '相关目录已有任务执行中')
+        self.validate(plan, retry=retry)
+        task = {'task_id': plan['job_id'], 'version': self.pipeline.version, 'operation': 'export-only', 'status': 'queued',
+                'stage': 'exporting', 'session_id': plan['session_id'], 'root': plan['root'], 'product': plan['product'],
+                'catalog_version': plan['catalog_version'], 'colors': plan['colors'], 'slots': plan['slots'], 'missing': plan['missing'],
+                'scope': {'mode': 'colors', 'colors': plan['colors']}, 'output_mode': plan['output_mode'], 'action': plan['action'],
+                'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
+                'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid()}
+        if not retry:
             job.mkdir(exist_ok=True)
-            task = {'task_id': plan['job_id'], 'version': self.pipeline.version, 'operation': 'export-only', 'status': 'queued',
-                    'stage': 'exporting', 'session_id': plan['session_id'], 'root': plan['root'], 'product': plan['product'],
-                    'catalog_version': plan['catalog_version'], 'colors': plan['colors'], 'slots': plan['slots'], 'missing': plan['missing'],
-                    'scope': {'mode': 'colors', 'colors': plan['colors']}, 'output_mode': plan['output_mode'], 'action': plan['action'],
-                    'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
-                    'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid()}
             durable_json(job / 'plan-v33.json', plan)
             durable_json(job / 'input-order-v5.json', self.manifest(plan))
-            durable_json(job / 'task.json', task)
-            self.sessions.busy.add(plan['session_id'])
-            self.pipeline.running_roots.add(path_key(plan['root']))
-            if background:
-                threading.Thread(target=self._execute, args=(plan,), daemon=True).start()
-            else:
-                self._execute(plan)
-            return self.pipeline.task(plan['job_id'])
+        durable_json(job / 'task.json', task)
+        self.sessions.busy.add(plan['session_id'])
+        self.pipeline.running_roots.add(path_key(plan['root']))
+        if background:
+            threading.Thread(target=self._execute, args=(plan,), kwargs={'retry': retry}, daemon=True).start()
+        else:
+            self._execute(plan, retry=retry)
+        return self.pipeline.task(plan['job_id'])
 
-    def _execute(self, plan):
+    def _execute(self, plan, *, retry=False):
         job = self.pipeline.task_path(plan['job_id'])
         task = self.pipeline.task(plan['job_id'])
         parent, final = Path(plan['output_root']), Path(plan['delivery_root'])
@@ -178,7 +192,7 @@ class SlotExport:
             with self.sessions.lock:
                 task.update(status='running', stage='exporting')
                 durable_json(job / 'task.json', task)
-                self.validate(plan)
+                self.validate(plan, retry=retry)
                 require(final.resolve().parent == parent.resolve(), '输出目录超出本批范围')
                 if final.exists():
                     self._adopt_completed(plan, task)
@@ -211,7 +225,7 @@ class SlotExport:
                         package['name'] = name
                     task.update(packages=packages, zip_files=[str(final / p['name']) for p in packages],
                                 zip_output=str(final), status='packaged')
-                self.validate(plan)
+                self.validate(plan, retry=retry)
                 (stage / '.owner-v33.json').unlink()
                 stage.rename(final)
                 published = True

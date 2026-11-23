@@ -42,6 +42,14 @@ def _check_recorded(state, sessions):
         check_file(row, allowed)
 
 
+def _deferred_count(photos, state):
+    recorded = [source for row in state['files'] for source in (row, row.get('drop_origin')) if source]
+    paths = {path_key(row['source_path']) for row in recorded}
+    identities = {tuple(row['file_id']) for row in recorded}
+    # Recovery may have moved a registered image without updating the draft path.
+    return sum(path_key(path) not in paths and tuple(identity(path)) not in identities for path in photos)
+
+
 def _additions(paths, state, sessions, copy_to, *, new_copies=False):
     root = Path(state['root'])
     by_path, by_identity = {}, {}
@@ -161,12 +169,12 @@ class Drops:
                         added_count=0, copy_count=0, duplicates=0, collision_count=0, conflicts=[], copy_to=None)
             if not session_id and len(inputs) >= 2 and all(p.is_dir() for p in inputs):
                 return {**plan, 'kind': 'merge'}
+            folder = inputs[0] if not session_id and len(inputs) == 1 and inputs[0].is_dir() else None
+            recent = s.find_folder(folder) if folder else None
             photos = _photos(inputs)
-            require(photos, '拖入范围没有可识别的图片文件')
-            if not session_id and len(inputs) == 1 and inputs[0].is_dir():
-                root = inputs[0]
-                recent = s.find_folder(root)
-                plan.update(kind='resume' if recent else 'open', root=str(root), recent=recent,
+            require(photos or recent, '拖入范围没有可识别的图片文件')
+            if folder:
+                plan.update(kind='resume' if recent else 'open', root=str(folder), recent=recent,
                             session_id=uuid.uuid4().hex, added_count=len(photos))
             elif not session_id and all(p.is_file() and p.parent == inputs[0].parent for p in inputs):
                 plan.update(kind='select', root=str(inputs[0].parent), session_id='sel-' + uuid.uuid4().hex,
@@ -174,6 +182,7 @@ class Drops:
             else:
                 if session_id:
                     state = s.load(session_id)
+                    require(not s.has_unfinished_batch(session_id), '请先恢复或完成旧批次，再补入图片')
                     root = Path(state['root'])
                     _check_recorded(state, s)
                     copy_to = root / ('补图-' + token[:10])
@@ -207,6 +216,10 @@ class Drops:
                 require(choice in {'new', 'resume'}, '请选择继续上次排图或重新按文件名排')
                 if choice == 'resume':
                     state = s.load(plan['recent']['session_id'])
+                    if s.has_unfinished_batch(state['session_id']):
+                        photos = _photos(_inputs(plan['paths'], s.workspace))
+                        return dict(session=state, added_count=0, duplicates=0,
+                                    deferred_count=_deferred_count(photos, state))
                     # Resume may be the first visit since new photos were placed in this folder.
                     increment = self.preview(plan['paths'], state['session_id'])
                     return self.apply(increment['preview_id'])
@@ -222,6 +235,7 @@ class Drops:
             if kind == 'append' or plan.get('new_copies'):
                 if state:
                     require(state['revision'] == plan['revision'], '排图已变化，请重新拖入')
+                    require(not s.has_unfinished_batch(sid), '请先恢复或完成旧批次，再补入图片')
                     s.require_color_editable(state)
                     _check_recorded(state, s)
                 state = self._commit(plan, state)

@@ -8,7 +8,7 @@ from image_zip import load_json, require
 from session_v3 import check_file, path_key
 from session_v33 import Sessions as PreviousSessions
 
-VERSION = '3.4.1'
+VERSION = '3.4.2'
 
 
 def _groups(labels):
@@ -86,7 +86,7 @@ class Sessions(PreviousSessions):
                 super().persist(state)
             return state
 
-    def _unfinished_job(self, session_id):
+    def has_unfinished_batch(self, session_id):
         # Keep an unfinished batch's recorded layout usable for recovery.
         for path in (self.workspace / 'tasks').glob('v3-*/task.json'):
             job = load_json(path)
@@ -100,7 +100,7 @@ class Sessions(PreviousSessions):
         return False
 
     def _can_normalize(self, session_id):
-        return session_id not in self.busy and not self._unfinished_job(session_id)
+        return session_id not in self.busy and not self.has_unfinished_batch(session_id)
 
     def require_color_editable(self, state):
         sid = state.get('session_id')

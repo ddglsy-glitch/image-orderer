@@ -182,23 +182,26 @@ class Pipeline(LegacyPipeline):
             task["warning"] = "成品已完成，保存最近成果入口失败：" + str(exc) + "；可按本批输出路径或批次 ID 查看"
             durable_json(job / "task.json", task)
 
+    def retry_inputs(self, state, plan, task):
+        return state, task.get("export_signature")
+
     def retry_package(self, job_id, *, background=True):
         with self.guard, self.sessions.lock:
             task = self.task(job_id)
             if task.get("version") not in self.supported_versions:
                 return self._older().retry_package(job_id, background=background)
-            if not task.get("export_signature"):
-                return super().retry_package(job_id, background=background)
             require(task["status"] == "package-failed", "这个批次不需要重试输出")
             state = self.sessions.load(task["session_id"])
             plan = load_json(self.task_path(job_id) / "plan-v3.json")
-            require(content_signature(state, plan["scope"]) == task["export_signature"], "图片位置、命名或映射已变化，请重新预览")
+            state, expected = self.retry_inputs(state, plan, task)
+            if not expected:
+                return super().retry_package(job_id, background=background)
+            require(content_signature(state, plan["scope"]) == expected, "图片位置、命名或映射已变化，请重新预览")
             require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "任务正在执行")
             self.sessions.verify(state)
-            plan = load_json(self.task_path(job_id) / "plan-v3.json")
             self.sessions.busy.add(state["session_id"])
             self.running_roots.add(path_key(state["root"]))
-            task.update(status="queued", stage="packaging", worker_pid=os.getpid())
+            task.update(status="queued", stage="packaging", worker_pid=os.getpid(), export_signature=expected)
             durable_json(self.task_path(job_id) / "task.json", task)
             def run():
                 try:

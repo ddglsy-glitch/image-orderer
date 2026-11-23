@@ -7,14 +7,27 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 import local_app_v33 as previous
+from catalog_data import color_spelling
 from catalog_v31 import Reports
 from drops_v34 import Drops
-from image_zip import InputError, require
+from image_zip import InputError, color_key, require
 from local_app_v3 import ThreadingHTTPServer
 from local_app_v32 import native_picker
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
 from session_v34 import Sessions, VERSION
+
+
+def color_keys(labels):
+    unique = dict.fromkeys(label for label in labels if isinstance(label, str) and label)
+    return [(label, color_spelling(label), color_key(label)) for label in unique]
+
+
+def session_color_keys(state):
+    return color_keys([
+        *(row['color'] for row in state['files']), *state['extra_colors'], state['active_color'],
+        *state.get('scope', {}).get('colors', []),
+    ])
 
 
 class LocalServer(previous.LocalServer):
@@ -35,6 +48,22 @@ class LocalServer(previous.LocalServer):
 
 
 class Handler(previous.Handler):
+    def send_data(self, value, code=200, content_type='application/json; charset=utf-8', *, filename=None, cookie=False):
+        # Transport-only keys: keep saved drafts, batch signatures and exported manifests unchanged.
+        if code == 200 and isinstance(value, dict) and filename is None:
+            path = urlsplit(self.path).path
+            if path == '/api/catalog':
+                labels = [*value['all_colors'], *(row[0] for row in value['basic_colors'])]
+                value = {**value, 'color_keys': color_keys(labels)}
+            elif 'session_id' in value and 'files' in value and 'extra_colors' in value:
+                value = {**value, 'color_keys': session_color_keys(value)}
+            elif path == '/api/drop/apply':
+                state = value['session']
+                value = {**value, 'session': {**state, 'color_keys': session_color_keys(state)}}
+            elif path == '/api/slot-from-order':
+                value = {**value, 'color_keys': color_keys(value['colors'])}
+        return super().send_data(value, code, content_type, filename=filename, cookie=cookie)
+
     def do_GET(self):
         url = urlsplit(self.path)
         assets = {'/assets/addons-v34.js': 'text/javascript', '/assets/layout-v34.css': 'text/css'}
@@ -46,7 +75,7 @@ class Handler(previous.Handler):
                 if not hmac.compare_digest(parse_qs(url.query).get('key', [''])[0], self.server.token):
                     self.authenticate()
                 template = (previous.ASSETS / 'image-orderer-v34.html').read_text(encoding='utf-8')
-                boot = json.dumps(dict(token=self.server.token, version=VERSION)).replace('<', '\\u003c')
+                boot = json.dumps(dict(token=self.server.token, version=VERSION, colorKeys=True)).replace('<', '\\u003c')
                 tag = '<script nonce="' + self.server.token + '">window.BOOT=' + boot + ';</script>'
                 self.send_data(template.replace('<!--BOOT-->', tag), content_type='text/html; charset=utf-8', cookie=True)
             else:
@@ -61,13 +90,19 @@ class Handler(previous.Handler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        if path not in {'/api/drop/preview', '/api/drop/apply'}:
+        if path not in {'/api/drop/preview', '/api/drop/apply', '/api/color-key'}:
             return super().do_POST()
         try:
             self.authenticate(write=True)
             data = self.body()
-            result = (self.server.drops.preview(data['paths'], data.get('session_id')) if path.endswith('/preview')
-                      else self.server.drops.apply(data['preview_id'], data.get('choice')))
+            if path == '/api/color-key':
+                label = data.get('label')
+                require(isinstance(label, str) and label, '请输入颜色名')
+                result = {'color_keys': color_keys([label])}
+            elif path == '/api/drop/preview':
+                result = self.server.drops.preview(data['paths'], data.get('session_id'))
+            else:
+                result = self.server.drops.apply(data['preview_id'], data.get('choice'))
             self.send_data(result)
         except (InputError, ValueError, KeyError, TypeError, OSError) as exc:
             self.send_data({'error': str(exc)}, 400)

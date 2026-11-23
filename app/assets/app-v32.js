@@ -4,7 +4,7 @@ const S={scope:{mode:"all",colors:[]},session:null,files:[],catalog:{products:{}
 let saveTimer,noticeTimer,saveQueue=Promise.resolve(),dragId=null;
 function notice(text,error=false){$('notice').textContent=text;$('notice').className='notice'+(error?' error':'');$('notice').hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$('notice').hidden=true,error?12000:4500);}
 function busy(value,text='正在处理…'){ $('busy').hidden=!value;$('busy-text').textContent=text; }
-async function api(path,data){const response=await fetch(path,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:data===undefined?undefined:JSON.stringify(data),credentials:'same-origin'});const value=await response.json();if(!response.ok)throw Error(value.error||`请求失败 ${response.status}`);return value;}
+async function api(path,data){const response=await fetch(path,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:data===undefined?undefined:JSON.stringify(data),credentials:'same-origin'});const value=await response.json();if(!response.ok)throw Error(value.error||`请求失败 ${response.status}`);M.registerColorKeys(value?.color_keys??value?.session?.color_keys);return value;}
 function titleOf(f){return f.source_path.split(/[\\/]/).pop();}
 function paint(color){let h=0;for(const c of color||'')h=(31*h+c.codePointAt(0))>>>0;return `hsl(${h%360} 43% 38%)`;}
 function productColors(){return Object.keys(S.catalog.products[S.session?.product]?.colors||{});}
@@ -129,14 +129,29 @@ async function pollJob(id){
 async function execute(){if(S.working)return;if(!S.preview)throw Error('请重新预览');const previewId=S.preview.preview_id;S.working=true;render();try{const task=await api('/api/run',{preview_id:previewId});$('preview-dialog').close();await pollJob(task.task_id);}finally{S.working=false;render();}}
 async function downloadOrder(confirmed){await flush();const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({session_id:S.session.session_id,kind:confirmed?'confirmed':'draft',preview_id:confirmed?S.preview?.preview_id:undefined})});if(!response.ok){const value=await response.json();throw Error(value.error||'导出失败');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=S.session.root.split(/[\\/]/).pop()+(confirmed?'-确认清单.json':'-草稿.json');document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出，包含完整原图路径和任务 ID。');}
 function library(){const text=$('color-search').value.trim().toLowerCase(),names=[...new Set([...S.catalog.basic_colors.map(r=>r[0]),...S.catalog.all_colors])];$('color-library').innerHTML=names.filter(c=>c.toLowerCase().includes(text)||(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'').includes(text)).slice(0,150).map(c=>`<button data-color="${esc(c)}">${esc(c)} <small>${esc(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'')}</small></button>`).join('')||'<small>没有匹配项，可直接使用输入的新名称。</small>';}
-function useColor(color){if(S.working)throw Error('请等待文件操作完成');if(!M.key(color))throw Error('请输入颜色名');const existing=palette().find(c=>M.sameColor(c,color));S.active=existing||color.trim();if(!existing)S.extra.push(S.active);if(S.session)changed();$('color-dialog').close();render();}
+async function useColor(color){
+  if(S.working)throw Error('请等待文件操作完成');
+  const label=color.trim(),dialog=$('color-dialog'),session=S.session;
+  if(!label)throw Error('请输入颜色名');
+  if(BOOT.colorKeys&&!M.knowsColor(label)){
+    await api('/api/color-key',{label});
+    if(S.working||S.session!==session||!dialog.open)return;
+  }
+  if(!M.key(label))throw Error('请输入颜色名');
+  const existing=palette().find(c=>M.sameColor(c,label));
+  S.active=existing||label;
+  if(!existing)S.extra.push(S.active);
+  if(S.session)changed();
+  dialog.close();
+  render();
+}
 function guarded(fn){return (...args)=>Promise.resolve().then(()=>fn(...args)).catch(e=>{busy(false);if(S.working){S.working=false;render();}notice(e.message,true);});}
 $('open-folder').onclick=guarded(openFolder);$('open-empty').onclick=guarded(openFolder);$('help-button').onclick=()=>$('help-dialog').showModal();$('exit-button').onclick=guarded(async()=>{await flush();await api('/api/exit',{});busy(true,'本机工具已退出，可以关闭本页。');});
 $('mode-drag').onclick=()=>{S.mode='drag';if(S.session)changed();render();};$('mode-click').onclick=()=>{S.mode='click';if(S.session)changed();render();};$('display-mode').onchange=e=>{S.display=e.target.value;changed();render();};
 $('undo-layout').onclick=guarded(()=>{const old=S.history.pop();if(!old)return;S.files=old.files;S.extra=old.extra;S.active=old.active;S.session.product=old.product;S.drag_behavior=old.drag_behavior||S.drag_behavior;changed();render();});$('clear-color').onclick=guarded(()=>change(()=>M.clear(S.files,S.active,S.scope)));$('clear-all').onclick=guarded(()=>change(()=>M.clear(S.files,undefined,S.scope)));
 $('sku-button').onclick=guarded(async()=>{if(!S.session)throw Error('请先选择图片目录');const raw=$('sku-input').value.trim();const product=S.catalog.products[raw]?raw:S.catalog.sku_lookup[raw]?.spu||Object.keys(S.catalog.products).find(p=>p.toLowerCase()===raw.toLowerCase());if(!product)throw Error('没有找到唯一商品，请输入完整款号或 seller SKU');remember();S.session.product=product;changed();await flush();render();});$('sku-input').onkeydown=e=>{if(e.key==='Enter')$('sku-button').click();};
 $('colors').onclick=e=>{if(S.working)return;const b=e.target.closest('[data-color]');if(!b)return;S.active=b.dataset.color;if(S.session)changed();render();if(S.mode==='drag')$(boardId(S.active))?.scrollIntoView({behavior:'smooth',block:'nearest'});};
-$('add-color').onclick=()=>{$('color-search').value='';library();$('color-dialog').showModal();$('color-search').focus();};$('color-search').oninput=library;$('color-search').onkeydown=e=>{if(e.key==='Enter')guarded(()=>useColor(e.target.value))();};$('use-color').onclick=guarded(()=>useColor($('color-search').value));$('color-library').onclick=guarded(e=>{const b=e.target.closest('[data-color]');if(b)useColor(b.dataset.color);});
+$('add-color').onclick=()=>{$('color-search').value='';library();$('color-dialog').showModal();$('color-search').focus();};$('color-search').oninput=library;$('color-search').onkeydown=e=>{if(e.key==='Enter')guarded(()=>useColor(e.target.value))();};$('use-color').onclick=guarded(()=>useColor($('color-search').value));$('color-library').onclick=guarded(e=>{const b=e.target.closest('[data-color]');if(b)return useColor(b.dataset.color);});
 function clearColorDrop(){
   for(const button of $('colors').querySelectorAll('.color-drop-ready,.color-drop-blocked')){
     button.classList.remove('color-drop-ready','color-drop-blocked');

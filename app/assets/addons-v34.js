@@ -278,15 +278,14 @@ document.addEventListener('drop', event => {
   if (!mayReceiveDrop()) return;
   try {
     const bridge = window.chrome?.webview;
-    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.1 启动入口直接拖入，或点击“选择图片目录”。');
+    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.2 启动入口直接拖入，或点击“选择图片目录”。');
     const files = [...event.dataTransfer.files];
     if (!files.length) throw Error('没有读到可用的本地文件或文件夹，请从资源管理器重新拖入。');
     bridge.postMessageWithAdditionalObjects({kind:'glassbox-drop'},files);
   } catch (error) { notice(error.message,true); }
 },true);
 
-async function installDropSession(plan, result) {
-  const state = result.session;
+async function installDropSession(plan, state) {
   if (plan.kind === 'append' && S.session?.session_id === state.session_id) {
     const previous = new Set(S.files.map(f=>f.id)), history = S.history;
     const checked = new Set(S.checked), failed = new Set(S.failed);
@@ -314,9 +313,14 @@ async function installDropSession(plan, result) {
 
 async function applyDrop(plan, choice) {
   const result = await api('/api/drop/apply',{preview_id:plan.preview_id,...(choice ? {choice} : {})});
-  await installDropSession(plan, result);
+  const state = choice === 'resume' ? await api('/api/session/' + result.session.session_id) : result.session;
+  await installDropSession(plan, state);
   if ($('drop-dialog').open) $('drop-dialog').close();
   const count = result.added_count;
+  if (result.deferred_count) {
+    notice(`已继续上次排图。${result.deferred_count} 张新图片暂未补入，请先处理旧批次，再拖入原目录。`);
+    return;
+  }
   notice(plan.kind === 'append' ? (count ? `已补入 ${count} 张图片，原有排位已保留。` : '没有新图片')
     : choice === 'resume' ? '已继续上次排图' : `已打开 ${result.session.files.length} 张图片`);
 }

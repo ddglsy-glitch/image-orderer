@@ -1,9 +1,14 @@
 (function(root,factory){if(typeof module==='object'&&module.exports)module.exports=factory();else root.LayoutModel=factory();})(typeof globalThis!=='undefined'?globalThis:this,function(){
   'use strict';
-  const key=s=>String(s||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
-  // Keep punctuation significant for display and edits. The broader key remains
-  // the guard against mappings and slots that would collide at export.
-  const aliasKey=s=>String(s||'').normalize('NFKC').toLowerCase().replace(/[\p{White_Space}\u001c-\u001f]/gu,'');
+  const colorKeys=new Map();
+  function registerColorKeys(rows=[]){
+    for(const [label,spelling,collision] of rows)colorKeys.set(label,{spelling,collision});
+  }
+  const knowsColor=label=>colorKeys.has(label);
+  // Older loopback servers still use the original browser fallback. Current
+  // servers provide both keys before any color is available for editing.
+  const key=s=>colorKeys.get(s)?.collision??String(s||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+  const aliasKey=s=>colorKeys.get(s)?.spelling??String(s||'').normalize('NFKC').toLowerCase().replace(/[\p{White_Space}\u001c-\u001f]/gu,'');
   const sameColor=(a,b)=>aliasKey(a)===aliasKey(b);
   const clone=files=>files.map(f=>({...f}));
   function slot(n){if(!Number.isInteger(n)||n<1||n>9)throw Error('只有 MAIN 和 PT01–PT08 九个位置');return n===1?'MAIN':`PT${String(n-1).padStart(2,'0')}`;}
@@ -83,5 +88,5 @@
     for(const row of after){const old=original.get(row.id);if(old&&(old.color!==row.color||old.position!==row.position)&&(!allows(scope,old.color)||!allows(scope,row.color)))throw Error('未选颜色只读；请先将来源和目标颜色都加入本次范围');}
     return after;
   }
-  return {key,aliasKey,sameColor,slot,validate,drop,appendTarget,appendToColor,toggle,batch,clear,clone,allows,checkScope};
+  return {registerColorKeys,knowsColor,key,aliasKey,sameColor,slot,validate,drop,appendTarget,appendToColor,toggle,batch,clear,clone,allows,checkScope};
 });
