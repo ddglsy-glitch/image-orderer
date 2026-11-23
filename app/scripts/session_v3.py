@@ -193,10 +193,13 @@ class Sessions:
             allowed.append(path)
         return allowed
 
-    def verify(self, state):
+    def verify_recorded_files(self, state):
         allowed = self.allowed(state)
         for row in state["files"]:
             check_file(row, allowed)
+
+    def verify(self, state):
+        self.verify_recorded_files(state)
         root = Path(state["root"])
         actual = {path_key(p) for p in root.rglob("*") if p.is_file() and p.suffix.lower() in image_zip.PHOTO_EXT}
         expected = {path_key(f["source_path"]) for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root.resolve())}

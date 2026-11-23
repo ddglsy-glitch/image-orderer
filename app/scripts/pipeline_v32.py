@@ -375,7 +375,8 @@ class Pipeline(LegacyPipeline):
             restored['history'] = [uid for uid in restored['history'] if uid!=task['task_id']]
             restored['last_job'] = restored['history'][-1] if restored['history'] else None
             restored['revision'] += 1
-            self.sessions.verify(restored)
+            # New photos can remain in the folder until the interrupted batch is recovered.
+            self.sessions.verify_recorded_files(restored)
             self.sessions.persist(restored)
         except Exception as exc:
             record.update(status='needs-recovery',undo_error=str(exc))

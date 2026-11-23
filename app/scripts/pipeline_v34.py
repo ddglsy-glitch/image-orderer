@@ -25,7 +25,7 @@ class CompatibleSlotExport(SlotExport):
 
 class Pipeline(PreviousPipeline):
     version = VERSION
-    supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {VERSION}
+    supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {'3.4.2', VERSION}
     slot_export_type = CompatibleSlotExport
 
     def retry_inputs(self, state, plan, task):

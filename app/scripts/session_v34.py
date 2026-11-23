@@ -5,10 +5,10 @@ import re
 
 from catalog_data import color_spelling
 from image_zip import load_json, require
-from session_v3 import check_file, path_key
+from session_v3 import path_key
 from session_v33 import Sessions as PreviousSessions
 
-VERSION = '3.4.2'
+VERSION = '3.4.3'
 
 
 def _groups(labels):
@@ -62,12 +62,14 @@ class Sessions(PreviousSessions):
                 return {k: state[k] for k in ('session_id', 'product', 'updated_at')}
         return None
 
-    def verify(self, state):
+    def verify_recorded_files(self, state):
         if state.get('input_mode') == 'selected-files':
             require(state['session_id'].startswith('sel-'), '选图任务标识不匹配')
-            allowed = self.allowed(state)
-            for row in state['files']:
-                check_file(row, allowed)
+        super().verify_recorded_files(state)
+
+    def verify(self, state):
+        if state.get('input_mode') == 'selected-files':
+            self.verify_recorded_files(state)
             return
         super().verify(state)
 
