@@ -1,7 +1,7 @@
 """3.3 dispatcher; ordinary organizing keeps the retained 3.2 transaction semantics."""
 from image_zip import load_json, require
 from rename_files import durable_json
-from pipeline_v3 import process_alive
+from pipeline_v3 import batch_is_running, process_alive
 from pipeline_v32 import Pipeline as BasePipeline
 from export_v33 import SlotExport
 
@@ -20,7 +20,7 @@ class Pipeline(BasePipeline):
         if path.exists():
             task = load_json(path)
             if task.get('operation') == 'export-only':
-                if task['status'] in {'queued', 'running'} and not process_alive(task.get('worker_pid')):
+                if batch_is_running(task) and not process_alive(task.get('worker_pid')):
                     task.update(status='package-failed', error='上次输出中断，可以按原范围重试；原图未改动')
                     durable_json(path, task)
                 return task

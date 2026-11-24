@@ -37,7 +37,7 @@ class LocalServer(previous.LocalServer):
         self.sessions = Sessions(workspace)
         self.pipeline = Pipeline(self.sessions)
         self.preparation = Preparation(self.sessions, self.pipeline)
-        self.drops = Drops(self.sessions)
+        self.drops = Drops(self.sessions, pending_job=self.pipeline.pending_job)
         self.reports = Reports(self.sessions)
         self.pick = picker or native_picker
         self.picker = lambda: self.pick('images')

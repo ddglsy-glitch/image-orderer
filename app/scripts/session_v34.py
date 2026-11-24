@@ -5,10 +5,11 @@ import re
 
 from catalog_data import color_spelling
 from image_zip import load_json, require
+from pipeline_v3 import batch_blocks_edits
 from session_v3 import path_key
 from session_v33 import Sessions as PreviousSessions
 
-VERSION = '3.4.3'
+VERSION = '3.4.4'
 
 
 def _groups(labels):
@@ -92,12 +93,7 @@ class Sessions(PreviousSessions):
         # Keep an unfinished batch's recorded layout usable for recovery.
         for path in (self.workspace / 'tasks').glob('v3-*/task.json'):
             job = load_json(path)
-            if job.get('session_id') != session_id:
-                continue
-            status = job.get('status')
-            if (status in {'queued', 'running'}
-                    or status == 'organized' and job.get('action') == 'package'
-                    or status != 'undone' and job.get('recovery_status') == 'needs-recovery'):
+            if job.get('session_id') == session_id and batch_blocks_edits(job):
                 return True
         return False
 

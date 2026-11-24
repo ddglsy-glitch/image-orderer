@@ -47,6 +47,16 @@ def position(value):
     return 1 if value == "MAIN" else int(value[2:]) + 1
 
 
+def infer_product(catalog, folder_name):
+    match = re.match(r"^[A-Za-z]+\d[A-Za-z0-9_]*", folder_name)
+    if match:
+        try:
+            return catalog_data.resolve_product(catalog, match[0])
+        except InputError:
+            pass
+    return ""
+
+
 def infer_color(filename, colors):
     stem = Path(filename).stem
     candidates = []
@@ -143,18 +153,13 @@ class Sessions:
     def session_paths(self):
         return self.directory.glob("*/session.json")
 
-    def open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None):
+    def open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
+                  product_override=None, catalog_version=None):
         root = Path(root).resolve()
         require(root.is_dir(), "原图目录不存在")
         require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
-        catalog = self.catalog()
-        match = re.match(r"^[A-Za-z]+\d[A-Za-z0-9_]*", root.name)
-        product = ""
-        if match:
-            try:
-                product = catalog_data.resolve_product(catalog, match[0])
-            except InputError:
-                pass
+        catalog = self.catalog(catalog_version)
+        product = infer_product(catalog, root.name) if product_override is None else product_override
         colors = list(catalog["products"].get(product, {}).get("colors", {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + catalog["all_colors"]))
         files, counters = [], {}

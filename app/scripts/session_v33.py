@@ -2,17 +2,34 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import catalog_data
 import scope_v32
-from image_zip import color_key, load_json
+from image_zip import InputError, color_key, load_json
 from image_validation import LEGACY_ERROR, inspect_image
-from session_v3 import check_file
+from session_v3 import check_file, path_key
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions
 from session_v32 import Sessions as BaseSessions
 
 VERSION = "3.3.1"
+
+
+def merge_product_candidates(plan):
+    if 'merge_product_candidates' in plan:
+        return plan['merge_product_candidates']
+    products = {row['product'].casefold(): row['product'] for row in plan['rows'] if row.get('product')}
+    return sorted(products.values(), key=str.casefold)
+
+
+def resolve_merge_product(catalog, candidates):
+    if len(candidates) == 1:
+        try:
+            return catalog_data.resolve_product(catalog, candidates[0])
+        except InputError:
+            pass
+    return ''
 
 
 class Sessions(BaseSessions):
@@ -77,8 +94,28 @@ class Sessions(BaseSessions):
         return {'color': next(iter(colors.values())) if len(colors) == 1 else None,
                 'ambiguous': len(colors) > 1, 'products': entry.get('products', [])}
 
-    def open_root(self, root, **selection):
+    def find_merge_products(self, root):
+        root = Path(root).resolve()
+        # Use the recorded destination, not an expression matching arbitrary source names.
+        match = re.search(r'-合并-\d{8}-\d{6}-([a-f0-9]{6})$', root.name)
+        if match:
+            for path in (self.workspace / 'prep-tasks-v33').glob('prep-*' + match[1] + '/task.json'):
+                task = load_json(path)
+                if (task['mode'] == 'merge' and task['status'] == 'merge-ready'
+                        and path_key(task['destination']) == path_key(root)):
+                    plan = load_json(path.with_name('plan.json'))
+                    if plan['task_id'] == task['task_id'] and path_key(plan['destination']) == path_key(root):
+                        return merge_product_candidates(plan)
+        return None
+
+    def open_root(self, root, *, merge_products=None, merge_catalog_version=None, **selection):
         with self.lock:
+            if merge_products is None:
+                merge_products = self.find_merge_products(root)
+            if merge_products is not None:
+                catalog = self.catalog(merge_catalog_version)
+                selection.update(product_override=resolve_merge_product(catalog, merge_products),
+                                 catalog_version=catalog['version'])
             state = super().open_root(root, **selection)
             changed, products, warnings = False, set(), []
             hints = self.hints()
@@ -93,9 +130,9 @@ class Sessions(BaseSessions):
                     products.update(hint['products'])
                     changed = True
             if changed:
-                if len(products) > 1:
+                if merge_products is None and len(products) > 1:
                     state['product'] = ''
-                elif products and not state['product']:
+                elif merge_products is None and products and not state['product']:
                     try:
                         state['product'] = catalog_data.resolve_product(self.catalog(state['catalog_version']), products.pop())
                     except ValueError:

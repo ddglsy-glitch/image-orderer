@@ -1,0 +1,150 @@
+"""Synthetic process interruptions and safe replay for external image supplements."""
+from os import environ
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from PIL import Image
+
+SCRIPTS = Path(environ.get('IMAGE_ORDERER_TEST_SCRIPTS') or
+               Path(__file__).resolve().parents[1] / 'app/scripts').resolve()
+sys.path.insert(0, str(SCRIPTS))
+
+from drops_v34 import Drops
+from image_zip import InputError, load_json, sha256
+from rename_files import durable_json
+from session_v34 import Sessions
+
+
+class DropRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix='image-orderer-drop-recovery-')
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name).resolve()
+        self.root = home / 'synthetic product'
+        self.external = home / 'synthetic supplement'
+        self.root.mkdir()
+        self.external.mkdir()
+        self.original = self.root / 'Red-1.png'
+        self.source = self.external / 'Blue-1.png'
+        Image.new('RGB', (4, 4), 'red').save(self.original)
+        Image.new('RGB', (4, 4), 'blue').save(self.source)
+        self.source_hash = sha256(self.source)
+        self.workspace = home / 'workspace'
+        self.sessions = Sessions(self.workspace)
+        self.state = self.sessions.open_root(self.root)
+        self.sid = self.state['session_id']
+        self.drops = Drops(self.sessions)
+        self.plan = self.drops.preview([str(self.external)], self.sid)
+        self.token = self.plan['preview_id']
+        self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
+        self.final = Path(self.plan['copy_to'])
+        self.journal = self.sessions.file(self.sid).parent / 'drop-pending.json'
+
+    def interrupt(self, inject):
+        script = """
+import os
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+import drops_v34
+from session_v34 import Sessions
+session = Sessions(sys.argv[2])
+preview_id = sys.argv[3]
+""" + inject + """
+drops_v34.Drops(session).apply(preview_id)
+"""
+        result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', script, str(SCRIPTS),
+                                 str(self.workspace), self.token], capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 72, result.stderr.decode(errors='replace'))
+
+    def assert_reopen_and_reapply(self):
+        reopened = Sessions(self.workspace).load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.stage.exists())
+        self.assertFalse(self.final.exists())
+        self.assertEqual(sha256(self.source), self.source_hash)
+        self.assertTrue(self.original.is_file())
+        first = self.drops.apply(self.token)['session']
+        repeated = self.drops.apply(self.token)['session']
+        self.assertEqual(first['files'], repeated['files'])
+        self.assertEqual(len(first['files']), 2)
+        self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+        self.assertFalse(self.journal.exists())
+
+    def test_exit_after_mkdir_before_recording_identity(self):
+        self.interrupt("""
+create = Path.mkdir
+def mkdir(path, *args, **kwargs):
+    create(path, *args, **kwargs)
+    if path.name == '.glassbox-drop-' + preview_id:
+        os._exit(72)
+Path.mkdir = mkdir
+""")
+        self.assertIsNone(load_json(self.journal)['stage_file_id'])
+        self.assertEqual(list(self.stage.iterdir()), [])
+        self.assert_reopen_and_reapply()
+
+    def test_legacy_empty_stage_can_reopen(self):
+        durable_json(self.journal, {'preview_id': self.token})
+        self.stage.mkdir()
+        self.assert_reopen_and_reapply()
+
+    def test_unmarked_nonempty_stage_is_left_alone(self):
+        durable_json(self.journal, {'preview_id': self.token})
+        self.stage.mkdir()
+        unexpected = self.stage / 'foreign.txt'
+        unexpected.write_bytes(b'leave this alone')
+        with self.assertRaisesRegex(InputError, '补图目录归属无法确认'):
+            self.sessions.load(self.sid)
+        self.assertEqual(unexpected.read_bytes(), b'leave this alone')
+        self.assertTrue(self.journal.is_file())
+
+    def test_replaced_owned_stage_is_left_alone(self):
+        self.interrupt("""
+def stop_copy(*args, **kwargs):
+    os._exit(72)
+drops_v34.copy_verified = stop_copy
+""")
+        self.assertIsNotNone(load_json(self.journal)['stage_file_id'])
+        previous = self.stage.with_name(self.stage.name + '-original')
+        self.stage.rename(previous)
+        self.stage.mkdir()
+        unexpected = self.stage / self.source.name
+        unexpected.write_bytes(self.source.read_bytes())
+        with self.assertRaisesRegex(InputError, '补图目录归属无法确认'):
+            self.sessions.load(self.sid)
+        self.assertEqual(sha256(unexpected), self.source_hash)
+        self.assertTrue(previous.is_dir())
+        self.assertTrue(self.journal.is_file())
+
+    def test_exit_after_publish_before_session_write_rolls_back(self):
+        self.interrupt("""
+def stop_persist(state):
+    os._exit(72)
+session.persist = stop_persist
+""")
+        self.assertTrue(self.final.is_dir())
+        self.assert_reopen_and_reapply()
+
+    def test_exit_after_session_write_keeps_the_registered_copy(self):
+        self.interrupt("""
+persist = session.persist
+def stop_after_persist(state):
+    persist(state)
+    os._exit(72)
+session.persist = stop_after_persist
+""")
+        restored = self.sessions.load(self.sid)
+        self.assertEqual(len(restored['files']), 2)
+        self.assertEqual(restored['drop_receipts'], [self.token])
+        self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(self.drops.apply(self.token)['session']['files'], restored['files'])
+
+
+if __name__ == '__main__':
+    unittest.main()

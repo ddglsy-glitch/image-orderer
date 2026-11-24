@@ -6,7 +6,7 @@ from scope_v32 import includes, signature
 from session_v34 import VERSION
 
 
-COLOR_RETRY_VERSIONS = {'3.4.0', '3.4.1'}
+COLOR_RETRY_VERSIONS = {'3.3.1', '3.4.0', '3.4.1'}
 
 
 class CompatibleSlotExport(SlotExport):
@@ -25,7 +25,7 @@ class CompatibleSlotExport(SlotExport):
 
 class Pipeline(PreviousPipeline):
     version = VERSION
-    supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {'3.4.2', VERSION}
+    supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {'3.4.2', '3.4.3', VERSION}
     slot_export_type = CompatibleSlotExport
 
     def retry_inputs(self, state, plan, task):

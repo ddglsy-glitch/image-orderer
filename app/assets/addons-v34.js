@@ -186,6 +186,13 @@ function drawPreparationPreview34(plan) {
   $('prep-summary').textContent = merge
     ? `${plan.sources.length} 个源文件夹 · 复制 ${plan.rows.length} 张图片 · ${changed} 张避让重名 · 跳过 ${plan.skipped_non_images} 个非图片文件\n合并目录 ${plan.destination}`
     : `将给 ${changed} 张图片加后缀 · 跳过 ${plan.skipped_non_images} 个非图片文件\n原图目录 ${plan.sources[0]}`;
+  if (merge && Object.hasOwn(plan, 'merge_product')) {
+    const candidates = plan.merge_product_candidates || [];
+    const hint = candidates.length ? `（来源款号：${candidates.join('、')}）` : '';
+    $('prep-summary').textContent += plan.merge_product
+      ? `\n合并后沿用款号 ${plan.merge_product}`
+      : `\n合并后请先选择款号再出包${hint}`;
+  }
   $('prep-table').open = false;
   $('prep-rows').replaceChildren();
   $('prep-table').ontoggle = () => {
@@ -278,7 +285,7 @@ document.addEventListener('drop', event => {
   if (!mayReceiveDrop()) return;
   try {
     const bridge = window.chrome?.webview;
-    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.3 启动入口直接拖入，或点击“选择图片目录”。');
+    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.4 启动入口直接拖入，或点击“选择图片目录”。');
     const files = [...event.dataTransfer.files];
     if (!files.length) throw Error('没有读到可用的本地文件或文件夹，请从资源管理器重新拖入。');
     bridge.postMessageWithAdditionalObjects({kind:'glassbox-drop'},files);
@@ -300,7 +307,7 @@ async function installDropSession(plan, state) {
     await syncCatalog(state);
     setSession(state);
     S.job = null;
-    const last = state.pending_job || state.last_output_job || state.last_job;
+    const last = visibleSessionJob(state);
     if (last) {
       S.job = await api('/api/task/' + last);
       if (isRunning(S.job)) await pollJob(last);

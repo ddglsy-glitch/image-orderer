@@ -9,6 +9,7 @@ import threading
 import uuid
 import zipfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import image_zip
 import scope_v32 as scopes
@@ -17,6 +18,10 @@ from pipeline_v32 import copy_verified
 from preparation_v33 import remove_owned_tree
 from rename_files import durable_json, valid_name
 from session_v3 import check_file, now, path_key, position, slot
+
+
+STAGE_OWNER = '.owner-v33.json'
+STAGE_PAYLOAD = 'delivery'
 
 
 class SlotExport:
@@ -187,27 +192,29 @@ class SlotExport:
         task = self.pipeline.task(plan['job_id'])
         parent, final = Path(plan['output_root']), Path(plan['delivery_root'])
         stage = parent / ('.building-' + plan['job_id'])
+        payload = stage / STAGE_PAYLOAD
+        owner = {'job_id': plan['job_id'], 'signature': plan['signature']}
         published, stage_created = False, False
         try:
             with self.sessions.lock:
                 task.update(status='running', stage='exporting')
                 durable_json(job / 'task.json', task)
                 self.validate(plan, retry=retry)
-                require(final.resolve().parent == parent.resolve(), '输出目录超出本批范围')
+                require(final.parent == parent and final.resolve() == final, '输出目录超出本批范围')
                 if final.exists():
                     self._adopt_completed(plan, task)
+                    self._remove_empty_stage(stage, owner)
                     self._finish(plan, task)
                     return
-                if stage.exists():
-                    owner = stage / '.owner-v33.json'
-                    require(owner.is_file() and load_json(owner) == {'job_id': plan['job_id'], 'signature': plan['signature']},
-                            '临时目录被其他文件占用，不能清理')
-                    remove_owned_tree(stage, parent, stage.name)
-                stage.mkdir()
+                if self._recover_stage(plan, task, stage, final, owner):
+                    published = True
+                    self._finish(plan, task)
+                    return
+                self._create_stage(stage, owner)
                 stage_created = True
-                durable_json(stage / '.owner-v33.json', {'job_id': plan['job_id'], 'signature': plan['signature']})
+                payload.mkdir()
                 if plan['output_mode'] == 'images':
-                    images = stage / 'ASIN图片'
+                    images = payload / 'ASIN图片'
                     images.mkdir()
                     for index, entry in enumerate(plan['entries'], 1):
                         copy_verified(entry['source'], images / entry['target'], entry)
@@ -218,27 +225,134 @@ class SlotExport:
                     task.update(images_dir=str(final / 'ASIN图片'), generated_inventory=inventory,
                                 allowed_asins=sorted({e['asin'] for e in plan['entries']}), status='images-ready')
                 else:
-                    packages = image_zip.write_archives(plan['entries'], stage, lambda e: Path(e['source']))
+                    packages = image_zip.write_archives(plan['entries'], payload, lambda e: Path(e['source']))
                     for i, package in enumerate(packages, 1):
                         name = plan['product'] + f'_ASIN_{i:02d}.zip'
-                        (stage / package['name']).rename(stage / name)
+                        (payload / package['name']).rename(payload / name)
                         package['name'] = name
                     task.update(packages=packages, zip_files=[str(final / p['name']) for p in packages],
                                 zip_output=str(final), status='packaged')
                 self.validate(plan, retry=retry)
-                (stage / '.owner-v33.json').unlink()
-                stage.rename(final)
+                require(not final.exists(), '已有输出与本批不一致，不能覆盖')
+                payload.rename(final)
                 published = True
+                self._remove_empty_stage(stage, owner)
                 self._finish(plan, task)
         except Exception as exc:
+            error = str(exc)
             if not published and stage_created and stage.exists():
-                remove_owned_tree(stage, parent, stage.name)
-            task.update(status='package-failed', error=str(exc), stage='exporting')
+                try:
+                    self._discard_stage(plan, stage, owner)
+                except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile) as cleanup:
+                    error += '；临时目录已保留：' + str(cleanup)
+            task.update(status='package-failed', error=error, stage='exporting')
             durable_json(job / 'task.json', task)
         finally:
             with self.pipeline.guard:
                 self.sessions.busy.discard(plan['session_id'])
                 self.pipeline.running_roots.discard(path_key(plan['root']))
+
+    @staticmethod
+    def _create_stage(stage, owner):
+        # The canonical stage is visible only once its owner marker is complete.
+        with TemporaryDirectory(prefix=stage.name + '-init-', dir=stage.parent) as base:
+            prepared = Path(base) / stage.name
+            prepared.mkdir()
+            durable_json(prepared / STAGE_OWNER, owner)
+            require(not stage.exists(), '临时目录被其他文件占用')
+            prepared.rename(stage)
+
+    @staticmethod
+    def _direct_children(folder):
+        require(folder.is_dir() and folder.resolve() == folder, '目录不是本批的实际目录：' + str(folder))
+        children = list(folder.iterdir())
+        require(all(path.resolve() == path for path in children), '目录包含外部链接：' + str(folder))
+        return children
+
+    @staticmethod
+    def _require_owner(stage, owner):
+        marker = stage / STAGE_OWNER
+        require(marker.is_file() and load_json(marker) == owner, '临时目录被其他文件占用，不能清理：' + str(stage))
+
+    def _discard_stage(self, plan, stage, owner):
+        children = self._direct_children(stage)
+        self._require_owner(stage, owner)
+        payload = stage / STAGE_PAYLOAD
+        if payload.exists():
+            require({p.name for p in children} == {STAGE_OWNER, STAGE_PAYLOAD}, '临时目录包含其他文件：' + str(stage))
+            children = self._direct_children(payload)
+        else:
+            children = [p for p in children if p.name != STAGE_OWNER]
+        if plan['output_mode'] == 'images':
+            require(all(p.name == 'ASIN图片' for p in children), '临时目录包含其他文件：' + str(stage))
+            expected = {e['target']: e for e in plan['entries']}
+            for folder in children:
+                for photo in self._direct_children(folder):
+                    name = photo.name.removesuffix('.partial')
+                    require(photo.is_file() and name in expected,
+                            '临时目录包含其他文件：' + str(photo))
+                    entry = expected[name]
+                    if name == photo.name:
+                        require(photo.stat().st_size == entry['size'] and sha256(photo) == entry['sha256'],
+                                '临时图片已变化：' + str(photo))
+                    else:
+                        require(photo.stat().st_size <= entry['size'], '临时图片超出预期大小：' + str(photo))
+        else:
+            batches = image_zip.split_entries(plan['entries'])
+            scratch = {f'images-{i:03d}.zip': batch for i, batch in enumerate(batches, 1)}
+            expected = scratch | dict(zip(self._package_names(plan, batches), batches))
+            for path in children:
+                require(path.is_file(), '临时目录包含其他文件：' + str(path))
+                if path.name in expected:
+                    self._verify_zip(path, expected[path.name])
+                else:
+                    name = path.name.removesuffix('.partial')
+                    require(name != path.name and name in scratch, '临时目录包含其他文件：' + str(path))
+        remove_owned_tree(stage, stage.parent, stage.name)
+
+    def _remove_empty_stage(self, stage, owner):
+        try:
+            if not stage.is_dir() or stage.resolve() != stage:
+                return
+            marker = stage / STAGE_OWNER
+            if marker.resolve() == marker and marker.is_file() and list(stage.iterdir()) == [marker]:
+                if load_json(marker) == owner:
+                    marker.unlink()
+                    stage.rmdir()
+        except (OSError, ValueError):
+            # Publication is already complete; a leftover marker cannot change the result.
+            pass
+
+    def _recover_stage(self, plan, task, stage, final, owner):
+        if not stage.exists():
+            return False
+        children = self._direct_children(stage)
+        if STAGE_OWNER in {path.name for path in children}:
+            self._discard_stage(plan, stage, owner)
+            return False
+        # Older versions removed ownership immediately before publication. The
+        # exact finished payload can be adopted, but an unknown stage stays intact.
+        try:
+            self._adopt_completed(plan, task, folder=stage)
+        except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile) as exc:
+            raise image_zip.InputError('无法确认临时目录属于本批，已保留：' + str(stage)) from exc
+        require(not final.exists(), '已有输出与本批不一致，不能覆盖')
+        stage.rename(final)
+        return True
+
+    @staticmethod
+    def _package_names(plan, batches):
+        return [f"{plan['product']}_ASIN_{i:02d}.zip" for i in range(1, len(batches) + 1)]
+
+    @staticmethod
+    def _verify_zip(path, batch):
+        require(path.is_file() and path.stat().st_size < image_zip.MAX_BYTES, '已有 ZIP 不存在或超出大小限制')
+        with zipfile.ZipFile(path) as archive:
+            require(archive.namelist() == [e['target'] for e in batch], '已有 ZIP 位置与本批不同')
+            for entry in batch:
+                require(archive.getinfo(entry['target']).file_size == entry['size'], '已有 ZIP 图片大小已变化')
+                with archive.open(entry['target']) as stream:
+                    require(hashlib.file_digest(stream, 'sha256').hexdigest() == entry['sha256'], '已有 ZIP 图片已变化')
 
     def _finish(self, plan, task):
         task['stage'] = 'done'
@@ -251,29 +365,28 @@ class SlotExport:
             task['warning'] = '输出已完成，最近成果入口保存失败：' + str(exc)
             durable_json(self.pipeline.task_path(plan['job_id']) / 'task.json', task)
 
-    def _adopt_completed(self, plan, task):
+    def _adopt_completed(self, plan, task, *, folder=None):
         """Recover publication-before-journal crashes by verifying, never overwriting."""
         final = Path(plan['delivery_root'])
+        candidate = folder if folder is not None else final
+        names_on_disk = {p.name for p in self._direct_children(candidate)}
         if plan['output_mode'] == 'images':
-            require({p.name for p in final.iterdir()} == {'ASIN图片'}, '已有输出与本批不一致，不能覆盖')
-            images = final / 'ASIN图片'
+            require(names_on_disk == {'ASIN图片'}, '已有输出与本批不一致，不能覆盖')
+            images = candidate / 'ASIN图片'
+            require({p.name for p in self._direct_children(images)} == {e['target'] for e in plan['entries']},
+                    '已有 ASIN 图片清单与本批不同')
             inventory = self.pipeline._inventory(images, {e['asin'] for e in plan['entries']})
             require({n:(v['size'],v['sha256']) for n,v in inventory.items()} ==
                     {e['target']:(e['size'],e['sha256']) for e in plan['entries']}, '已有 ASIN 图片与本批不同')
-            task.update(status='images-ready', images_dir=str(images), generated_inventory=inventory,
+            task.update(status='images-ready', images_dir=str(final / 'ASIN图片'), generated_inventory=inventory,
                         allowed_asins=sorted({e['asin'] for e in plan['entries']}))
         else:
             batches = image_zip.split_entries(plan['entries'])
-            names = [plan['product'] + f'_ASIN_{i:02d}.zip' for i in range(1,len(batches)+1)]
-            require({p.name for p in final.iterdir()} == set(names), '已有 ZIP 清单与本批不同')
+            names = self._package_names(plan, batches)
+            require(names_on_disk == set(names), '已有 ZIP 清单与本批不同')
             packages = []
             for name,batch in zip(names,batches):
-                path = final / name
-                require(path.stat().st_size < image_zip.MAX_BYTES, '已有 ZIP 超出大小限制')
-                with zipfile.ZipFile(path) as archive:
-                    require(archive.namelist() == [e['target'] for e in batch], '已有 ZIP 位置与本批不同')
-                    for entry in batch:
-                        with archive.open(entry['target']) as stream:
-                            require(hashlib.file_digest(stream,'sha256').hexdigest() == entry['sha256'], '已有 ZIP 图片已变化')
+                path = candidate / name
+                self._verify_zip(path, batch)
                 packages.append({'name':name,'images':len(batch),'bytes':path.stat().st_size,'sha256':sha256(path)})
             task.update(status='packaged', zip_output=str(final), zip_files=[str(final/n) for n in names], packages=packages)

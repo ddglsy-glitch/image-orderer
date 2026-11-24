@@ -1,0 +1,158 @@
+"""Synthetic stale-worker and retry discovery tests for the shared batch state."""
+from contextlib import contextmanager
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from PIL import Image
+
+DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+sys.path.insert(0, str(SCRIPTS))
+
+from catalog_data import update_catalog
+from image_zip import load_json, sha256
+from local_app_v34 import LocalServer
+from rename_files import durable_json
+
+
+class BatchDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix='image-orderer-344-discovery-')
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        self.workspace = base / 'workspace'
+        self.folder = base / 'ME62 Photos'
+        self.folder.mkdir()
+        self.output = base / 'output'
+        self.output.mkdir()
+        self.original = self.folder / 'Red-1.png'
+        self.image(self.original)
+        self.digest = sha256(self.original)
+        report = base / 'synthetic.tsv'
+        report.write_text('seller-sku\tasin1\nME62-Red-M\tSYNTH00001\n', encoding='utf-8')
+        update_catalog(report, self.workspace)
+        initial = LocalServer(self.workspace)
+        self.addCleanup(initial.server_close)
+        self.sid = initial.sessions.open_root(self.folder)['session_id']
+        self.initial = initial
+
+    @staticmethod
+    def image(path):
+        Image.new('RGB', (3, 4), (72, 115, 214)).save(path)
+
+    def output_plan(self):
+        return self.initial.pipeline.exports.prepare(self.sid, 'package', output_root=self.output)
+
+    def interrupt(self):
+        pipeline = self.initial.pipeline
+        plan = self.output_plan()
+        with patch.object(pipeline.exports, '_execute', return_value=None):
+            task = pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'queued')
+        path = pipeline.task_path(task['task_id']) / 'task.json'
+        task['worker_pid'] = 0
+        durable_json(path, task)
+        pipeline._release(plan)
+        return task['task_id']
+
+    @contextmanager
+    def restarted(self):
+        server = LocalServer(self.workspace)
+        thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02})
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def request(self, server, endpoint, data=None):
+        connection = HTTPConnection('127.0.0.1', server.server_port, timeout=8)
+        try:
+            connection.request('GET' if data is None else 'POST', endpoint,
+                               body=None if data is None else json.dumps(data),
+                               headers={'X-Glassbox-Token': server.token, 'Origin': server.origin,
+                                        'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            value = json.load(response)
+            self.assertEqual(response.status, 200, (endpoint, value))
+            return value
+        finally:
+            connection.close()
+
+    def test_resume_and_cli_find_interrupted_output_then_retry_exact_batch(self):
+        pipeline = self.initial.pipeline
+        success = pipeline.start(self.output_plan()['preview_id'], background=False)
+        self.assertEqual(success['status'], 'packaged')
+        failed_id = self.interrupt()
+        addition = self.folder / 'Red-2.png'
+        self.image(addition)
+
+        with self.restarted() as server:
+            plan = self.request(server, '/api/drop/preview', {'paths': [str(self.folder)]})
+            resumed = self.request(server, '/api/drop/apply', {'preview_id': plan['preview_id'], 'choice': 'resume'})
+            self.assertEqual(resumed['added_count'], 1)
+            self.assertIsNone(resumed['session']['files'][-1]['position'])
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertEqual(state['last_output_job'], success['task_id'])
+            self.assertEqual(state['retry_job'], failed_id)
+            self.assertIsNone(state['pending_job'])
+            cli = subprocess.check_output(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), 'status',
+                 '--workspace', str(self.workspace), '--session', self.sid],
+                text=True, encoding='utf-8',
+            )
+            self.assertEqual(json.loads(cli)['session_batches'], {'pending_job': None, 'retry_job': failed_id})
+            self.request(server, '/api/retry', {'job_id': failed_id})
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                task = self.request(server, '/api/task/' + failed_id)
+                if task['status'] not in {'queued', 'running'}:
+                    break
+                time.sleep(.02)
+            self.assertEqual(task['status'], 'packaged', task.get('error'))
+            with ZipFile(task['zip_files'][0]) as archive:
+                self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+                self.assertEqual(archive.read(archive.namelist()[0]), self.original.read_bytes())
+        self.assertEqual(sha256(self.original), self.digest)
+
+    def test_reconciling_older_failure_does_not_hide_newer_output(self):
+        stale_id = self.interrupt()
+        pipeline = self.initial.pipeline
+        success = pipeline.start(self.output_plan()['preview_id'], background=False)
+        self.assertEqual(success['status'], 'packaged')
+        # Reading a stale batch can update its modification time after the newer output.
+        failed_path = pipeline.task_path(stale_id) / 'task.json'
+        os.utime(failed_path, (time.time(), time.time() + 2))
+        with self.restarted() as server:
+            for _ in range(2):
+                state = self.request(server, '/api/session/' + self.sid)
+                self.assertEqual(state['last_output_job'], success['task_id'])
+                self.assertIsNone(state['retry_job'])
+            self.assertEqual(load_json(failed_path)['status'], 'package-failed')
+
+    def test_file_recovery_takes_priority_over_an_output_retry(self):
+        failed_id = self.interrupt()
+        blocked_id = 'v3-' + '1' * 24
+        blocked_task = self.initial.pipeline.task_path(blocked_id) / 'task.json'
+        blocked_task.parent.mkdir()
+        durable_json(blocked_task, {'task_id': blocked_id, 'session_id': self.sid,
+                                   'status': 'organize-failed', 'recovery_status': 'needs-recovery'})
+        with self.restarted() as server:
+            self.assertEqual(server.pipeline.session_batch_links(self.sid),
+                             {'pending_job': blocked_id, 'retry_job': failed_id})
+
+
+if __name__ == '__main__':
+    unittest.main()

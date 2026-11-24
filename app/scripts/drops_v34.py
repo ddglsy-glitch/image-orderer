@@ -119,24 +119,40 @@ def _paths_for_copy(sessions, plan):
     return stage, final
 
 
-def _clean_copy(directory, plan, *, keep=False):
+def _clear_empty_stage(stage):
+    if stage.is_symlink():
+        return False
+    if not stage.exists():
+        return True
+    if not stage.is_dir() or any(stage.iterdir()):
+        return False
+    stage.rmdir()
+    return True
+
+
+def _clean_copy(directory, plan, *, keep=False, stage_file_id=None):
     if not directory.exists():
         return
-    marker = directory / '.glassbox-drop'
-    require(marker.is_file() and not marker.is_symlink() and marker.read_text() == plan['preview_id'], '补图目录归属无法确认：' + str(directory))
-    allowed = {Path(row['destination']).name: row for row in plan['rows'] if row['copy']}
+    error = '补图目录归属无法确认：' + str(directory)
+    require(directory.is_dir() and not directory.is_symlink(), error)
+    marker = None
+    if stage_file_id is None:
+        marker = directory / '.glassbox-drop'
+        require(marker.is_file() and not marker.is_symlink() and marker.read_text() == plan['preview_id'], error)
+    else:
+        require(identity(directory) == stage_file_id, error)
     if not keep:
-        for path in directory.iterdir():
-            if path == marker:
-                continue
+        allowed = {Path(row['destination']).name: row for row in plan['rows'] if row['copy']}
+        copied = [path for path in directory.iterdir() if path != marker]
+        for path in copied:
             # A killed copy can leave one private .partial file before its rename.
             partial = path.name.endswith('.partial') and path.name[:-8] in allowed
             require(path.is_file() and not path.is_symlink() and (partial or path.name in allowed and
                     sha256(path) == allowed[path.name]['sha256']), '补图临时内容已改变，请检查：' + str(path))
-        for path in directory.iterdir():
-            if path != marker:
-                path.unlink()
-    marker.unlink()
+        for path in copied:
+            path.unlink()
+    if marker is not None:
+        marker.unlink()
     if not keep:
         directory.rmdir()
 
@@ -145,19 +161,32 @@ def recover_pending(sessions, state):
     pending = sessions.file(state['session_id']).parent / 'drop-pending.json'
     if not pending.exists():
         return
-    plan = load_json(_plan_file(sessions, load_json(pending)['preview_id']))
-    require(plan['session_id'] == state['session_id'] and plan['root'] == state['root'], '补图恢复记录不匹配')
+    journal = load_json(pending)
+    plan = load_json(_plan_file(sessions, journal['preview_id']))
+    require(plan['preview_id'] == journal['preview_id'] and plan['session_id'] == state['session_id']
+            and plan['root'] == state['root'], '补图恢复记录不匹配')
     stage, final = _paths_for_copy(sessions, plan)
-    _clean_copy(stage, plan)
     committed = plan['preview_id'] in state.get('drop_receipts', [])
-    if not committed or (final / '.glassbox-drop').exists():
-        _clean_copy(final, plan, keep=committed)
+    if 'stage_file_id' not in journal:
+        # Older versions may exit between creating the exact stage directory and writing its marker.
+        if not _clear_empty_stage(stage):
+            _clean_copy(stage, plan)
+        if not committed or (final / '.glassbox-drop').exists():
+            _clean_copy(final, plan, keep=committed)
+    elif journal['stage_file_id'] is None:
+        # Nothing can have been copied or published before the stage identity was recorded.
+        require(not final.exists() and _clear_empty_stage(stage), '补图目录归属无法确认：' + str(stage))
+    else:
+        stage_file_id = journal['stage_file_id']
+        _clean_copy(stage, plan, stage_file_id=stage_file_id)
+        _clean_copy(final, plan, keep=committed, stage_file_id=stage_file_id)
     pending.unlink()
 
 
 class Drops:
-    def __init__(self, sessions):
+    def __init__(self, sessions, *, pending_job=None):
         self.sessions = sessions
+        self.pending_job = pending_job or sessions.has_unfinished_batch
 
     def preview(self, paths, session_id=None):
         s = self.sessions
@@ -182,7 +211,7 @@ class Drops:
             else:
                 if session_id:
                     state = s.load(session_id)
-                    require(not s.has_unfinished_batch(session_id), '请先恢复或完成旧批次，再补入图片')
+                    require(not self.pending_job(session_id), '请先恢复或完成旧批次，再补入图片')
                     root = Path(state['root'])
                     _check_recorded(state, s)
                     copy_to = root / ('补图-' + token[:10])
@@ -216,7 +245,7 @@ class Drops:
                 require(choice in {'new', 'resume'}, '请选择继续上次排图或重新按文件名排')
                 if choice == 'resume':
                     state = s.load(plan['recent']['session_id'])
-                    if s.has_unfinished_batch(state['session_id']):
+                    if self.pending_job(state['session_id']):
                         photos = _photos(_inputs(plan['paths'], s.workspace))
                         return dict(session=state, added_count=0, duplicates=0,
                                     deferred_count=_deferred_count(photos, state))
@@ -235,7 +264,7 @@ class Drops:
             if kind == 'append' or plan.get('new_copies'):
                 if state:
                     require(state['revision'] == plan['revision'], '排图已变化，请重新拖入')
-                    require(not s.has_unfinished_batch(sid), '请先恢复或完成旧批次，再补入图片')
+                    require(not self.pending_job(sid), '请先恢复或完成旧批次，再补入图片')
                     s.require_color_editable(state)
                     _check_recorded(state, s)
                 state = self._commit(plan, state)
@@ -259,11 +288,14 @@ class Drops:
             final.parent.mkdir(parents=True, exist_ok=True)
             require(not stage.exists() and not final.exists(), '本批补图目录已被占用，请重新拖入')
             pending.parent.mkdir(parents=True, exist_ok=True)
-            durable_json(pending, {'preview_id': plan['preview_id']})
+            journal = {'preview_id': plan['preview_id'], 'stage_file_id': None}
+            durable_json(pending, journal)
         try:
             if copied:
                 stage.mkdir()
-                (stage / '.glassbox-drop').write_text(plan['preview_id'], encoding='ascii')
+                # The directory keeps its identity after publication via rename.
+                journal['stage_file_id'] = identity(stage)
+                durable_json(pending, journal)
                 for row in rows:
                     if row['copy']:
                         copy_verified(row['source_path'], stage / Path(row['destination']).name, row)

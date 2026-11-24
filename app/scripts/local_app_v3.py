@@ -139,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_data(self.server.sessions.recent())
             elif url.path.startswith("/api/session/"):
                 state = self.server.sessions.load(url.path.split("/")[-1])
-                state["pending_job"] = self.server.pipeline.pending_job(state["session_id"])
+                state.update(self.server.pipeline.session_batch_links(state["session_id"]))
                 self.send_data(state)
             elif url.path.startswith("/api/task/"):
                 self.send_data(self.server.pipeline.task(url.path.split("/")[-1]))

@@ -40,6 +40,16 @@ def process_alive(pid):
         return False
 
 
+def batch_is_running(task):
+    return task['status'] in {'queued', 'running'} or (
+        task['status'] == 'organized' and task.get('action') == 'package')
+
+
+def batch_blocks_edits(task):
+    return batch_is_running(task) or (
+        task['status'] != 'undone' and task.get('recovery_status') == 'needs-recovery')
+
+
 def matches(path, entry):
     path = Path(path)
     return path.is_file() and identity(path) == entry["file_id"] and path.stat().st_size == entry["size"] and sha256(path) == entry["sha256"]
@@ -115,8 +125,7 @@ class Pipeline:
         path = self.task_path(job_id) / "task.json"
         require(path.is_file(), "找不到该执行批次")
         task = load_json(path)
-        unfinished = task["status"] in {"queued", "running"} or task["status"] == "organized" and task["action"] == "package"
-        if unfinished and not process_alive(task.get("worker_pid")):
+        if batch_is_running(task) and not process_alive(task.get("worker_pid")):
             record_path = path.parent / "organize-record.json"
             record = load_json(record_path) if record_path.exists() else {"status": "prepared"}
             state = self.sessions.load(task["session_id"])
@@ -129,15 +138,32 @@ class Pipeline:
             durable_json(path, task)
         return task
 
-    def pending_job(self, session_id):
+    def session_batches(self, session_id):
         paths = sorted(self.tasks.glob("v3-*/task.json"), key=lambda p:p.stat().st_mtime, reverse=True)
         for path in paths:
-            if load_json(path).get("session_id") != session_id:
-                continue
-            task = self.task(path.parent.name)
-            if task["status"] in {"queued", "running"} or task.get("recovery_status") == "needs-recovery" and task["status"] != "undone":
+            if load_json(path).get("session_id") == session_id:
+                yield self.task(path.parent.name)
+
+    def pending_job(self, session_id):
+        for task in self.session_batches(session_id):
+            if batch_blocks_edits(task):
                 return task["task_id"]
         return None
+
+    def session_batch_links(self, session_id):
+        """Offer the newest failed output without ignoring a batch that still blocks edits."""
+        pending = None
+        latest_output = None
+        for task in self.session_batches(session_id):
+            if pending is None and batch_blocks_edits(task):
+                pending = task["task_id"]
+            if task["status"] in {"packaged", "images-ready", "package-failed", "review-pack-failed"}:
+                # Reporting a stale worker can rewrite the journal. Use creation time,
+                # so this read cannot make an older failure supersede a newer result.
+                if latest_output is None or task.get("created_at", "") > latest_output.get("created_at", ""):
+                    latest_output = task
+        retry = latest_output["task_id"] if latest_output and latest_output["status"] == "package-failed" else None
+        return {"pending_job": pending, "retry_job": retry}
 
     def prepare(self, session_id, action="package", *, operation="organize", targets=None, mapping_override=None, mapping_path=None):
         require(action in {"organize", "package"} and operation in {"organize", "rename-only"}, "未知执行方式")

@@ -134,6 +134,9 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             result = {"catalog": sessions.catalog_public(), "settings": sessions.settings(), "recent_sessions": sessions.recent(),
                       "recent_preparations": [prep.task(p.parent.name) for p in sorted(prep.tasks.glob("*/task.json"), key=lambda f:f.stat().st_mtime, reverse=True)[:20]],
                       "recent_tasks": [pipeline.task(p.parent.name) if p.parent.name.startswith("v3-") else load_json(p) for p in paths]}
+            if args.session:
+                require(sessions.file(args.session).is_file(), "找不到这个任务，请重新选择目录")
+                result["session_batches"] = pipeline.session_batch_links(args.session)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2 if result.get("status", "").endswith("failed") else 0
     except (InputError, OSError, ValueError, KeyError, TypeError) as exc:

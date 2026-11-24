@@ -10,13 +10,13 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-import catalog_data
 import image_zip
 from image_zip import InputError, load_json, require, sha256
 from pipeline_v3 import transition, process_alive
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
-from session_v3 import BASIC_COLORS, identity, infer_color, natural, now, path_key
+from session_v3 import BASIC_COLORS, identity, infer_color, infer_product, natural, now, path_key
+from session_v33 import merge_product_candidates, resolve_merge_product
 
 
 def remove_owned_tree(path, parent, expected_name):
@@ -76,14 +76,7 @@ class Preparation:
         active = next((s for s in states if s['session_id'] == active_session), states[0] if states else None)
         by_path = {path_key(f['source_path']): f for f in active['files']} if active else {}
         data = self.sessions.catalog()
-        product = active['product'] if active else ''
-        if not product:
-            match = re.match(r'^[A-Za-z]+\d[A-Za-z0-9_]*', root.name)
-            if match:
-                try:
-                    product = catalog_data.resolve_product(data, match[0])
-                except InputError:
-                    pass
+        product = (active['product'] if active else '') or infer_product(data, root.name)
         colors = list(data['products'].get(product, {}).get('colors', {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + data['all_colors']))
         hints, rows = self.sessions.hints(), []
@@ -101,6 +94,34 @@ class Preparation:
             rows.append({'id': uuid.uuid4().hex, 'source': str(path), 'size': path.stat().st_size,
                          'sha256': digest, 'file_id': file_id, 'color': color, 'product': product})
         return root, rows, len(paths) - len(photos), states
+
+    def _merge_products(self, scans, active_session, catalog):
+        recorded, inferred = {}, {}
+        for root, rows, _, states in scans:
+            if not rows:
+                continue
+            sources = {path_key(row['source']): (row['file_id'], row['sha256']) for row in rows}
+            selected = next((state for state in states if state['session_id'] == active_session), None)
+            selected_paths = set()
+            root_products = set()
+            for state in ([selected] if selected else []) + [state for state in states if state is not selected]:
+                paths = {path_key(row['source_path']) for row in state['files']
+                         if sources.get(path_key(row['source_path'])) == (row['file_id'], row['sha256'])}
+                if state['product'] and paths - selected_paths:
+                    root_products.add(state['product'])
+                if state is selected:
+                    selected_paths = paths
+            if root_products:
+                recorded.update((product.casefold(), product) for product in sorted(root_products))
+            else:
+                prepared = self.sessions.find_merge_products(root)
+                if prepared is not None:
+                    recorded.update((product.casefold(), product) for product in prepared)
+                else:
+                    product = infer_product(catalog, root.name)
+                    if product:
+                        inferred[product.casefold()] = product
+        return sorted((recorded or inferred).values(), key=str.casefold)
 
     def prepare(self, mode, *, sources=None, root=None, output_root=None, suffix='-', session_id=None):
         require(mode in {'merge', 'suffix'}, '未知文件夹准备方式')
@@ -153,10 +174,18 @@ class Preparation:
                     'output_root': str(output) if output else None, 'destination': str(final) if final else str(roots[0]),
                     'suffix': suffix if mode == 'suffix' else None, 'session_id': session_id,
                     'session_revisions': {sid: s['revision'] for sid, s in states.items()}, 'created_at': now()}
+            if mode == 'merge':
+                catalog = self.sessions.catalog()
+                candidates = self._merge_products(scans, session_id, catalog)
+                plan.update(merge_product_candidates=candidates, merge_catalog_version=catalog['version'],
+                            merge_product=resolve_merge_product(catalog, candidates))
             durable_json(self.plans / (plan['preview_id'] + '.json'), plan)
             return plan
 
     def _verify(self, plan):
+        if 'merge_catalog_version' in plan:
+            require(self.sessions.catalog()['version'] == plan['merge_catalog_version'],
+                    '商品报告已变化，请重新预览')
         expected = {path_key(r['source']): r for r in plan['rows']}
         actual = set()
         for root in map(Path, plan['sources']):
@@ -237,8 +266,11 @@ class Preparation:
             stage.rename(final)
             published = True
             self.sessions.remember_colors(plan['rows'], plan['task_id'])
-            state = self.sessions.open_root(final)
-            task.update(status='merge-ready', session_id=state['session_id'], image_count=len(plan['rows']))
+            candidates = merge_product_candidates(plan)
+            state = self.sessions.open_root(final, merge_products=candidates,
+                                            merge_catalog_version=plan.get('merge_catalog_version'))
+            task.update(status='merge-ready', session_id=state['session_id'], image_count=len(plan['rows']),
+                        merge_product=state['product'], merge_product_candidates=candidates)
             durable_json(self.task_dir(plan['task_id']) / 'task.json', task)
         except Exception:
             durable_json(self.sessions.hints_file, hints_before)
