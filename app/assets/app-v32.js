@@ -1,6 +1,10 @@
 'use strict';
 const M=LayoutModel,$=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const S={scope:{mode:"all",colors:[]},session:null,files:[],catalog:{products:{},sku_lookup:{},all_colors:[],basic_colors:[]},extra:[],active:null,mode:'drag',display:'numbers',history:[],checked:new Set(),preview:null,job:null,working:false,dirty:0,saved:0,failed:new Set()};
+const S={scope:{mode:"all",colors:[]},session:null,files:[],catalog:{products:{},sku_lookup:{},all_colors:[],basic_colors:[]},extra:[],active:null,mode:'drag',display:'numbers',history:[],checked:new Set(),preview:null,job:null,foregroundWorking:false,dirty:0,saved:0,failed:new Set(),
+  get working() { return this.foregroundWorking || Boolean(this.session?.retry_status_unavailable &&
+    this.job?.session_id === this.session.session_id && batchRunning(this.job)); },
+  set working(value) { this.foregroundWorking = value; },
+};
 let saveTimer,noticeTimer,saveQueue=Promise.resolve(),dragId=null;
 function notice(text,error=false){$('notice').textContent=text;$('notice').className='notice'+(error?' error':'');$('notice').hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$('notice').hidden=true,error?12000:4500);}
 function busy(value,text='正在处理…'){ $('busy').hidden=!value;$('busy-text').textContent=text; }
@@ -29,40 +33,58 @@ function remember(){S.history.push({files:M.clone(S.files),extra:[...S.extra],ac
 function changed(){S.dirty++;S.preview=null;$('save-state').textContent='正在保存本机草稿…';if(S.job)renderResult();clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(e=>notice(e.message,true)),350);}
 function change(fn){if(S.working||!$('busy').hidden)throw Error('请等待当前操作完成');const files=M.checkScope(S.files,fn(),S.scope);remember();S.files=files;changed();render();}
 let retryStatusEpoch = 0;
+function batchRunning(job) { return ['queued','running'].includes(job?.status); }
 function refreshRetryStatus(session, deferred = false) {
   const request = ++retryStatusEpoch, epoch = S.dirty, revision = session.revision;
   const current = () => request === retryStatusEpoch && S.session === session && S.dirty === epoch &&
     S.saved === epoch && session.revision === revision && session.retry_status_unavailable;
+  const workingBeforeRefresh = S.working;
   session.retry_status_unavailable = true;
+  if (S.working !== workingBeforeRefresh) render();
   renderResult();
-  async function read(delay = 500) {
+  async function read(delay = 500, foreground = false) {
+    const idle = () => foreground || ($('busy').hidden && !S.foregroundWorking);
+    const again = (wait = delay) => {
+      if (current()) setTimeout(() => read(Math.min(delay * 2, 8000)), wait);
+    };
     if (!current()) return;
+    if (!idle()) return again(500);
     try {
-      const latest = await api('/api/session/'+session.session_id);
+      let latest = await api('/api/session/'+session.session_id);
       if (!current()) return;
-      if (!latest.retry_status_unavailable) {
-        let recoveredJob = null;
-        const jobId = !S.job && visibleSessionJob(latest);
-        if (jobId) {
-          const job = await api('/api/task/'+jobId);
+      if (!idle() || latest.retry_status_unavailable) return again();
+      const wasWorking = S.working;
+      if (!S.job || batchRunning(S.job)) {
+        const jobId = visibleSessionJob(latest);
+        const job = jobId ? await api('/api/task/'+jobId) : null;
+        if (!current()) return;
+        if (!idle()) return again(500);
+        if (job && job.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
+        if (job && !batchRunning(job) && job.operation !== 'export-only') {
+          latest = await api('/api/session/'+session.session_id);
           if (!current()) return;
-          if (job.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
-          if (!S.job) S.job = recoveredJob = job;
+          if (!idle() || latest.retry_status_unavailable) return again();
+          if (latest.revision !== session.revision) setSession(latest);
         }
-        presentRetryStatus(session, latest);
-        if (recoveredJob && !S.working && ['queued','running'].includes(recoveredJob.status)) {
-          pollJob(recoveredJob.task_id).catch(error => notice(error.message,true));
+        S.job = job;
+        if (batchRunning(job)) {
+          if (S.working !== wasWorking) render();
+          renderResult();
+          return again(500);
         }
-        return;
       }
-    } catch {}
-    if (current()) setTimeout(() => read(Math.min(delay * 2, 8000)), delay);
+      presentRetryStatus(S.session, latest);
+      if (S.working !== wasWorking) render();
+    } catch {
+      again();
+    }
   }
   if (deferred) setTimeout(() => read(), 500);
-  else return read();
+  else return read(500, true);
 }
 function applyRetryStatus(session, latest) {
-  if (latest.retry_status_unavailable || (!S.job && (session.retry_status_unavailable || latest.retry_job))) {
+  if (latest.retry_status_unavailable || (!S.job && latest.retry_job)
+      || (session.retry_status_unavailable && (!S.job || batchRunning(S.job)))) {
     refreshRetryStatus(session, true);
   } else {
     presentRetryStatus(session, latest);
@@ -128,13 +150,11 @@ async function installSession(state){
   setSession(state);
   S.job = job?.session_id === state.session_id ? job : null;
   renderResult();
-  if (jobError) {
-    if (!state.retry_status_unavailable) refreshRetryStatus(state, true);
-    notice('已打开草稿，批次记录暂时无法读取：'+jobError,true);
-  }
-  if (['queued','running'].includes(S.job?.status)) await pollJob(jobId);
+  if ((jobError || batchRunning(S.job)) && !state.retry_status_unavailable) refreshRetryStatus(state, true);
+  if (jobError) notice('已打开草稿，批次记录暂时无法读取：'+jobError,true);
 }
 async function loadSession(id){
+  if(S.foregroundWorking)return;
   busy(true,'正在读取本机任务…');
   try {
     await scopeQueue.catch(()=>{});
