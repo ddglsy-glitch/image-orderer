@@ -1,9 +1,10 @@
 """3.3 dispatcher; ordinary organizing keeps the retained 3.2 transaction semantics."""
-from image_zip import JSON_IO_LOCK, load_json, require
+from image_zip import load_json, require
 from rename_files import durable_json
 from pipeline_v3 import batch_is_running, process_alive
 from pipeline_v32 import Pipeline as BasePipeline
 from export_v33 import SlotExport
+from task_journal import compare_and_write
 
 
 class Pipeline(BasePipeline):
@@ -23,12 +24,8 @@ class Pipeline(BasePipeline):
                 return super().task(job_id)
             if task.get('operation') == 'export-only':
                 if batch_is_running(task) and not process_alive(task.get('worker_pid')):
-                    with JSON_IO_LOCK:
-                        latest = load_json(path)
-                        if latest != task:
-                            return latest
-                        task.update(status='package-failed', error='上次输出中断，可以按原范围重试；原图未改动')
-                        durable_json(path, task)
+                    failed = dict(task, status='package-failed', error='上次输出中断，可以按原范围重试；原图未改动')
+                    return compare_and_write(path, task, failed, durable_json)[1]
                 return task
         return super().task(job_id)
 

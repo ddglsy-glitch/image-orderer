@@ -14,6 +14,7 @@ import image_zip
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
 from rename_files import durable_json, valid_name
 from session_v3 import Sessions, check_file, identity, now, path_key, slot
+import task_journal
 
 
 def process_alive(pid):
@@ -46,8 +47,13 @@ def batch_is_running(task):
 
 
 def batch_blocks_edits(task):
-    return batch_is_running(task) or task.get('naming_undo_status') in {'moving', 'needs-recovery'} or (
+    return batch_is_running(task) or undo_work_running(task) or task.get('naming_undo_status') in {'moving', 'needs-recovery'} or (
         task['status'] != 'undone' and task.get('recovery_status') == 'needs-recovery')
+
+
+def undo_work_running(task):
+    return process_alive(task.get('undo_worker_pid')) or (
+        task.get('naming_undo_status') == 'moving' and process_alive(task.get('naming_undo_worker_pid')))
 
 
 def matches(path, entry):
@@ -138,11 +144,7 @@ class Pipeline:
             else:
                 task.update(status="organize-failed", recovery_status="needs-recovery" if record["status"] in {"moving", "needs-recovery", "applied"} else record["status"])
             task["error"] = "上次执行意外中断；请按本批记录恢复，或在整理成功后只重试 ZIP"
-            with image_zip.JSON_IO_LOCK:
-                latest = load_json(path)
-                if latest != interrupted:
-                    return latest
-                durable_json(path, task)
+            return task_journal.compare_and_write(path, interrupted, task, durable_json)[1]
         return task
 
     def session_batches(self, session_id):
@@ -311,15 +313,20 @@ class Pipeline:
             self.sessions.verify(state)
             if plan.get("catalog_file"):
                 require(sha256(plan["catalog_file"]) == plan["mapping_sha256"], "映射文件在预览后已变化，请重新预览")
-            job.mkdir(exist_ok=False)
+            job.mkdir(exist_ok=True)
             task = {"task_id": plan["job_id"], "version": "3.0.0", "session_id": plan["session_id"], "root": plan["root"],
                     "created_at": now(), "status": "queued", "stage": "organizing", "action": plan["action"],
                     "product": state["product"], "catalog_version": state["catalog_version"], "output": str(job),
                     "record": str(job / "organize-record.json"), "zip_files": []}
             task["worker_pid"] = os.getpid()
-            durable_json(job / "task.json", task)
-            durable_json(job / "plan-v3.json", plan)
-            durable_json(job / "input-order-v3.json", self.sessions.export(state, confirmed=True))
+            confirmed = self.sessions.export(state, confirmed=True)
+            journal = job / 'task.json'
+            with task_journal.transaction(journal):
+                if journal.is_file():
+                    return load_json(journal)
+                durable_json(job / "plan-v3.json", plan)
+                durable_json(job / "input-order-v3.json", confirmed)
+                durable_json(journal, task)
             self.sessions.busy.add(plan["session_id"])
             self.running_roots.add(path_key(plan["root"]))
             if background:
@@ -394,10 +401,13 @@ class Pipeline:
             if plan["action"] == "package":
                 self._package(plan, state, task)
         except Exception as exc:
-            latest = self.task(plan["job_id"])
-            latest.update(status="package-failed" if latest.get("stage") == "packaging" else "organize-failed", error=str(exc))
-            latest["recovery_status"] = record["status"]
-            durable_json(job / "task.json", latest)
+            journal = job / 'task.json'
+            with task_journal.transaction(journal):
+                latest = load_json(journal)
+                if latest['status'] not in {'packaged', 'images-ready'}:
+                    latest.update(status="package-failed" if latest.get("stage") == "packaging" else "organize-failed", error=str(exc))
+                    latest["recovery_status"] = record["status"]
+                    durable_json(journal, latest)
     def _package(self, plan, state, task):
         job = self.task_path(plan["job_id"])
         task.update(status="running", stage="packaging")
@@ -425,6 +435,7 @@ class Pipeline:
         with self.guard, self.sessions.lock:
             task = self.task(job_id)
             require(task["status"] == "package-failed", "只有打包失败的批次可以重试 ZIP")
+            require(not undo_work_running(task), '本批正在恢复命名')
             job = self.task_path(job_id)
             plan = load_json(job / "plan-v3.json")
             state = self.sessions.load(plan["session_id"])
@@ -432,10 +443,11 @@ class Pipeline:
             require(state["session_id"] not in self.sessions.busy, "任务正在执行")
             require(path_key(state["root"]) not in self.running_roots, "同一图片目录有其他批次正在执行")
             self.sessions.verify(state)
+            observed = dict(task)
+            task.update(status="queued", stage="packaging", worker_pid=os.getpid(), started_at=now())
+            task_journal.claim_transition(job / 'task.json', observed, task, durable_json)
             self.sessions.busy.add(state["session_id"])
             self.running_roots.add(path_key(state["root"]))
-            task.update(status="queued", stage="packaging", worker_pid=os.getpid(), started_at=now())
-            durable_json(job / "task.json", task)
             def run():
                 try:
                     self._package(plan, state, task)
@@ -451,9 +463,25 @@ class Pipeline:
                 run()
             return self.task(job_id)
 
+    def _claim_undo_work(self, task):
+        require(not undo_work_running(task), '本批正在恢复命名')
+        journal = self.task_path(task['task_id']) / 'task.json'
+        task_journal.claim_transition(journal, task, dict(task, undo_worker_pid=os.getpid()), durable_json)
+        return journal
+
+    @staticmethod
+    def _finish_undo_work(journal, **changes):
+        with task_journal.transaction(journal):
+            latest = load_json(journal)
+            require(latest.get('undo_worker_pid') == os.getpid(), '本批恢复状态已变化，请刷新后重试')
+            latest.pop('undo_worker_pid')
+            latest.update(changes)
+            durable_json(journal, latest)
+
     def undo(self, job_id):
         with self.guard, self.sessions.lock:
             task = self.task(job_id)
+            require(not batch_is_running(task), '本批正在执行')
             session_id = task["session_id"]
             require(session_id not in self.sessions.busy, "任务正在执行")
             state = self.sessions.load(session_id)
@@ -464,24 +492,28 @@ class Pipeline:
             require(state["last_job"] == job_id or record["status"] in {"moving", "needs-recovery"}, "请先撤销较新的整理批次")
             if record["status"] == "applied":
                 self.sessions.verify(state)
+            journal = self._claim_undo_work(task)
+            changes = {}
             try:
-                transition(record, record_path, "old")
-            except Exception as exc:
-                record["undo_error"] = str(exc)
-                if record["status"] == "moving":
-                    record["status"] = "needs-recovery"
+                try:
+                    transition(record, record_path, "old")
+                except Exception as exc:
+                    record["undo_error"] = str(exc)
+                    if record["status"] == "moving":
+                        record["status"] = "needs-recovery"
+                    durable_json(record_path, record)
+                    raise
+                record.update(status="undone", undone_at=now())
                 durable_json(record_path, record)
-                raise
-            record.update(status="undone", undone_at=now())
-            durable_json(record_path, record)
-            before = load_json(self.task_path(job_id) / "plan-v3.json")["before"]
-            before["revision"] = state["revision"] + 1
-            before["last_job"] = before["history"][-1] if before["history"] else None
-            self.sessions.verify(before)
-            self.sessions.persist(before)
-            task.update(status="undone", stage="undone")
-            durable_json(self.task_path(job_id) / "task.json", task)
-            return before
+                before = load_json(self.task_path(job_id) / "plan-v3.json")["before"]
+                before["revision"] = state["revision"] + 1
+                before["last_job"] = before["history"][-1] if before["history"] else None
+                self.sessions.verify(before)
+                self.sessions.persist(before)
+                changes.update(status='undone', stage='undone')
+                return before
+            finally:
+                self._finish_undo_work(journal, **changes)
 
 
 def package_order(state):

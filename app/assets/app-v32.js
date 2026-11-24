@@ -26,7 +26,7 @@ function actualColors(){
 function colorRows(color){return S.files.filter(f=>M.sameColor(f.color,color));}
 function boardId(color){return 'board-'+encodeURIComponent(M.aliasKey(color));}
 function remember(){S.history.push({files:M.clone(S.files),extra:[...S.extra],active:S.active,drag_behavior:S.drag_behavior});if(S.history.length>60)S.history.shift();}
-function changed(){S.dirty++;S.preview=null;$('save-state').textContent='正在保存本机草稿…';clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(e=>notice(e.message,true)),350);}
+function changed(){S.dirty++;S.preview=null;$('save-state').textContent='正在保存本机草稿…';if(S.job)renderResult();clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(e=>notice(e.message,true)),350);}
 function change(fn){if(S.working||!$('busy').hidden)throw Error('请等待当前操作完成');const files=M.checkScope(S.files,fn(),S.scope);remember();S.files=files;changed();render();}
 async function flush(confirmedProduct = null) {
   clearTimeout(saveTimer);
@@ -40,7 +40,8 @@ async function flush(confirmedProduct = null) {
         drag_behavior: S.drag_behavior, scope: S.scope,
         layout: S.files.map(({id,color,position}) => ({id,color,position})),
         extra_colors: S.extra, active_color: S.active, mode: S.mode, display: S.display,
-        product: choice ?? session.product, confirm_product: choice !== null
+        product: choice ?? session.product, confirm_product: choice !== null,
+        include_retry_job: S.job?.session_id === session.session_id
       });
       if (S.session !== session) return;
       session.revision = saved.revision;
@@ -51,6 +52,10 @@ async function flush(confirmedProduct = null) {
       choice = null;
       session.content_revision = saved.content_revision;
       S.saved = epoch;
+      if (Object.hasOwn(saved, 'retry_job')) {
+        session.retry_job = saved.retry_job;
+        renderResult();
+      }
       $('save-state').textContent = S.saved === S.dirty ? '草稿已保存到本机' : '仍有修改等待保存';
     }
   });
@@ -296,6 +301,7 @@ $('result').onclick=guarded(async e=>{
     render();
     try {
       await flush();
+      if (S.session.retry_job !== jobId) throw Error('本批原图片、位置或映射已变化，请重新预览。');
       const task = await api('/api/retry',{job_id:jobId});
       await pollJob(task.task_id);
     } finally { S.working = false; render(); }

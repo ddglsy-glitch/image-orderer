@@ -250,6 +250,19 @@ class BatchDiscoveryTests(unittest.TestCase):
             self.assertEqual(pipeline.task(job_id)['status'], 'packaged')
         self.assertEqual(load_json(pipeline.task_path(job_id) / 'task.json')['status'], 'packaged')
 
+    def test_saving_layout_succeeds_if_batch_links_are_unreadable(self):
+        with self.restarted() as server:
+            state = server.sessions.load(self.sid)
+            layout = [{**row, 'position':3} for row in state['files']]
+            with patch.object(server.pipeline, 'session_batch_links', side_effect=OSError('synthetic read error')):
+                saved = self.request(server, '/api/save', {
+                    'session_id':self.sid, 'revision':state['revision'], 'layout':layout,
+                    'include_retry_job':True,
+                })
+            self.assertGreater(saved['revision'], state['revision'])
+            self.assertIsNone(saved['retry_job'])
+            self.assertEqual(server.sessions.load(self.sid)['files'][0]['position'], 3)
+
     def test_file_recovery_takes_priority_over_an_output_retry(self):
         failed_id = self.interrupt()
         blocked_id = 'v3-' + '1' * 24

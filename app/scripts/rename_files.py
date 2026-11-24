@@ -11,9 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from image_zip import PHOTO_EXT, JSON_IO_LOCK, InputError, color_key, load_json, require, safe_source, sha256, validate_order, write_json
+from task_journal import is_batch_task, transaction
 
 
 def durable_json(path, value):
+    if is_batch_task(path):
+        with transaction(path):
+            return _durable_json(path, value)
+    return _durable_json(path, value)
+
+
+def _durable_json(path, value):
     import json
     with JSON_IO_LOCK:
         temporary = path.with_suffix(".writing")

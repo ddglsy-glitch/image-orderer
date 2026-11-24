@@ -12,9 +12,10 @@ import zipfile
 from pathlib import Path
 
 import image_zip
+import task_journal
 from image_validation import require_image
 from image_zip import load_json, require, sha256
-from pipeline_v3 import Pipeline as LegacyPipeline, package_order, transition, process_alive
+from pipeline_v3 import Pipeline as LegacyPipeline, package_order, transition, process_alive, undo_work_running
 from rename_files import durable_json, valid_name
 from session_v3 import path_key, now
 from session_v31 import content_signature
@@ -47,9 +48,8 @@ class Pipeline(LegacyPipeline):
         if path.is_file():
             task = load_json(path)
             if task.get("stage") == "reviewed-packaging" and task["status"] in {"queued", "running"} and not process_alive(task.get("worker_pid")):
-                task.update(status="review-pack-failed", stage="done", error="上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留")
-                durable_json(path, task)
-                return task
+                failed = dict(task, status="review-pack-failed", stage="done", error="上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留")
+                return task_journal.compare_and_write(path, task, failed, durable_json)[1]
         return super().task(job_id)
 
     def prepare(self, session_id, action="package", *, output_root=None, **kwargs):
@@ -85,8 +85,8 @@ class Pipeline(LegacyPipeline):
                 # Even if the first output-stage journal write failed, the
                 # already committed organize phase must never be repeated.
                 snapshot = load_json(self.task_path(plan["job_id"]) / "order-after-organize-v3.json")
-                latest.update(status="package-failed", stage="packaging", export_signature=content_signature(snapshot))
-                durable_json(self.task_path(plan["job_id"]) / "task.json", latest)
+                failed = dict(latest, status="package-failed", stage="packaging", export_signature=content_signature(snapshot))
+                task_journal.compare_and_write(self.task_path(plan['job_id']) / 'task.json', latest, failed, durable_json)
         return result
 
     def _package(self, plan, state, task):
@@ -154,8 +154,8 @@ class Pipeline(LegacyPipeline):
         try:
             self.sessions.persist(latest)
         except OSError as exc:
-            task["warning"] = "成品已完成，保存最近成果入口失败：" + str(exc) + "；可按本批输出路径或批次 ID 查看"
-            durable_json(job / "task.json", task)
+            warning = "成品已完成，保存最近成果入口失败：" + str(exc) + "；可按本批输出路径或批次 ID 查看"
+            task_journal.compare_and_write(job / 'task.json', task, dict(task, warning=warning), durable_json)
 
     def retry_package(self, job_id, *, background=True):
         with self.guard, self.sessions.lock:
@@ -163,15 +163,17 @@ class Pipeline(LegacyPipeline):
             if not task.get("export_signature"):
                 return super().retry_package(job_id, background=background)
             require(task["status"] == "package-failed", "这个批次不需要重试输出")
+            require(not undo_work_running(task), '本批正在恢复命名')
             state = self.sessions.load(task["session_id"])
             require(content_signature(state) == task["export_signature"], "图片位置、命名或映射已变化，请重新预览")
             require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "任务正在执行")
             self.sessions.verify(state)
             plan = load_json(self.task_path(job_id) / "plan-v3.json")
+            observed = dict(task)
+            task.update(status="queued", stage="packaging", worker_pid=os.getpid(), started_at=now())
+            task_journal.claim_transition(self.task_path(job_id) / 'task.json', observed, task, durable_json)
             self.sessions.busy.add(state["session_id"])
             self.running_roots.add(path_key(state["root"]))
-            task.update(status="queued", stage="packaging", worker_pid=os.getpid(), started_at=now())
-            durable_json(self.task_path(job_id) / "task.json", task)
             def run():
                 try:
                     self._package(plan, state, task)
@@ -232,11 +234,13 @@ class Pipeline(LegacyPipeline):
             if task.get("pack_preview_id") == preview_id:
                 return task
             require(task["status"] not in {"running", "queued"}, "本批正在执行")
+            require(not undo_work_running(task), '本批正在恢复命名')
             current = self._inventory(task["images_dir"], set(task["allowed_asins"]))
             require(current == preview["files"], "成品在预览后发生变化，请重新检查并确认")
+            observed = dict(task)
             task.update(status="running", stage="reviewed-packaging", pack_preview_id=preview_id, worker_pid=os.getpid(),
                         started_at=now())
-            durable_json(self.task_path(task["task_id"]) / "task.json", task)
+            task_journal.claim_transition(self.task_path(task['task_id']) / 'task.json', observed, task, durable_json)
             def run():
                 written = []
                 folder = Path(task["delivery_root"]) / ("ZIP-" + preview_id[:12])
@@ -307,27 +311,30 @@ class Pipeline(LegacyPipeline):
                                     **{k: row[k] for k in ("sha256", "size", "file_id")}})
             undo_record = {"entries": entries, "allowed_roots": [str(p) for p in self.sessions.allowed(state)], "status": "prepared"}
             path = self.task_path(job_id) / "name-undo-v31.json"
-            previous = copy.deepcopy(state)
+            journal = self._claim_undo_work(task)
+            changes = {}
             try:
-                durable_json(path, undo_record)
-                transition(undo_record, path, "new")
-                for item in entries:
-                    by_id[item["id"]]["source_path"] = item["new"]
-                state["revision"] += 1
-                state["history"] = [uid for uid in state["history"] if uid != job_id]
-                state["last_job"] = state["history"][-1] if state["history"] else None
-                self.sessions.verify(state)
-                self.sessions.persist(state)
-            except Exception as exc:
                 try:
-                    transition(undo_record, path, "old")
-                except Exception:
-                    pass
-                raise image_zip.InputError("命名撤销未完成：" + str(exc) + "；可以重新读取目录后手动处理，成品保留") from exc
-            undo_record.update(status="undone", undone_at=now())
-            durable_json(path, undo_record)
-            record["status"] = "names-undone"
-            durable_json(self.task_path(job_id) / "organize-record.json", record)
-            task["naming_undo_status"] = "undone"
-            durable_json(self.task_path(job_id) / "task.json", task)
-            return state
+                    durable_json(path, undo_record)
+                    transition(undo_record, path, "new")
+                    for item in entries:
+                        by_id[item["id"]]["source_path"] = item["new"]
+                    state["revision"] += 1
+                    state["history"] = [uid for uid in state["history"] if uid != job_id]
+                    state["last_job"] = state["history"][-1] if state["history"] else None
+                    self.sessions.verify(state)
+                    self.sessions.persist(state)
+                except Exception as exc:
+                    try:
+                        transition(undo_record, path, "old")
+                    except Exception:
+                        pass
+                    raise image_zip.InputError("命名撤销未完成：" + str(exc) + "；可以重新读取目录后手动处理，成品保留") from exc
+                undo_record.update(status="undone", undone_at=now())
+                durable_json(path, undo_record)
+                record["status"] = "names-undone"
+                durable_json(self.task_path(job_id) / "organize-record.json", record)
+                changes['naming_undo_status'] = 'undone'
+                return state
+            finally:
+                self._finish_undo_work(journal, **changes)

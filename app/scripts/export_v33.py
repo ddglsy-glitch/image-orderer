@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import image_zip
+import task_journal
 import scope_v32 as scopes
 from image_zip import color_key, load_json, require, sha256
 from pipeline_v32 import copy_verified
@@ -165,9 +166,10 @@ class SlotExport:
             plan = load_json(self.pipeline.task_path(job_id) / 'plan-v33.json')
             require(plan['operation'] == 'export-only' and plan['job_id'] == job_id
                     and plan['session_id'] == task['session_id'], '本批按位置输出记录不匹配')
-            return self._start(plan, background=background, retry=True)
+            return self._start(plan, background=background, observed=task)
 
-    def _start(self, plan, *, background, retry=False):
+    def _start(self, plan, *, background, observed=None):
+        retry = observed is not None
         job = self.pipeline.task_path(plan['job_id'])
         if (job / 'task.json').exists() and not retry:
             return self.pipeline.task(plan['job_id'])
@@ -180,11 +182,17 @@ class SlotExport:
                 'scope': {'mode': 'colors', 'colors': plan['colors']}, 'output_mode': plan['output_mode'], 'action': plan['action'],
                 'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
                 'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid(), 'started_at': now()}
-        if not retry:
+        journal = job / 'task.json'
+        if retry:
+            task_journal.claim_transition(journal, observed, task, durable_json)
+        else:
             job.mkdir(exist_ok=True)
-            durable_json(job / 'plan-v33.json', plan)
-            durable_json(job / 'input-order-v5.json', self.manifest(plan))
-        durable_json(job / 'task.json', task)
+            with task_journal.transaction(journal):
+                if journal.is_file():
+                    return load_json(journal)
+                durable_json(job / 'plan-v33.json', plan)
+                durable_json(job / 'input-order-v5.json', self.manifest(plan))
+                durable_json(journal, task)
         self.sessions.busy.add(plan['session_id'])
         self.pipeline.running_roots.add(path_key(plan['root']))
         if background:
@@ -368,14 +376,18 @@ class SlotExport:
 
     def _finish(self, plan, task):
         task['stage'] = 'done'
-        durable_json(self.pipeline.task_path(plan['job_id']) / 'task.json', task)
-        state = self.sessions.load(plan['session_id'])
-        state['last_output_job'] = plan['job_id']
+        journal = self.pipeline.task_path(plan['job_id']) / 'task.json'
+        durable_json(journal, task)
         try:
+            state = self.sessions.load(plan['session_id'])
+            state['last_output_job'] = plan['job_id']
             self.sessions.persist(state)
-        except OSError as exc:
-            task['warning'] = '输出已完成，最近成果入口保存失败：' + str(exc)
-            durable_json(self.pipeline.task_path(plan['job_id']) / 'task.json', task)
+        except (OSError, ValueError) as exc:
+            with task_journal.transaction(journal):
+                latest = load_json(journal)
+                if latest == task:
+                    latest['warning'] = '输出已完成，最近成果入口保存失败：' + str(exc)
+                    durable_json(journal, latest)
 
     def _adopt_completed(self, plan, task, *, folder=None):
         """Recover publication-before-journal crashes by verifying, never overwriting."""

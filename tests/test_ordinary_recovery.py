@@ -111,6 +111,71 @@ else:
 """
 
 
+JOURNAL_RACE_WORKER = r"""
+from contextlib import contextmanager
+from pathlib import Path
+import sys
+import time
+from unittest.mock import patch
+
+scripts, workspace, rendezvous, job_id, flow, role, preview = sys.argv[1:]
+sys.path.insert(0, scripts)
+import pipeline_v3
+import pipeline_v32
+import pipeline_v33
+from pipeline_v34 import Pipeline
+from session_v34 import Sessions
+import task_journal
+from workflow_v34 import main
+
+sync = Path(rendezvous)
+job = Path(workspace).resolve() / 'tasks' / job_id
+
+if role == 'reader':
+    module = {'ordinary': pipeline_v3, 'slot': pipeline_v33, 'reviewed': pipeline_v32, 'start': pipeline_v32}[flow]
+    save = module.durable_json
+
+    def suspend_before_recovery_write(path, value):
+        target_status = {'queued'} if flow == 'start' else {'package-failed', 'review-pack-failed'}
+        if path == job / 'task.json' and value.get('status') in target_status:
+            if flow == 'start':
+                (sync / 'immutable-confirmation').write_bytes((job / 'input-order-v3.json').read_bytes())
+            (sync / 'reader-has-compared').touch()
+            deadline = time.monotonic() + 15
+            while not (sync / 'release-reader').exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('timed out holding the recovery comparison')
+                time.sleep(.01)
+        return save(path, value)
+
+    with patch.object(module, 'durable_json', suspend_before_recovery_write):
+        pipeline = Pipeline(Sessions(workspace))
+        if flow == 'start':
+            pipeline.start(preview, background=False)
+        else:
+            pipeline.task(job_id)
+else:
+    claim = task_journal.file_claim
+
+    @contextmanager
+    def report_actual_contention(path):
+        with claim(path) as acquired:
+            if path == job / '.task-journal.lock' and not acquired:
+                (sync / 'cli-waiting-on-reader').touch(exist_ok=True)
+            yield acquired
+
+    if flow == 'reviewed':
+        args = ['output-package', '--preview-id', preview]
+    elif flow == 'start':
+        args = ['run', '--preview-id', preview]
+    else:
+        args = ['retry', '--task', job_id]
+    sys.argv = ['workflow_v34.py', *args, '--workspace', workspace]
+    with patch.object(task_journal, 'file_claim', report_actual_contention):
+        sys.exit(main())
+"""
+
+
 class OrdinaryRecoveryTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory(prefix='image-orderer-ordinary-')
@@ -138,6 +203,50 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         process = subprocess.run([sys.executable, '-B', '-c', WORKER, str(SCRIPTS), str(self.workspace), token, boundary, str(target)],
                                  capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(process.returncode, 73, process.stderr)
+
+    def assert_cli_waits_for_recovery_cas(self, job_id, flow, preview=''):
+        rendezvous = self.workspace / 'rendezvous'
+        rendezvous.mkdir()
+
+        def start(role):
+            return subprocess.Popen(
+                [sys.executable, '-B', '-c', JOURNAL_RACE_WORKER, str(SCRIPTS), str(self.workspace),
+                 str(rendezvous), job_id, flow, role, preview],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'},
+            )
+
+        def await_signal(name, child):
+            deadline = time.monotonic() + 6
+            while not (rendezvous / name).exists():
+                if child.poll() is not None:
+                    _, error = child.communicate()
+                    self.fail(f'Child exited before {name}: {error}')
+                if time.monotonic() >= deadline:
+                    self.fail(f'Child did not report {name}')
+                time.sleep(.01)
+
+        reader = start('reader')
+        writer = None
+        try:
+            await_signal('reader-has-compared', reader)
+            writer = start('writer')
+            await_signal('cli-waiting-on-reader', writer)
+            self.assertIsNone(writer.poll())
+        finally:
+            (rendezvous / 'release-reader').touch()
+            for child in (reader, writer):
+                if child is None:
+                    continue
+                try:
+                    _, error = child.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    _, error = child.communicate()
+                self.assertEqual(child.returncode, 0, error)
+        published = load_json(self.pipeline.task_path(job_id) / 'task.json')
+        self.assert_zip(published)
+        return published
 
     def plan(self, action='package'):
         return self.pipeline.prepare(self.sid, action, scope={'mode': 'colors', 'colors': ['Red']})
@@ -364,6 +473,36 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assert_zip(recovered)
         self.assertFalse(stage.exists())
         self.assertFalse(any('cleanup' in key for key in recovered))
+
+    def test_ordinary_status_recovery_serializes_against_cli_retry(self):
+        plan = self.plan()
+        self.stop_child(plan['preview_id'], 'before-ordinary-publication', plan['delivery_root'])
+        self.assert_cli_waits_for_recovery_cas(plan['job_id'], 'ordinary')
+
+    def test_slot_status_recovery_serializes_against_cli_retry(self):
+        plan = self.pipeline.exports.prepare(self.sid, 'package', colors=['Red'], slots=['MAIN'])
+        self.stop_child(plan['preview_id'], 'before-ordinary-publication', plan['delivery_root'])
+        self.assert_cli_waits_for_recovery_cas(plan['job_id'], 'slot')
+
+    def test_reviewed_status_recovery_serializes_against_cli_repackage(self):
+        task = self.run_plan('images')
+        first = self.pipeline.preview_output(task['task_id'])
+        second = self.pipeline.preview_output(task['task_id'])
+        first_output = Path(task['delivery_root']) / ('ZIP-' + first['preview_id'][:12])
+        self.stop_child(first['preview_id'], 'before-reviewed-publication', first_output)
+        packaged = self.assert_cli_waits_for_recovery_cas(task['task_id'], 'reviewed', second['preview_id'])
+        self.assertEqual(packaged['pack_preview_id'], second['preview_id'])
+        self.assertFalse(first_output.exists())
+
+    def test_same_preview_two_processes_publish_one_immutable_job(self):
+        plan = self.plan()
+        job_id = plan['job_id']
+        self.assert_cli_waits_for_recovery_cas(job_id, 'start', plan['preview_id'])
+        job = self.pipeline.task_path(job_id)
+        captured = self.workspace / 'rendezvous' / 'immutable-confirmation'
+        self.assertEqual((job / 'input-order-v3.json').read_bytes(), captured.read_bytes())
+        session = self.sessions.load(self.sid)
+        self.assertEqual(session['history'], [job_id])
 
     def test_completed_cleanup_adopts_historical_owner_marker_without_a_checkpoint(self):
         plan = self.plan()

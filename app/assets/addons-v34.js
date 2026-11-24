@@ -212,6 +212,7 @@ renderResult = function() {
   const running = isRunning(job), status = job.status, failed = status.endsWith('failed');
   const imageCount = job.image_count ?? 0, zips = job.zip_files || [];
   const reviewed = status === 'review-pack-failed', retry = status === 'package-failed';
+  const savedLayout = S.saved === S.dirty;
   const scope = job.operation === 'export-only'
     ? `仅生成 ${job.slots.join('、')} · ${job.colors.join('、')}`
     : job.scope?.mode === 'colors' ? '处理颜色 ' + job.scope.colors.join('、') : '本批处理全部颜色';
@@ -226,17 +227,17 @@ renderResult = function() {
   else if (retry) message = (job.operation === 'export-only' ? '成品输出失败' : '已整理原图，成品输出失败') + ' · ' + job.error;
   else if (reviewed) message = '检查后打包失败 · ' + job.error;
   else message = '本批未完成 · ' + (job.error || status);
-  if (retry && S.session?.retry_job !== job.task_id) message += ' · 请重新预览生成';
+  if (retry && savedLayout && S.session?.retry_job !== job.task_id) message += ' · 请重新预览生成';
   if (job.naming_undo_status === 'undone') message += ' · 本批命名已撤销';
   const button = (action,label) => `<button data-job-action="${action}">${label}</button>`;
   const primary = [];
-  if (retry && S.session?.retry_job === job.task_id) primary.push(button('retry','只重试输出'));
+  if (retry && savedLayout && S.session?.retry_job === job.task_id) primary.push(button('retry','只重试输出'));
   if (reviewed) primary.push(button('pack','重新检查并打包'));
   if (status === 'packaged') primary.push(button('open','打开输出目录'));
   if (status === 'images-ready') primary.push(button('images','打开 ASIN 图片'),button('pack','检查后生成 ZIP'));
   if (job.recovery_status === 'needs-recovery' && job.operation !== 'export-only')
     primary.push(button('undo',job.naming_undo_status === 'needs-recovery' ? '继续撤销本批命名' : '恢复中断操作'));
-  if (!running && job.recovery_status !== 'needs-recovery' && S.session?.retry_job && S.session.retry_job !== job.task_id)
+  if (savedLayout && !running && job.recovery_status !== 'needs-recovery' && S.session?.retry_job && S.session.retry_job !== job.task_id)
     primary.push(button('retry-output','重试上一次失败输出'));
   const links = zips.map((p,i) => `<a href="/api/download/${esc(job.task_id)}/${i}">${esc(fileName(p))}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
