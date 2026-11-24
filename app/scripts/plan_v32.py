@@ -4,6 +4,7 @@ import copy
 import uuid
 from pathlib import Path
 
+import archive_stage
 import image_zip
 from image_zip import require, sha256, color_key
 from rename_files import durable_json, valid_name
@@ -97,7 +98,10 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             asin_count=len({a for values in normalized.values() for a in values})
             estimates=[{'source':r['source_path'],'target':f"{asin}.{slot(r['position'])}{Path(r['source_path']).suffix.lower()}",'size':r['size']}
                        for r in selected for asin in normalized[color_key(r['color'])]]
-            image_zip.split_entries(estimates)
+            if action == 'package':
+                archive_stage.split_entries(estimates)
+            else:
+                image_zip.split_entries(estimates)
             output_count=len(estimates)
         before=copy.deepcopy(state);before['scope']=scope
         plan={'tool_version':pipeline.version,'preview_id':uuid.uuid4().hex,'job_id':job_id,'session_id':session_id,

@@ -193,12 +193,13 @@ class Preparation:
             return plan
 
     def _verify(self, plan):
-        if 'merge_catalog_version' in plan:
-            require(self.sessions.catalog()['version'] == plan['merge_catalog_version'],
-                    '商品报告已变化，请重新预览')
+        roots = [Path(value) for value in plan['sources']]
+        if plan['mode'] == 'merge':
+            catalog = self.sessions.catalog()
+            require(catalog['version'] == plan.get('merge_catalog_version'), '商品报告已变化，请重新预览')
         expected = {path_key(r['source']): r for r in plan['rows']}
         actual = set()
-        for root in map(Path, plan['sources']):
+        for root in roots:
             require(root.is_dir(), '源目录不存在')
             actual.update(path_key(p) for p in root.rglob('*') if p.is_file() and p.suffix.lower() in image_zip.PHOTO_EXT)
         require(actual == set(expected), '源目录图片清单已变化，请重新预览')
@@ -209,6 +210,14 @@ class Preparation:
                     '源图片缺失或已改动：' + path.name)
         for sid, revision in plan['session_revisions'].items():
             require(self.sessions.load(sid)['revision'] == revision, '相关排图任务已变化，请重新预览')
+        if plan['mode'] == 'merge':
+            scans = []
+            for root in roots:
+                rows = [row for row in plan['rows'] if Path(row['source']).is_relative_to(root)]
+                scans.append((root, rows, 0, self._states([row['source'] for row in rows])))
+            candidates, unresolved = self._merge_products(scans, plan['session_id'], catalog)
+            require(candidates == plan['merge_product_candidates'] and unresolved == plan['merge_unresolved_sources'],
+                    '合并来源的款号依据已变化，请重新预览')
 
     def start(self, preview_id, *, background=True):
         with self.pipeline.guard, self.sessions.lock:

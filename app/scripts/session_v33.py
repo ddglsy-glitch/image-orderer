@@ -15,7 +15,7 @@ from session_v32 import Sessions as BaseSessions
 
 VERSION = "3.3.1"
 SKU_CONFIRMATION_REQUIRED = '图片来源已变化或无法验证，请先明确款号或 seller SKU'
-SKU_SUPERSEDED = '同一目录已在其他草稿选择不同款号，请先明确款号或 seller SKU'
+SKU_SUPERSEDED = '同一目录的其他草稿选择不同款号或图片证据已变化，请先明确款号或 seller SKU'
 
 
 def merge_product_candidates(plan):
@@ -187,7 +187,7 @@ class Sessions(BaseSessions):
         } == planned else []
 
     def find_merge_products(self, root, rows):
-        origin = self._merge_origin(root)
+        origin = self._resolved_merge_origin(root)
         if origin is not None:
             products, files = origin
             inventory = photo_inventory(files)
@@ -216,19 +216,23 @@ class Sessions(BaseSessions):
                 latest = state
         if latest is None:
             return ([], []) if ambiguous_legacy else None
-        if automatic_product is not None:
-            # A newer explicit choice prevents reuse of a different automatic
-            # guess even if the corrected inventory itself can no longer be reused.
-            corrected = latest['product_proof']['product']
-            return ([], []) if corrected.casefold() != automatic_product.casefold() else None
         if self.has_unfinished_batch(latest['session_id']):
             return [], []
         product = self._verified_product(latest, latest['product_proof'])
         if not product:
             return [], []
+        if automatic_product is not None:
+            return None if product.casefold() == automatic_product.casefold() else ([], [])
         root = Path(root).resolve()
         files = [row for row in latest['files'] if Path(row['source_path']).resolve().is_relative_to(root)]
         return [product], _evidence_rows(files)
+
+    def _resolved_merge_origin(self, root):
+        origin = self._merge_origin(root)
+        if origin is None:
+            return None
+        confirmed = self._confirmed_origin(root, origin[0])
+        return confirmed if confirmed is not None else origin
 
     def _product_proof(self, state):
         if 'product_proof' in state:
@@ -286,10 +290,10 @@ class Sessions(BaseSessions):
 
     def update_product(self, state, payload, version):
         requested = payload.get('confirm_product')
-        if requested is False:
-            return super().update_product(state, {}, version)
-        product = super().update_product(state, payload, version)
-        if requested is True or product != state['product']:
+        choice = {} if requested is False else payload
+        product = super().update_product(state, choice, version)
+        previous = state['product']
+        if requested is True or choice.get('product', previous) != previous:
             require(isinstance(product, str), '请输入款号或 seller SKU')
             if product:
                 product = catalog_data.resolve_product(self.catalog(version), product)
@@ -301,6 +305,12 @@ class Sessions(BaseSessions):
                 'confirmed_at': now(),
                 'full_root': state.get('input_mode') != 'selected-files',
             }
+        elif product != previous:
+            # A catalog switch can change canonical spelling while leaving
+            # the claimed product and its previously accepted files intact.
+            proof = self._product_proof(state)
+            if proof and proof['product'] == previous:
+                state['product_proof'] = {**proof, 'product': product}
         return product
 
     def confirm_product(self, session_id, product, revision=None):
@@ -322,10 +332,9 @@ class Sessions(BaseSessions):
     def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None, **selection):
         with self.lock:
             files = [] if merge_output_files is None else _evidence_rows(merge_output_files)
-            origin = self._merge_origin(root) if merge_products is None else None
+            origin = self._resolved_merge_origin(root) if merge_products is None else None
             if origin is not None:
-                corrected = self._confirmed_origin(root, origin[0])
-                merge_products, files = corrected if corrected is not None else origin
+                merge_products, files = origin
             if merge_products is not None:
                 catalog = self.catalog(merge_catalog_version)
                 selection.update(product_override=resolve_merge_product(catalog, merge_products),

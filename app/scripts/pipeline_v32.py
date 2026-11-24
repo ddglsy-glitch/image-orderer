@@ -8,10 +8,9 @@ import re
 import shutil
 import threading
 import uuid
-import zipfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
+import archive_stage
 import image_zip
 from image_validation import require_image
 from image_zip import load_json, require, sha256
@@ -52,12 +51,8 @@ def batch_delivery(task):
     return delivery
 
 
-def archive_names(product, count):
-    return [f'{product}_ASIN_{index:02d}.zip' for index in range(1, count + 1)]
-
-
 def is_file_prefix(partial, complete):
-    if partial.stat().st_size > complete.stat().st_size:
+    if not 0 < partial.stat().st_size <= complete.stat().st_size:
         return False
     with partial.open('rb') as prefix, complete.open('rb') as source:
         while chunk := prefix.read(1024 * 1024):
@@ -66,43 +61,43 @@ def is_file_prefix(partial, complete):
     return True
 
 
-def archives_complete(delivery, internal, expected):
-    require(delivery.is_dir() and delivery.resolve() == delivery, '已有输出不是本批目录，不能覆盖')
-    actual = {path.name: path for path in delivery.iterdir()}
+def legacy_zip_prefix(partial, job, index, batch):
+    # Require the first complete local header, including the planned member
+    # name. A short prefix such as the generic PK signature proves no ownership.
+    if partial.stat().st_size < 30 + len(batch[0]['target'].encode('utf-8')):
+        return False
+    for report in (job / 'packages').glob('*/report.json'):
+        internal = report.parent / f'images-{index:03d}.zip'
+        try:
+            record = load_json(report)
+            if record['status'] == 'passed':
+                item = record['packages'][index - 1]
+                if (item['name'] != internal.name or internal.stat().st_size != item['bytes']
+                        or sha256(internal) != item['sha256']):
+                    continue
+                archive_stage.verify_zip(internal, batch)
+                if is_file_prefix(partial, internal):
+                    return True
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+    return False
+
+
+def verify_legacy_output(delivery, job, product, entries):
+    batches = image_zip.split_entries(entries)
+    expected = dict(zip(archive_stage.archive_names(product, len(batches)), batches))
+    indices = {name: index for index, name in enumerate(expected, 1)}
+    actual = {path.name: path for path in archive_stage.direct_children(delivery)}
     require(actual, '已有空目录无法确认归属，不能移动或覆盖')
     for name, path in actual.items():
-        require(path.resolve() == path and path.is_file(), '已有输出包含其他文件，不能覆盖')
         if name in expected:
-            item = expected[name]
-            require(path.stat().st_size == item['bytes'] and sha256(path) == item['sha256'],
-                    '已有 ZIP 与本批输出不同，不能覆盖')
+            archive_stage.verify_zip(path, expected[name])
         else:
-            item = expected.get(name.removesuffix('.partial'))
-            require(item and is_file_prefix(path, internal / item['name']), '已有输出包含其他文件，不能覆盖')
-    return actual.keys() == expected.keys()
-
-
-def publish_archives(delivery, internal, packages, product, job_id):
-    expected = dict(zip(archive_names(product, len(packages)), packages))
-    paths = [str(delivery / name) for name in expected]
-    existing = delivery.exists()
-    if existing and archives_complete(delivery, internal, expected):
-        return paths
-
-    with TemporaryDirectory(prefix=f'.building-zip-{job_id}-', dir=delivery.parent) as directory:
-        payload = Path(directory) / 'payload'
-        payload.mkdir()
-        for name, item in expected.items():
-            copy_verified(internal / item['name'], payload / name, {'sha256': item['sha256'], 'size': item['bytes']})
-        if existing and delivery.exists():
-            if archives_complete(delivery, internal, expected):
-                return paths
-            # Legacy publishers wrote into the final directory. Keep recognized
-            # incomplete outputs intact, away from the final publication path.
-            delivery.rename(delivery.with_name(f'.interrupted-zip-{job_id}-{uuid.uuid4().hex}'))
-        require(not delivery.exists(), '本批输出目录已存在，不能覆盖')
-        payload.rename(delivery)
-    return paths
+            base = name.removesuffix('.partial')
+            require(name != base and base in expected and path.is_file()
+                    and legacy_zip_prefix(path, job, indices[base], expected[base]),
+                    '已有输出包含无法确认的文件，已保留：' + str(path))
+    return archive_stage.archive_report(delivery, expected) if actual.keys() == expected.keys() else None
 
 
 class Pipeline(LegacyPipeline):
@@ -224,17 +219,43 @@ class Pipeline(LegacyPipeline):
                         allowed_asins=sorted({entry["target"].split(".")[0] for entry in common["entries"]}),
                         generated_inventory=inventory)
         else:
-            internal, report = image_zip.build(state["root"], order, plan["mapping"], job / "packages", selected_files=selected_files)
             recovery_folder = "ZIP-恢复"
-            if (task["version"] != self.version and delivery.is_dir()
-                    and {path.name for path in delivery.iterdir()} <= {recovery_folder}):
+            legacy = task['version'] != self.version
+            if legacy and delivery.is_dir() and {path.name for path in delivery.iterdir()} <= {recovery_folder}:
                 # Older publishers created the final directory before writing
                 # any ZIP. Use a separate child without moving that directory.
                 delivery = delivery / recovery_folder
                 require(delivery.resolve() == delivery, "恢复输出目录超出登记范围")
-            paths = publish_archives(delivery, internal, report['packages'], state['product'], task['task_id'])
+            stage = archive_stage.ArchiveStage(
+                plan['output_root'], task['task_id'], state['product'], common['entries'],
+                lambda entry: image_zip.safe_source(Path(common['root']), entry['source']),
+            )
+            existing = delivery.exists()
+            packages = None
+            if existing:
+                try:
+                    packages = archive_stage.verified_delivery(delivery, stage.expected)
+                except (OSError, ValueError):
+                    if not legacy:
+                        raise
+                    packages = verify_legacy_output(delivery, job, state['product'], common['entries'])
+            if packages is None:
+                packages = stage.build()
+                if existing and delivery.exists():
+                    newer = verify_legacy_output(delivery, job, state['product'], common['entries'])
+                    if newer is None:
+                        delivery.rename(delivery.with_name(f".interrupted-zip-{task['task_id']}-{uuid.uuid4().hex}"))
+                        stage.publish(delivery)
+                    else:
+                        packages = newer
+                        stage.discard()
+                else:
+                    stage.publish(delivery)
+            else:
+                stage.discard()
+            paths = [str(delivery / package['name']) for package in packages]
             task.update(status="packaged", stage="done", zip_output=str(delivery), zip_files=paths,
-                        packages=report["packages"], image_count=report["image_count"])
+                        packages=packages, image_count=common['image_count'])
         task.pop("error", None)
         durable_json(job / "task.json", task)
         latest = self.sessions.load(state["session_id"])
@@ -310,7 +331,7 @@ class Pipeline(LegacyPipeline):
             old = task["generated_inventory"]
             changes = {"added": sorted(current.keys() - old.keys()), "removed": sorted(old.keys() - current.keys()),
                        "changed": sorted(k for k in current.keys() & old.keys() if current[k]["sha256"] != old[k]["sha256"])}
-            image_zip.split_entries(list(current.values()))
+            archive_stage.split_entries(list(current.values()))
             value = {"preview_id": uuid.uuid4().hex, "task_id": job_id, "images_dir": str(folder),
                      "files": current, "changes": changes, "image_count": len(current)}
             durable_json(self.previews / (value["preview_id"] + "-output.json"), value)
@@ -334,28 +355,39 @@ class Pipeline(LegacyPipeline):
         preview_id = task.get('pack_preview_id')
         try:
             folder = self._reviewed_destination(task, preview_id)
-            preview = load_json(self.previews / (preview_id + '-output.json'))
-            require(preview['task_id'] == task['task_id'] and preview['preview_id'] == preview_id, '成品预览与本批不一致')
-            batches = image_zip.split_entries(list(preview['files'].values()))
-            names = archive_names(task['product'], len(batches))
-            require({path.name for path in folder.iterdir()} == set(names), '已有 ZIP 清单与本批不同')
-            for name, batch in zip(names, batches):
-                path = folder / name
-                require(path.resolve() == path and path.is_file() and path.stat().st_size < image_zip.MAX_BYTES,
-                        '已有 ZIP 不存在或超出本批范围')
-                with zipfile.ZipFile(path) as archive:
-                    require(archive.namelist() == [row['target'] for row in batch], '已有 ZIP 清单与本批不同')
-                    for row in batch:
-                        require(archive.getinfo(row['target']).file_size == row['size'], '已有 ZIP 图片大小已变化')
-                        with archive.open(row['target']) as stream:
-                            require(hashlib.file_digest(stream, 'sha256').hexdigest() == row['sha256'], '已有 ZIP 图片已变化')
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, zipfile.BadZipFile):
+            preview, stage = self._reviewed_stage(task, preview_id)
+            try:
+                packages = archive_stage.verified_delivery(folder, stage.expected)
+            except (OSError, ValueError):
+                batches = image_zip.split_entries(list(preview['files'].values()))
+                names = archive_stage.archive_names(task['product'], len(batches))
+                packages = archive_stage.verified_delivery(folder, dict(zip(names, batches)))
+        except (OSError, ValueError, KeyError, TypeError):
             task.update(status='review-pack-failed', stage='done', error='上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留')
             return
         receipt = self.task_path(task['task_id']) / ('pack-' + preview_id + '.json')
         if not receipt.is_file():
             durable_json(receipt, preview)
-        self._finish_reviewed_output(task, preview, folder, names)
+        try:
+            stage.discard()
+        except (OSError, ValueError) as exc:
+            task['warning'] = '已有 ZIP 已核验，旧暂存已保留：' + str(exc)
+        self._finish_reviewed_output(task, preview, folder, [package['name'] for package in packages])
+
+    def _reviewed_stage(self, task, preview_id):
+        require(isinstance(preview_id, str) and re.fullmatch(r'[0-9a-f]{32}', preview_id), '成品预览标识无效')
+        preview = load_json(self.previews / (preview_id + '-output.json'))
+        require(preview['task_id'] == task['task_id'] and preview['preview_id'] == preview_id, '成品预览与本批不一致')
+
+        def source(row):
+            images = self._reviewed_images(task)
+            require(str(images) == preview['images_dir'], '成品目录已变化')
+            path = images / row['source']
+            require(path.resolve().parent == images, '成品图片超出目录')
+            return path
+
+        return preview, archive_stage.ArchiveStage(task['output_root'], 'reviewed-' + preview_id, task['product'],
+                                                  list(preview['files'].values()), source)
 
     @staticmethod
     def _finish_reviewed_output(task, preview, folder, names):
@@ -375,31 +407,28 @@ class Pipeline(LegacyPipeline):
             current = self._inventory(images, set(task['allowed_asins']))
             require(str(images) == preview['images_dir'] and current == preview['files'], '成品在预览后发生变化，请重新检查并确认')
             folder = self._reviewed_destination(task, preview_id)
+            previous = task.get('pack_preview_id')
+            if previous and previous != preview_id:
+                # Keep the old preview discoverable until its verified stage is reclaimed.
+                try:
+                    _, old_stage = self._reviewed_stage(task, previous)
+                    old_stage.discard()
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    task['warning'] = '此前打包暂存未能核验，已保留：' + str(exc)
+            _, stage = self._reviewed_stage(task, preview_id)
             task.update(status="running", stage="reviewed-packaging", pack_preview_id=preview_id, worker_pid=os.getpid(),
                         started_at=now())
             durable_json(self.task_path(task["task_id"]) / "task.json", task)
             def run():
                 try:
                     require(not folder.exists(), '本次 ZIP 输出目录已存在')
-                    with TemporaryDirectory(prefix=f'.building-reviewed-zip-{preview_id}-', dir=folder.parent.parent) as directory:
-                        payload = Path(directory) / 'payload'
-                        payload.mkdir()
-
-                        def source(row):
-                            path = images / row['source']
-                            require(path.resolve().parent == images, '成品图片超出目录')
-                            return path
-
-                        packages = image_zip.write_archives(list(current.values()), payload, source)
-                        names = archive_names(task['product'], len(packages))
-                        for item, name in zip(packages, names):
-                            (payload / item['name']).rename(payload / name)
-                        require(self._reviewed_images(task) == images and self._inventory(images, set(task['allowed_asins'])) == current,
-                                '打包期间成品图片变化，请重新检查')
-                        require(self._reviewed_destination(task, preview_id) == folder and not folder.exists(), '本次 ZIP 输出目录已存在')
-                        durable_json(self.task_path(task['task_id']) / ('pack-' + preview_id + '.json'), preview)
-                        payload.rename(folder)
-                    self._finish_reviewed_output(task, preview, folder, names)
+                    packages = stage.build()
+                    require(self._reviewed_images(task) == images and self._inventory(images, set(task['allowed_asins'])) == current,
+                            '打包期间成品图片变化，请重新检查')
+                    require(self._reviewed_destination(task, preview_id) == folder, '本次 ZIP 输出目录已变化')
+                    durable_json(self.task_path(task['task_id']) / ('pack-' + preview_id + '.json'), preview)
+                    stage.publish(folder)
+                    self._finish_reviewed_output(task, preview, folder, [package['name'] for package in packages])
                 except Exception as exc:
                     task.update(status="review-pack-failed", stage="done", error=str(exc))
                 finally:

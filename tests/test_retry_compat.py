@@ -87,7 +87,7 @@ class RetryCompatibilityTests(unittest.TestCase):
             failure_target = 'image_zip.write_archives'
         else:
             plan = self.previous_pipeline.prepare(sid, 'package', output_root=self.output)
-            failure_target = 'image_zip.build'
+            failure_target = 'archive_stage.ArchiveStage.build'
         with patch(failure_target, side_effect=OSError('synthetic output failure')):
             task = self.previous_pipeline.start(plan['preview_id'], background=False)
         self.assertEqual(task['status'], 'package-failed', task.get('error'))

@@ -24,10 +24,17 @@ def context(sessions, args):
         versions = {3, 4, 6} if getattr(sessions, "selected_file_orders", False) else {3, 4}
         require(order.get("format_version") in versions and order.get("kind") == "confirmed", "需要受支持的确认清单，草稿须先预览确认")
         sid = order.get("task_id")
+        alternate = getattr(args, "session", None)
         if sid and sessions.file(sid).is_file():
+            require(not alternate or alternate == sid, "清单已有原任务，不能改用另一份草稿")
             state = sessions.load(sid)
             require(path_key(state["root"]) == path_key(order["source_root"]), "清单与任务目录不一致")
             require(state["revision"] == order["revision"], "导出之后任务已有变化，请重新确认")
+        elif alternate:
+            require(order["format_version"] in {3, 4}, "找不到确认单指定的选图任务，请重新拖入所选文件")
+            state = sessions.load(alternate)
+            require(state.get("input_mode") != "selected-files"
+                    and path_key(state["root"]) == path_key(order["source_root"]), "补用草稿与清单原图目录或选图范围不一致")
         else:
             require(order["format_version"] != 6, "找不到确认单指定的选图任务，请重新拖入所选文件")
             state = sessions.open_root(order["source_root"])
@@ -92,6 +99,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             result = pipeline.start(args.preview_id, background=False)
         elif args.command in {"slot-preview", "slot-run"} or args.command in {"preview", "run"} and args.order and load_json(args.order).get("format_version") == 5:
             if args.order:
+                require(not args.session, "按位置清单必须使用原任务")
                 require(not args.color and not args.slot, "确认清单执行使用已确认范围；更改范围请重新预览")
                 plan = pipeline.exports.from_manifest(load_json(args.order), output_root=args.output_root)
             else:
@@ -123,7 +131,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
         elif args.command == "switch-preview":
             result = sessions.switch_preview(args.session, args.version)
         elif args.command == "switch-apply":
-            result = sessions.switch_catalog(args.session, args.version, args.revision)
+            result = sessions.present_product(sessions.switch_catalog(args.session, args.version, args.revision))
         elif args.command in {"run", "preview"}:
             state, action, operation, targets, output_root = context(sessions, args)
             mapping = image_zip.read_mapping(args.mapping, args.sku or state["product"]) if args.mapping else None

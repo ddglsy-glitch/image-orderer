@@ -182,6 +182,10 @@ class MergeProvenanceTests(unittest.TestCase):
         resumed = self.drops.apply(self.drops.preview([str(root)], confirmed['session_id'])['preview_id'])['session']
         self.sessions.confirm_product(resumed['session_id'], 'A1')
         extra.unlink()
+        other = self.write_image(self.root / 'Unknown later' / 'Red-4.png', 36)
+        plan = self.merge_plan(root, other.parent)
+        self.assertEqual(plan['merge_product'], '')
+        self.assertIn(str(root), plan['merge_unresolved_sources'])
         self.assertEqual(self.sessions.open_root(root)['product'], '')
 
     def test_older_automatic_recent_draft_stops_after_separate_explicit_correction(self):
@@ -214,6 +218,39 @@ class MergeProvenanceTests(unittest.TestCase):
         # A task-specific explicit selection stays bound to its selected image.
         explicit = self.sessions.confirm_product(old_selection['session_id'], 'B2')
         self.assert_zip(self.start(self.slot_plan(explicit)), {'B012345672.MAIN.png': main})
+
+    def test_new_source_confirmation_invalidates_an_already_open_merge_preview(self):
+        original, _ = self.merged()
+        root = Path(original['root'])
+        other = self.write_image(self.root / 'Unknown later' / 'Red-4.png', 36)
+        earlier = self.merge_plan(root, other.parent)
+        self.assertEqual(earlier['merge_product'], 'B2')
+        correction = self.sessions.open_root(root)
+        self.sessions.confirm_product(correction['session_id'], 'A1')
+
+        with self.assertRaisesRegex(InputError, '款号依据已变化'):
+            self.preparation.start(earlier['preview_id'], background=False)
+        self.assertFalse(Path(earlier['destination']).exists())
+        self.assertEqual(self.merge_plan(root, other.parent)['merge_product'], 'A1')
+
+    def test_report_switch_never_confirms_a_stale_sku_through_canonical_spelling(self):
+        initial, _ = self.merged()
+        root = Path(initial['root'])
+        self.write_image(root / 'Red-3.png', 103)
+        resumed = self.drops.apply(self.drops.preview([str(root)], initial['session_id'])['preview_id'])['session']
+        self.assertEqual(resumed['product'], '')
+        report = self.root / 'corrected.tsv'
+        report.write_text('seller-sku\tasin1\nA1-Red-S\tB012345671\nb2-Red-S\tB012345673\n',
+                          encoding='utf8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+        change = self.sessions.switch_preview(initial['session_id'])
+        switched = self.sessions.switch_catalog(initial['session_id'], change['version'], change['revision'])
+        self.assertEqual(switched['product_proof']['kind'], 'merge')
+        self.assertEqual(self.sessions.present_product(switched)['product'], '')
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.slot_plan(switched)
+        confirmed = self.sessions.confirm_product(switched['session_id'], 'b2')
+        self.assert_zip(self.start(self.slot_plan(confirmed)), {'B012345673.MAIN.png': root / 'Red-1.png'})
 
     def test_a_shared_photo_does_not_assign_another_folder_or_legacy_draft_sku(self):
         state, _ = self.merged()

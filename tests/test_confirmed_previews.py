@@ -12,6 +12,9 @@ from PIL import Image
 
 DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
 SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+sys.path.insert(0, str(SCRIPTS))
+
+from session_v34 import Sessions
 
 
 class ConfirmedPreviewTests(unittest.TestCase):
@@ -79,6 +82,34 @@ class ConfirmedPreviewTests(unittest.TestCase):
         self.assertTrue(self.red.is_file())
         self.assertTrue(self.blue.is_file())
         self.assertEqual({row['position'] for row in state['files']}, {1})
+
+    def test_confirmed_order_with_no_original_draft_can_use_a_verified_local_replacement(self):
+        root = self.root.parent / 'Photos awaiting SKU'
+        root.mkdir()
+        original = root / 'Red.png'
+        Image.new('RGB', (7, 5), 'red').save(original)
+        sid = self.command('open', '--root', root)['session_id']
+        approved = self.command('confirm-product', '--session', sid, '--sku', 'ME1')
+        sessions = Sessions(self.workspace)
+        manifest = self.root.parent / 'confirmed.json'
+        manifest.write_text(json.dumps(sessions.export(approved, confirmed=True)), encoding='utf8')
+        sessions.file(sid).unlink()
+
+        wrong_root = self.command('run', '--order', manifest, '--session', self.session,
+                                  '--output-root', self.output, expect=2)
+        self.assertIn('清单原图目录', wrong_root['error'])
+        replacement = self.command('open', '--root', root)['session_id']
+        unverified = self.command('run', '--order', manifest, '--session', replacement,
+                                  '--output-root', self.output, expect=2)
+        self.assertIn('请先明确款号', unverified['error'])
+        self.command('confirm-product', '--session', replacement, '--sku', 'ME1')
+        expected = original.read_bytes()
+        packaged = self.command('run', '--order', manifest, '--session', replacement,
+                                '--output-root', self.output)
+        self.assertEqual(packaged['session_id'], replacement)
+        with ZipFile(packaged['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B012345671.MAIN.png'])
+            self.assertEqual(archive.read('B012345671.MAIN.png'), expected)
 
 
 if __name__ == '__main__':

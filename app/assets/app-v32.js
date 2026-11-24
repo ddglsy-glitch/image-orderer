@@ -32,26 +32,27 @@ async function flush(confirmedProduct = null) {
   clearTimeout(saveTimer);
   const session = S.session;
   saveQueue = saveQueue.catch(() => {}).then(async () => {
-    if (!session || S.session !== session || (S.saved === S.dirty && confirmedProduct === null)) return;
-    const epoch = S.dirty;
-    const payload = {
-      session_id: session.session_id, revision: session.revision,
-      drag_behavior: S.drag_behavior, scope: S.scope,
-      layout: S.files.map(({id,color,position}) => ({id,color,position})),
-      extra_colors: S.extra, active_color: S.active, mode: S.mode, display: S.display,
-      product: confirmedProduct ?? session.product, confirm_product: confirmedProduct !== null
-    };
-    const saved = await api('/api/save', payload);
-    if (S.session !== session) return;
-    session.revision = saved.revision;
-    if (confirmedProduct !== null || !session.product_warning || saved.product_warning) {
-      session.product = saved.product;
-      session.product_warning = saved.product_warning;
+    let choice = confirmedProduct;
+    while (session && S.session === session && (S.saved !== S.dirty || choice !== null)) {
+      const epoch = S.dirty;
+      const saved = await api('/api/save', {
+        session_id: session.session_id, revision: session.revision,
+        drag_behavior: S.drag_behavior, scope: S.scope,
+        layout: S.files.map(({id,color,position}) => ({id,color,position})),
+        extra_colors: S.extra, active_color: S.active, mode: S.mode, display: S.display,
+        product: choice ?? session.product, confirm_product: choice !== null
+      });
+      if (S.session !== session) return;
+      session.revision = saved.revision;
+      if (choice !== null || !session.product_warning || saved.product_warning) {
+        session.product = saved.product;
+        session.product_warning = saved.product_warning;
+      }
+      choice = null;
+      session.content_revision = saved.content_revision;
+      S.saved = epoch;
+      $('save-state').textContent = S.saved === S.dirty ? '草稿已保存到本机' : '仍有修改等待保存';
     }
-    session.content_revision = saved.content_revision;
-    S.saved = epoch;
-    $('save-state').textContent = S.saved === S.dirty ? '草稿已保存到本机' : '仍有修改等待保存';
-    if (S.saved !== S.dirty) saveTimer = setTimeout(() => flush().catch(e => notice(e.message,true)), 200);
   });
   return saveQueue;
 }
@@ -64,14 +65,22 @@ function setSession(state){
   }
   S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.scope=state.scope||{mode:'all',colors:[]};S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;try{localStorage.setItem('glassbox-v32-last',state.session_id);}catch{}render();
 }
-function visibleSessionJob(state){return state.visible_job||state.pending_job||state.retry_job||state.last_output_job||state.last_job;}
+function visibleSessionJob(state){
+  return Object.hasOwn(state,'visible_job') ? state.visible_job :
+    state.pending_job||state.retry_job||state.last_output_job||state.last_job;
+}
 async function installSession(state){
   const jobId = visibleSessionJob(state);
-  const job = jobId ? await api('/api/task/'+jobId) : null;
+  let job = null, jobError = null;
+  if (jobId) {
+    try { job = await api('/api/task/'+jobId); }
+    catch (error) { jobError = error.message; }
+  }
   await syncCatalog(state);
   setSession(state);
   S.job = job?.session_id === state.session_id ? job : null;
   renderResult();
+  if (jobError) notice('已打开草稿，批次记录无法读取：'+jobError,true);
   if (['queued','running'].includes(S.job?.status)) await pollJob(jobId);
 }
 async function loadSession(id){
@@ -335,8 +344,30 @@ $('report-preview').onclick=guarded(async()=>{
  }finally{busy(false);}
 });
 $('report-apply').onclick=guarded(async()=>{if(!reportPreview)throw Error('请先识别并预览');await api('/api/report/apply',{preview_id:reportPreview.preview_id});S.latestCatalog=await api('/api/catalog');if(!S.session)S.catalog=S.latestCatalog;render();$('report-dialog').close();notice('新报告已启用。当前任务可查看差异后另行切换。');});
-$('switch-catalog').onclick=guarded(async()=>{await flush();switchPreview=await api('/api/catalog-switch/preview',{session_id:S.session.session_id});$('switch-summary').textContent=`新报告：${switchPreview.source.name}\n新增 ${switchPreview.changes.added}，消失 ${switchPreview.changes.removed}，变化 ${switchPreview.changes.changed}\n差异明细（每类最多50条）：${JSON.stringify(switchPreview.change_details)}\n排图保持原样；切换后请重新预览输出。`;$('switch-dialog').showModal();});
-$('switch-apply').onclick=guarded(async()=>{const state=await api('/api/catalog-switch/apply',switchPreview);await syncCatalog(state);setSession(state);$('switch-dialog').close();notice('本任务已切换商品数据，图片位置保持不变。');});
+$('switch-catalog').onclick=guarded(async()=>{
+  if (!S.session || S.working || !$('busy').hidden) return;
+  busy(true,'正在核对商品报告变更…');
+  try {
+    await scopeQueue.catch(()=>{});
+    await flush();
+    switchPreview=await api('/api/catalog-switch/preview',{session_id:S.session.session_id});
+    $('switch-summary').textContent=`新报告：${switchPreview.source.name}\n新增 ${switchPreview.changes.added}，消失 ${switchPreview.changes.removed}，变化 ${switchPreview.changes.changed}\n差异明细（每类最多50条）：${JSON.stringify(switchPreview.change_details)}\n排图保持原样；切换后请重新预览输出。`;
+    $('switch-dialog').showModal();
+  } finally { busy(false); }
+});
+$('switch-apply').onclick=guarded(async()=>{
+  if (!switchPreview || !$('busy').hidden) return;
+  busy(true,'正在切换商品报告…');
+  $('switch-apply').disabled=true;
+  try {
+    const state=await api('/api/catalog-switch/apply',switchPreview);
+    await syncCatalog(state);
+    setSession(state);
+    switchPreview=null;
+    $('switch-dialog').close();
+    notice('本任务已切换商品数据，图片位置保持不变。');
+  } finally { $('switch-apply').disabled=false; busy(false); }
+});
 async function inspectOutput(){packPreview=await api('/api/output/preview',{job_id:S.job.task_id});$('pack-path').textContent=packPreview.images_dir;const c=packPreview.changes;$('pack-summary').textContent=`按当前文件夹打包 ${packPreview.image_count} 张图片。\n新增 ${c.added.length}：${c.added.join('、')||'无'}\n删除 ${c.removed.length}：${c.removed.join('、')||'无'}\n内容变化 ${c.changed.length}：${c.changed.join('、')||'无'}\n不重新整理原图。`;$('pack-dialog').showModal();}
 $('pack-apply').onclick=guarded(async()=>{if(S.working)return;S.working=true;render();try{const task=await api('/api/output/package',{preview_id:packPreview.preview_id});$('pack-dialog').close();await pollJob(task.task_id);}finally{S.working=false;render();}});
 

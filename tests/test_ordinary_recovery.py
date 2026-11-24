@@ -7,7 +7,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from zipfile import ZipFile
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from PIL import Image
 
@@ -15,9 +16,13 @@ PROJECT = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', PROJECT / 'app/scripts')).resolve()
 sys.path.insert(0, str(SCRIPTS))
 
+from archive_stage import ArchiveStage, DESCRIPTOR_BYTES, OWNER, PAYLOAD, split_entries
 from catalog_v31 import Reports
+import image_zip
 from image_zip import load_json, sha256
 from pipeline_v34 import Pipeline
+from plan_v32 import package_order
+from rename_files import durable_json
 from session_v34 import Sessions
 
 
@@ -29,29 +34,30 @@ from unittest.mock import patch
 
 scripts, workspace, token, boundary, target = sys.argv[1:]
 sys.path.insert(0, scripts)
+from archive_stage import AppendOnly
 from pipeline_v34 import Pipeline
 from session_v34 import Sessions
 import pipeline_v32
 
 pipeline = Pipeline(Sessions(workspace))
 target = Path(target)
-rename, opened, durable = Path.rename, Path.open, pipeline_v32.durable_json
+rename, write, durable = Path.rename, AppendOnly.write, pipeline_v32.durable_json
 
-def exit_during_zip_copy(path, mode='r', *args, **kwargs):
-    stream = opened(path, mode, *args, **kwargs)
-    if mode == 'xb' and path.name == target.name + '.partial':
-        internal, = pipeline.task_path(pipeline.preview(token)['job_id']).glob('packages/*/images-001.zip')
-        stream.write(internal.read_bytes()[:50])
-        stream.flush()
+def exit_during_zip_write(writer, data):
+    written = write(writer, data)
+    if Path(writer.stream.name).name == target.name + '.partial' and writer.tell() >= 50:
+        writer.flush()
         os._exit(73)
-    return stream
+    return written
 
 def exit_at_rename(path, destination):
-    if boundary == 'before-reviewed-publication' and destination == target:
+    if boundary in {'before-ordinary-publication', 'before-reviewed-publication'} and destination == target:
         os._exit(73)
     if boundary == 'during-undo-resume' and destination == target and path.suffix == '.tmp':
         os._exit(73)
     result = rename(path, destination)
+    if boundary == 'cleanup-retired' and path == target and '-retired-' in destination.name:
+        os._exit(73)
     if boundary in {'after-ordinary-publication', 'after-reviewed-publication'} and destination == target:
         os._exit(73)
     if boundary == 'during-undo' and path == target and destination.suffix == '.tmp':
@@ -63,13 +69,19 @@ def exit_after_undo_state(path, value):
         os._exit(73)
     return durable(path, value)
 
-if boundary == 'ordinary-copy':
-    with patch.object(Path, 'open', exit_during_zip_copy):
+if boundary == 'ordinary-write':
+    with patch.object(AppendOnly, 'write', exit_during_zip_write):
         pipeline.start(token, background=False)
+elif boundary == 'reviewed-write':
+    with patch.object(AppendOnly, 'write', exit_during_zip_write):
+        pipeline.pack_output(token, background=False)
+elif boundary == 'cleanup-retired':
+    with patch.object(Path, 'rename', exit_at_rename):
+        pipeline.retry_package(token, background=False)
 elif boundary.endswith('reviewed-publication'):
     with patch.object(Path, 'rename', exit_at_rename):
         pipeline.pack_output(token, background=False)
-elif boundary == 'after-ordinary-publication':
+elif boundary.endswith('ordinary-publication'):
     with patch.object(Path, 'rename', exit_at_rename):
         pipeline.start(token, background=False)
 elif boundary == 'after-undo-state':
@@ -122,15 +134,29 @@ class OrdinaryRecoveryTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
             self.assertEqual(hashlib.sha256(archive.read('SYNTH00001.MAIN.png')).hexdigest(), self.red_hash)
 
-    def test_ordinary_zip_interruption_keeps_public_path_clear_and_retries(self):
+    def legacy_zip_at_limit(self, delivery, source):
+        delivery.mkdir()
+        target = 'SYNTH00001.MAIN.png'
+        entry = {'source': source.name, 'target': target, 'sha256': sha256(source), 'size': source.stat().st_size}
+        package, = image_zip.write_archives([entry], delivery, lambda _: source)
+        archive = delivery / 'ME42_ASIN_01.zip'
+        (delivery / package['name']).rename(archive)
+        cap = archive.stat().st_size + 1
+        legacy_split = image_zip.split_entries
+        return archive, patch.object(image_zip, 'split_entries', side_effect=lambda rows: legacy_split(rows, max_bytes=cap))
+
+    def test_ordinary_zip_interruption_reclaims_partial_before_writing_directly(self):
         plan = self.plan()
         delivery = Path(plan['delivery_root'])
-        self.stop_child(plan['preview_id'], 'ordinary-copy', delivery / 'ME42_ASIN_01.zip')
+        self.stop_child(plan['preview_id'], 'ordinary-write', delivery / 'ME42_ASIN_01.zip')
         self.assertFalse(delivery.exists())
         self.assertEqual(self.pipeline.task(plan['job_id'])['status'], 'package-failed')
         journal = self.pipeline.task_path(plan['job_id']) / 'organize-record.json'
         original = journal.read_bytes()
-        self.assert_zip(self.pipeline.retry_package(plan['job_id'], background=False))
+        stage = self.output / ('.building-zip-' + plan['job_id'])
+        partial, = (stage / PAYLOAD).glob('*.partial')
+        self.assertGreater(partial.stat().st_size, 50)
+        self.retry_with_only_room_for_new_payload(plan['job_id'], stage)
         self.assertEqual(journal.read_bytes(), original)
         self.assertEqual(sha256(self.photos / 'Red-1.png'), self.red_hash)
         self.assertEqual(sha256(self.blue), self.blue_hash)
@@ -152,8 +178,14 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         plan = self.plan()
         delivery = Path(plan['delivery_root'])
         name = 'ME42_ASIN_01.zip'
-        self.stop_child(plan['preview_id'], 'ordinary-copy', delivery / name)
-        internal, = self.pipeline.task_path(plan['job_id']).glob('packages/*/images-001.zip')
+        self.stop_child(plan['preview_id'], 'ordinary-write', delivery / name)
+        job = self.pipeline.task_path(plan['job_id'])
+        task = self.pipeline.task(plan['job_id'])
+        task['version'] = '3.4.6'
+        durable_json(job / 'task.json', task)
+        state = self.sessions.load(self.sid)
+        folder, _ = image_zip.build(self.photos, package_order(state, plan['scope']), plan['mapping'], job / 'packages')
+        internal = folder / 'images-001.zip'
         prefix = internal.read_bytes()[:50]
         delivery.mkdir()
         partial = delivery / (name + '.partial')
@@ -161,11 +193,87 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         failed = self.pipeline.retry_package(plan['job_id'], background=False)
         self.assertEqual(failed['status'], 'package-failed')
         self.assertEqual(partial.read_bytes(), b'foreign file')
+        partial.write_bytes(b'')
+        self.assertEqual(self.pipeline.retry_package(plan['job_id'], background=False)['status'], 'package-failed')
+        self.assertTrue(partial.is_file())
+        partial.write_bytes(b'PK')
+        self.assertEqual(self.pipeline.retry_package(plan['job_id'], background=False)['status'], 'package-failed')
+        self.assertEqual(partial.read_bytes(), b'PK')
         partial.write_bytes(prefix)
         self.assert_zip(self.pipeline.retry_package(plan['job_id'], background=False))
         self.assertEqual({p.name for p in delivery.iterdir()}, {name})
         retired, = self.output.glob('.interrupted-zip-*')
         self.assertEqual((retired / partial.name).read_bytes(), prefix)
+
+    def retry_with_only_room_for_new_payload(self, job_id, stage):
+        create = ArchiveStage._create
+
+        def check_volume(new_stage):
+            self.assertFalse(stage.exists(), 'obsolete canonical stage still uses the output volume')
+            self.assertFalse(list(self.output.glob(stage.name + '-retired-*')))
+            self.assertFalse((self.pipeline.task_path(job_id) / 'packages').exists(), 'retry made a full second internal ZIP set')
+            return create(new_stage)
+
+        with patch.object(ArchiveStage, '_create', check_volume):
+            self.assert_zip(self.pipeline.retry_package(job_id, background=False))
+
+    def test_ordinary_cleanup_can_resume_after_terminating_canonical_retirement(self):
+        plan = self.plan()
+        self.stop_child(plan['preview_id'], 'ordinary-write', 'ME42_ASIN_01.zip')
+        stage = self.output / ('.building-zip-' + plan['job_id'])
+        self.stop_child(plan['job_id'], 'cleanup-retired', stage)
+        self.assertFalse(stage.exists())
+        retired, = self.output.glob(stage.name + '-retired-*')
+        self.assertTrue((retired / OWNER).is_file())
+        self.assertTrue(list((retired / PAYLOAD).glob('*.partial')))
+        self.retry_with_only_room_for_new_payload(plan['job_id'], stage)
+
+    def test_managed_stage_unknown_and_modified_contents_are_kept(self):
+        plan = self.plan()
+        self.stop_child(plan['preview_id'], 'ordinary-write', 'ME42_ASIN_01.zip')
+        stage = self.output / ('.building-zip-' + plan['job_id'])
+        other = stage / PAYLOAD / 'foreign.txt'
+        other.write_bytes(b'keep')
+        self.assertEqual(self.pipeline.retry_package(plan['job_id'], background=False)['status'], 'package-failed')
+        self.assertEqual(other.read_bytes(), b'keep')
+        other.unlink()
+        partial, = (stage / PAYLOAD).glob('*.partial')
+        partial.write_bytes(b'unrelated bytes under the planned name')
+        self.assertEqual(self.pipeline.retry_package(plan['job_id'], background=False)['status'], 'package-failed')
+        self.assertEqual(partial.read_bytes(), b'unrelated bytes under the planned name')
+
+    def test_reviewed_retry_reclaims_previous_partial_before_writing(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+        self.stop_child(preview['preview_id'], 'reviewed-write', 'ME42_ASIN_01.zip')
+        stale = self.output / ('.building-zip-reviewed-' + preview['preview_id'])
+        self.assertTrue(list((stale / PAYLOAD).glob('*.partial')))
+        new_preview = self.pipeline.preview_output(task['task_id'])
+        create = ArchiveStage._create
+
+        def check_volume(new_stage):
+            self.assertFalse(stale.exists())
+            self.assertFalse(list(self.output.glob(stale.name + '-retired-*')))
+            return create(new_stage)
+
+        with patch.object(ArchiveStage, '_create', check_volume):
+            self.assert_zip(self.pipeline.pack_output(new_preview['preview_id'], background=False))
+
+    def test_reviewed_new_images_keep_unverifiable_previous_partial(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+        self.stop_child(preview['preview_id'], 'reviewed-write', 'ME42_ASIN_01.zip')
+        stale = self.output / ('.building-zip-reviewed-' + preview['preview_id'])
+        partial, = (stale / PAYLOAD).glob('*.partial')
+        old_partial = partial.read_bytes()
+        image = Path(task['images_dir']) / 'SYNTH00001.MAIN.png'
+        Image.new('RGB', (3, 2), (90, 30, 12)).save(image)
+        self.red_hash = sha256(image)
+        new_preview = self.pipeline.preview_output(task['task_id'])
+        retried = self.pipeline.pack_output(new_preview['preview_id'], background=False)
+        self.assert_zip(retried)
+        self.assertIn('暂存未能核验', retried['warning'])
+        self.assertEqual(partial.read_bytes(), old_partial)
 
     def test_ordinary_publication_interrupted_before_journal_does_not_replace_zip(self):
         plan = self.plan()
@@ -176,6 +284,34 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assert_zip(self.pipeline.retry_package(plan['job_id'], background=False))
         self.assertEqual(archive.stat().st_ino, original.st_ino)
         self.assertEqual(archive.stat().st_mtime_ns, original.st_mtime_ns)
+
+    def test_ordinary_retry_adopts_legacy_zip_between_seekable_and_append_only_limits(self):
+        plan = self.plan()
+        with patch.object(self.pipeline, '_package', side_effect=OSError('interrupted legacy publication')):
+            task = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'package-failed')
+        task['version'] = '3.4.7'
+        durable_json(self.pipeline.task_path(task['task_id']) / 'task.json', task)
+        archive, capped = self.legacy_zip_at_limit(Path(plan['delivery_root']), self.photos / 'Red-1.png')
+        original = archive.stat()
+        with capped:
+            self.assert_zip(self.pipeline.retry_package(task['task_id'], background=False))
+        self.assertEqual(archive.stat().st_ino, original.st_ino)
+        self.assertEqual(archive.stat().st_mtime_ns, original.st_mtime_ns)
+
+    def test_ordinary_retries_verified_stage_without_rebuilding(self):
+        plan = self.plan()
+        delivery = Path(plan['delivery_root'])
+        self.stop_child(plan['preview_id'], 'before-ordinary-publication', delivery)
+        self.assertFalse(delivery.exists())
+        stage = self.output / ('.building-zip-' + plan['job_id'])
+        archive, = (stage / PAYLOAD).glob('*.zip')
+        original_id = archive.stat().st_ino
+        with patch('archive_stage.write_batch', side_effect=AssertionError('verified ZIP was rebuilt')):
+            task = self.pipeline.retry_package(plan['job_id'], background=False)
+        self.assert_zip(task)
+        self.assertEqual(Path(task['zip_files'][0]).stat().st_ino, original_id)
+        self.assertFalse(stage.exists())
 
     def test_reviewed_collision_preserves_unrelated_file_and_prior_output(self):
         task = self.run_plan('images')
@@ -210,6 +346,20 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assert_zip(self.pipeline.task(task['task_id']))
         self.assertEqual(sha256(self.red), self.red_hash)
 
+    def test_reviewed_recovery_adopts_legacy_zip_between_seekable_and_append_only_limits(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+        token = preview['preview_id']
+        folder = Path(task['delivery_root']) / ('ZIP-' + token[:12])
+        task.update(version='3.4.7', status='running', stage='reviewed-packaging', pack_preview_id=token, worker_pid=0)
+        durable_json(self.pipeline.task_path(task['task_id']) / 'task.json', task)
+        archive, capped = self.legacy_zip_at_limit(folder, Path(task['images_dir']) / 'SYNTH00001.MAIN.png')
+        original = archive.stat()
+        with capped:
+            self.assert_zip(self.pipeline.task(task['task_id']))
+        self.assertEqual(archive.stat().st_ino, original.st_ino)
+        self.assertEqual(archive.stat().st_mtime_ns, original.st_mtime_ns)
+
     def test_reviewed_recovery_rejects_changed_zip_and_preserves_prior_output(self):
         task = self.run_plan('images')
         prior = self.pipeline.pack_output(self.pipeline.preview_output(task['task_id'])['preview_id'], background=False)
@@ -221,6 +371,27 @@ class OrdinaryRecoveryTests(unittest.TestCase):
             tampered.writestr('SYNTH00001.MAIN.png', b'the wrong bytes')
         self.assertEqual(self.pipeline.task(task['task_id'])['status'], 'review-pack-failed')
         self.assertEqual(self.pipeline.task(task['task_id'])['zip_files'], prior['zip_files'])
+        self.assert_zip(prior)
+
+    def test_reviewed_recovery_reports_a_corrupt_compressed_replacement(self):
+        task = self.run_plan('images')
+        prior = self.pipeline.pack_output(self.pipeline.preview_output(task['task_id'])['preview_id'], background=False)
+        preview = self.pipeline.preview_output(task['task_id'])
+        folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        self.stop_child(preview['preview_id'], 'after-reviewed-publication', folder)
+        archive, = folder.glob('*.zip')
+        target = 'SYNTH00001.MAIN.png'
+        with ZipFile(archive, 'w', compression=ZIP_DEFLATED) as compressed:
+            compressed.writestr(target, (Path(task['images_dir']) / target).read_bytes())
+            member = compressed.getinfo(target)
+        with archive.open('r+b') as stream:
+            stream.seek(member.header_offset + 30 + len(target.encode('utf-8')))
+            stream.write(b'\xff' * member.compress_size)
+        corrupted = archive.read_bytes()
+        recovered = self.pipeline.task(task['task_id'])
+        self.assertEqual(recovered['status'], 'review-pack-failed')
+        self.assertEqual(recovered['zip_files'], prior['zip_files'])
+        self.assertEqual(archive.read_bytes(), corrupted)
         self.assert_zip(prior)
 
     def test_undo_resumes_even_if_interrupted_again_from_existing_temp(self):
@@ -252,6 +423,21 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assertEqual(final['revision'], state['revision'])
         self.assertEqual(sha256(self.red), self.red_hash)
         self.assertEqual(self.pipeline.task(job)['naming_undo_status'], 'undone')
+
+
+class ArchiveLimitTests(unittest.TestCase):
+    def test_append_only_descriptor_is_in_strict_byte_limit(self):
+        name = 'SYNTH00001.MAIN.png'
+        maximum = image_zip.MAX_BYTES - 22 - 76 - 2 * len(name) - DESCRIPTOR_BYTES
+        row = {'target': name, 'source': 'test.png', 'size': maximum - 1}
+        self.assertEqual(split_entries([row]), [[row]])
+        with self.assertRaises(image_zip.InputError):
+            split_entries([{**row, 'size': maximum}])
+
+    def test_append_only_archives_still_limit_1000_members(self):
+        rows = [{'target': f'{index:010d}.MAIN.png', 'source': f'{index}.png', 'size': 5}
+                for index in range(1001)]
+        self.assertEqual([len(batch) for batch in split_entries(rows)], [1000, 1])
 
 
 if __name__ == '__main__':
