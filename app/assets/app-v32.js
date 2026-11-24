@@ -87,7 +87,7 @@ function refreshRetryStatus(session, deferred = false) {
       if (session.batch_sync_pending) {
         const previous = S.job;
         const visibleId = latest.pending_job || visibleSessionJob(latest);
-        if (visibleId && (visibleId !== previous?.task_id || latest.pending_job === visibleId)) {
+        if (visibleId) {
           const next = await api('/api/task/'+visibleId);
           if (!current()) return;
           if (!idle()) return again(500);
