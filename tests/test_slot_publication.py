@@ -239,8 +239,12 @@ class SlotPublicationTests(unittest.TestCase):
         self.assertEqual({r['color'] for r in self.sessions.load(self.session)['files']}, {'Red'})
         source = self.photos / 'Red-1.png'
         digest = sha256(source)
+        old_delivery = Path(old_task['delivery_root'])
+        old_identity = old_delivery.stat().st_ino
         task = self.pipeline.retry_package(old_task['task_id'], background=False)
         self.assertEqual(task['status'], 'packaged', task.get('error'))
+        self.assertEqual(old_delivery.stat().st_ino, old_identity)
+        self.assertEqual(Path(task['zip_output']).parent, old_delivery)
         with ZipFile(task['zip_files'][0]) as archive:
             self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
             self.assertEqual(hashlib.sha256(archive.read('SYNTH00001.MAIN.png')).hexdigest(), digest)

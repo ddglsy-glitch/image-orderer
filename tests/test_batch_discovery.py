@@ -113,7 +113,8 @@ class BatchDiscoveryTests(unittest.TestCase):
                  '--workspace', str(self.workspace), '--session', self.sid],
                 text=True, encoding='utf-8',
             )
-            self.assertEqual(json.loads(cli)['session_batches'], {'pending_job': None, 'retry_job': failed_id})
+            self.assertEqual(json.loads(cli)['session_batches'],
+                             {'pending_job': None, 'retry_job': failed_id, 'visible_job': failed_id})
             self.request(server, '/api/retry', {'job_id': failed_id})
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -194,7 +195,7 @@ class BatchDiscoveryTests(unittest.TestCase):
                                    'status': 'organize-failed', 'recovery_status': 'needs-recovery'})
         with self.restarted() as server:
             self.assertEqual(server.pipeline.session_batch_links(self.sid),
-                             {'pending_job': blocked_id, 'retry_job': failed_id})
+                             {'pending_job': blocked_id, 'retry_job': failed_id, 'visible_job': blocked_id})
 
 
 if __name__ == '__main__':

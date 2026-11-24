@@ -46,7 +46,7 @@ def batch_is_running(task):
 
 
 def batch_blocks_edits(task):
-    return batch_is_running(task) or (
+    return batch_is_running(task) or task.get('naming_undo_status') in {'moving', 'needs-recovery'} or (
         task['status'] != 'undone' and task.get('recovery_status') == 'needs-recovery')
 
 
@@ -82,7 +82,9 @@ def transition(record, record_path, destination, *, fault_after=None):
         require(not desired.exists() or path_key(desired) in moving, f"目标名称已被其他文件占用：{desired}")
     count = 0
     for index, (entry, current) in enumerate(zip(entries, locations)):
-        if str(current) == entry[destination]:
+        # An interrupted transition may already have staged this file. Reuse
+        # that location so the durable record always points to the live file.
+        if str(current) in {entry[destination], entry.get('temporary')}:
             continue
         temporary = current.with_name(f".__glassbox_v3_{uuid.uuid4().hex}_{index}.tmp")
         entry["temporary"] = str(temporary)
@@ -171,20 +173,25 @@ class Pipeline:
         return task.get("created_at") or ""
 
     def session_batch_links(self, session_id):
-        """Offer the newest failed output without ignoring a batch that still blocks edits."""
+        """Prefer active recovery, otherwise show the latest executed batch."""
         pending = None
+        newest = None
+        newest_start = ""
         latest_output = None
         latest_start = ""
         for task in self.session_batches(session_id):
             if pending is None and batch_blocks_edits(task):
                 pending = task["task_id"]
+            started = self.output_started_at(task)
+            if newest is None or started > newest_start:
+                newest = task["task_id"]
+                newest_start = started
             if task["status"] in {"packaged", "images-ready", "package-failed", "review-pack-failed"}:
-                started = self.output_started_at(task)
                 if latest_output is None or started > latest_start:
                     latest_output = task
                     latest_start = started
         retry = latest_output["task_id"] if latest_output and latest_output["status"] == "package-failed" else None
-        return {"pending_job": pending, "retry_job": retry}
+        return {"pending_job": pending, "retry_job": retry, "visible_job": pending or newest}
 
     def prepare(self, session_id, action="package", *, operation="organize", targets=None, mapping_override=None, mapping_path=None):
         require(action in {"organize", "package"} and operation in {"organize", "rename-only"}, "未知执行方式")
@@ -343,6 +350,9 @@ class Pipeline:
             durable_json(job / "task.json", task)
             try:
                 self.sessions.verify(plan["before"])
+                check_product = getattr(self.sessions, 'check_product', None)
+                if check_product and plan['action'] == 'package':
+                    check_product(plan['before'])
                 transition(record, record_path, "new", fault_after=fault_after)
                 state = copy.deepcopy(plan["before"])
                 for row in state["files"]:

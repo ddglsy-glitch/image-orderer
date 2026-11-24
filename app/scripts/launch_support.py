@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from image_zip import InputError, require
@@ -19,14 +19,15 @@ def read_runtime(path, workspace, version):
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         require(isinstance(value, dict), "运行配置无效")
         require(value.get("workspace") == str(Path(workspace).resolve()) and value.get("version") == version, "运行配置不匹配")
+        token = value.get("token")
         require(type(value.get("port")) is int and 1 <= value["port"] <= 65535
-                and re.fullmatch(r"[0-9a-f]{64}", value.get("token", "")), "运行配置无效")
-        connection = http.client.HTTPConnection("127.0.0.1", value["port"], timeout=1)
-        connection.request("GET", "/api/health", headers={"X-Glassbox-Token": value["token"]})
-        response = connection.getresponse()
-        health = json.loads(response.read())
-        connection.close()
-        require(response.status == 200 and health.get("workspace") == value["workspace"] and health.get("version") == version, "不是本机图序服务")
+                and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token), "运行配置无效")
+        with closing(http.client.HTTPConnection("127.0.0.1", value["port"], timeout=1)) as connection:
+            connection.request("GET", "/api/health", headers={"X-Glassbox-Token": token})
+            response = connection.getresponse()
+            health = json.loads(response.read())
+            require(response.status == 200 and isinstance(health, dict)
+                    and health.get("workspace") == value["workspace"] and health.get("version") == version, "不是本机图序服务")
         return value
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return None

@@ -97,33 +97,40 @@ class Preparation:
 
     def _merge_products(self, scans, active_session, catalog):
         candidates = {}
+        unresolved = []
+        source_product = getattr(self.sessions, 'merge_source_product', None)
         for root, rows, _, states in scans:
             if not rows:
                 continue
             sources = photo_inventory(rows, 'source')
             verified = []
             for state in states:
-                # A selected-file SKU speaks only for the selection, even if
-                # all its rows still match the folder being merged.
-                if state.get('input_mode') == 'selected-files':
+                # A draft establishes a SKU only for the directory it opened.
+                if state.get('input_mode') == 'selected-files' or path_key(state['root']) != path_key(root):
                     continue
                 source_files = [row for row in state['files'] if Path(row['source_path']).is_relative_to(root)]
                 if len(rows) == len(source_files) and photo_inventory(source_files) == sources:
                     verified.append(state)
             selected = next((state for state in verified if state['session_id'] == active_session), None)
             considered = [selected] if selected else verified
-            root_products = {state['product'] for state in considered if state['product']}
+            proofs = [source_product(state, root) if source_product else state['product'] or None
+                      for state in considered]
+            root_products = {product for product in proofs if product}
             if root_products:
                 candidates.update((product.casefold(), product) for product in sorted(root_products))
+            elif '' in proofs:
+                unresolved.append(str(root))
             else:
                 prepared = self.sessions.find_merge_products(root, rows)
+                if prepared == []:
+                    unresolved.append(str(root))
                 if prepared is not None:
                     candidates.update((product.casefold(), product) for product in prepared)
                 else:
                     product = infer_product(catalog, root.name)
                     if product:
                         candidates[product.casefold()] = product
-        return sorted(candidates.values(), key=str.casefold)
+        return sorted(candidates.values(), key=str.casefold), unresolved
 
     def prepare(self, mode, *, sources=None, root=None, output_root=None, suffix='-', session_id=None):
         require(mode in {'merge', 'suffix'}, '未知文件夹准备方式')
@@ -178,9 +185,10 @@ class Preparation:
                     'session_revisions': {sid: s['revision'] for sid, s in states.items()}, 'created_at': now()}
             if mode == 'merge':
                 catalog = self.sessions.catalog()
-                candidates = self._merge_products(scans, session_id, catalog)
+                candidates, unresolved = self._merge_products(scans, session_id, catalog)
                 plan.update(merge_product_candidates=candidates, merge_catalog_version=catalog['version'],
-                            merge_product=resolve_merge_product(catalog, candidates))
+                            merge_unresolved_sources=unresolved,
+                            merge_product='' if unresolved else resolve_merge_product(catalog, candidates))
             durable_json(self.plans / (plan['preview_id'] + '.json'), plan)
             return plan
 
@@ -209,6 +217,7 @@ class Preparation:
             if (job / 'task.json').exists():
                 return self.task(plan['task_id'])
             require(not self.sessions.busy, '请等待当前任务完成')
+            require(plan['mode'] != 'merge' or 'merge_unresolved_sources' in plan, '旧合并预览需重新核对款号，请重新预览')
             self._verify(plan)
             require(not any(Path(a).resolve().is_relative_to(Path(b).resolve()) or Path(b).resolve().is_relative_to(Path(a).resolve())
                             for a in plan['sources'] for b in self.pipeline.running_roots), '相关目录已有任务执行中')
@@ -273,7 +282,7 @@ class Preparation:
             published = True
             self.sessions.remember_colors(plan['rows'], plan['task_id'])
             candidates = merge_product_candidates(plan)
-            state = self.sessions.open_root(final, merge_products=candidates,
+            state = self.sessions.open_root(final, merge_products=[] if plan['merge_unresolved_sources'] else candidates,
                                             merge_catalog_version=plan.get('merge_catalog_version'),
                                             merge_output_files=merge_output_files)
             task.update(status='merge-ready', session_id=state['session_id'], image_count=len(plan['rows']),

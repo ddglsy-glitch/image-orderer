@@ -1,8 +1,8 @@
-# 图序 3.4.7 独立版
+# 图序 3.4.8 独立版
 
 在 Windows 上整理商品图片，按款号、颜色和槽位生成 ASIN 图片或 ZIP。桌面排好的草稿也可以交给 Codex 继续处理。
 
-3.4.7 合并时检查原草稿是否覆盖来源的全部图片。出包按实际执行顺序定位重试。升级前先退出旧版，重开后从最近任务继续原草稿。
+3.4.8 核对合并来源和确认范围，保留已保存排位，支持继续中断的批次命名撤销。升级前先退出旧版，重开后从最近任务继续原草稿。
 
 ## 初次安装
 
@@ -38,7 +38,7 @@
 检查预览的颜色、槽位和输出目录，确认后再运行生成命令。
 
 ```powershell
-& '.\图序CLI.cmd' slot-run --session '<任务ID>' --color Red --slot MAIN --action package --output-root '<输出目录>'
+& '.\图序CLI.cmd' slot-run --preview-id '<预览返回的 preview_id>'
 ```
 
 预览、生成和撤销的完整命令见 [项目 Skill](.agents/skills/amazon-image-zip/SKILL.md)。

@@ -56,10 +56,14 @@ class Handler(previous.Handler):
                 labels = [*value['all_colors'], *(row[0] for row in value['basic_colors'])]
                 value = {**value, 'color_keys': color_keys(labels)}
             elif 'session_id' in value and 'files' in value and 'extra_colors' in value:
+                if path.startswith('/api/session/') or path in {'/api/open-path', '/api/open-folder', '/api/import'}:
+                    value = self.server.sessions.present_product(value)
                 value = {**value, 'color_keys': session_color_keys(value)}
+                value.pop('product_proof', None)
             elif path == '/api/drop/apply':
-                state = value['session']
+                state = self.server.sessions.present_product(value['session'])
                 value = {**value, 'session': {**state, 'color_keys': session_color_keys(state)}}
+                value['session'].pop('product_proof', None)
             elif path == '/api/slot-from-order':
                 value = {**value, 'color_keys': color_keys(value['colors'])}
         return super().send_data(value, code, content_type, filename=filename, cookie=cookie)

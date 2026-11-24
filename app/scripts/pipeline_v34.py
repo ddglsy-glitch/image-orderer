@@ -25,8 +25,18 @@ class CompatibleSlotExport(SlotExport):
 
 class Pipeline(PreviousPipeline):
     version = VERSION
-    supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {'3.4.2', '3.4.3', '3.4.4', '3.4.5', '3.4.6', VERSION}
+    supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {
+        '3.4.2', '3.4.3', '3.4.4', '3.4.5', '3.4.6', '3.4.7', VERSION,
+    }
     slot_export_type = CompatibleSlotExport
+
+    def start(self, preview_id, *, background=True):
+        with self.guard, self.sessions.lock:
+            plan = self.preview(preview_id)
+            if (plan.get('operation') != 'export-only' and plan['action'] != 'organize'
+                    and not (self.task_path(plan['job_id']) / 'task.json').exists()):
+                self.sessions.check_product(self.sessions.load(plan['session_id']))
+            return super().start(preview_id, background=background)
 
     def retry_inputs(self, state, plan, task):
         expected = task.get('export_signature')

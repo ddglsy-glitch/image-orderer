@@ -89,6 +89,22 @@ class MergeSkuReviewTests(unittest.TestCase):
         self.assertEqual(plan['merge_product'], 'B2')
         self.assertEqual(self.merge(plan)[1]['product'], 'B2')
 
+    def test_parent_draft_cannot_override_a_child_sources_sku(self):
+        parent = self.home / 'A1照片'
+        parent.mkdir()
+        child = self.source('A1照片/B2照片', 25)
+        other = self.source('Unknown', 55)
+        draft = self.sessions.open_root(parent)
+        self.assertEqual(draft['product'], 'A1')
+
+        plan = self.preview(child, other, session=draft['session_id'])
+        self.assertEqual(plan['merge_product_candidates'], ['B2'])
+        _, state = self.merge(plan)
+        job = self.pipeline.start(self.output_plan(state)['preview_id'], background=False)
+        self.assertEqual(job['status'], 'packaged', job)
+        with ZipFile(job['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B012345672.MAIN.png'])
+
     def merge_confirmed_b2(self):
         first = self.source('A1照片', 25)
         other = self.source('Unknown', 55)

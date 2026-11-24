@@ -48,6 +48,7 @@ render = function() {
   if (S.session) {
     $('folder-title').textContent = S.session.product || fileName(S.session.root);
     $('root-path').textContent = S.session.root;
+    $('sku-input').placeholder = S.session.product_warning ? '图片来源已变化，请重新确认款号' : '输入款号 / seller SKU';
   }
 };
 
@@ -232,7 +233,8 @@ renderResult = function() {
   if (reviewed) primary.push(button('pack','重新检查并打包'));
   if (status === 'packaged') primary.push(button('open','打开输出目录'));
   if (status === 'images-ready') primary.push(button('images','打开 ASIN 图片'),button('pack','检查后生成 ZIP'));
-  if (job.recovery_status === 'needs-recovery' && job.operation !== 'export-only') primary.push(button('undo','恢复中断操作'));
+  if (job.recovery_status === 'needs-recovery' && job.operation !== 'export-only')
+    primary.push(button('undo',job.naming_undo_status === 'needs-recovery' ? '继续撤销本批命名' : '恢复中断操作'));
   const links = zips.map((p,i) => `<a href="/api/download/${esc(job.task_id)}/${i}">${esc(fileName(p))}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
   if (job.operation !== 'export-only' && ['organized','packaged','images-ready','package-failed'].includes(status)
@@ -285,7 +287,7 @@ document.addEventListener('drop', event => {
   if (!mayReceiveDrop()) return;
   try {
     const bridge = window.chrome?.webview;
-    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.7 启动入口直接拖入，或点击“选择图片目录”。');
+    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.8 启动入口直接拖入，或点击“选择图片目录”。');
     const files = [...event.dataTransfer.files];
     if (!files.length) throw Error('没有读到可用的本地文件或文件夹，请从资源管理器重新拖入。');
     bridge.postMessageWithAdditionalObjects({kind:'glassbox-drop'},files);
@@ -304,15 +306,7 @@ async function installDropSession(plan, state) {
     S.failed = failed;
     render();
   } else {
-    await syncCatalog(state);
-    setSession(state);
-    S.job = null;
-    const last = visibleSessionJob(state);
-    if (last) {
-      S.job = await api('/api/task/' + last);
-      if (isRunning(S.job)) await pollJob(last);
-    }
-    renderResult();
+    await installSession(state);
     window.scrollTo({top:0});
   }
   await recent();
@@ -326,6 +320,10 @@ async function applyDrop(plan, choice) {
   const count = result.added_count;
   if (result.deferred_count) {
     notice(`已继续上次排图。${result.deferred_count} 张新图片暂未补入，请先处理旧批次，再拖入原目录。`);
+    return;
+  }
+  if (state.product_warning) {
+    notice(state.product_warning,true);
     return;
   }
   notice(plan.kind === 'append' ? (count ? `已补入 ${count} 张图片，原有排位已保留。` : '没有新图片')

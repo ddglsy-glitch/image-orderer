@@ -19,6 +19,8 @@ class Pipeline(BasePipeline):
         path = self.task_path(job_id) / 'task.json'
         if path.exists():
             task = load_json(path)
+            if task.get('stage') == 'reviewed-packaging':
+                return super().task(job_id)
             if task.get('operation') == 'export-only':
                 if batch_is_running(task) and not process_alive(task.get('worker_pid')):
                     task.update(status='package-failed', error='上次输出中断，可以按原范围重试；原图未改动')

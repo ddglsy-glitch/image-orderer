@@ -9,7 +9,7 @@ from pipeline_v3 import batch_blocks_edits
 from session_v3 import path_key
 from session_v33 import Sessions as PreviousSessions
 
-VERSION = '3.4.7'
+VERSION = '3.4.8'
 
 
 def _groups(labels):
@@ -62,6 +62,11 @@ class Sessions(PreviousSessions):
             if path_key(state['root']) == key:
                 return {k: state[k] for k in ('session_id', 'product', 'updated_at')}
         return None
+
+    def _merge_origin(self, root):
+        if Path(root).resolve().parent == self.workspace / 'drop-imports-v34':
+            return [], []
+        return super()._merge_origin(root)
 
     def verify_recorded_files(self, state):
         if state.get('input_mode') == 'selected-files':

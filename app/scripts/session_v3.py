@@ -181,7 +181,7 @@ class Sessions:
         return self.directory.glob("*/session.json")
 
     def open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
-                  product_override=None, catalog_version=None, product_inventory=None):
+                  product_override=None, catalog_version=None, product_inventory=None, product_proof=None):
         root = Path(root).resolve()
         require(root.is_dir(), "原图目录不存在")
         require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
@@ -215,6 +215,8 @@ class Sessions:
             state["input_mode"] = "selected-files"
         if receipt:
             state["drop_receipts"] = [receipt]
+        if product_proof is not None:
+            state["product_proof"] = {**product_proof, "product": product}
         self.persist(state)
         return state
 
@@ -292,6 +294,9 @@ class Sessions:
                 "groups": groups, "extra_files": [f["id"] for f in state["files"] if f["position"] is None],
                 "extra_policy": "archive-to-parent", "ui": {k: state[k] for k in ("mode", "display", "active_color", "extra_colors")}}
 
+    def import_product(self, state, data):
+        return data.get("product") or state["product"]
+
     def import_order(self, session_id, data):
         with self.lock:
             state = self.load(session_id)
@@ -347,8 +352,9 @@ class Sessions:
                 self.catalog(version)  # Verify before updating the stored session.
                 state["catalog_version"] = version
             # Update operates on the stored version; persist the catalog pin only after all layout checks succeed.
-            payload = {"revision": state["revision"], "layout": list(assignments.values()), "catalog_version": version or state["catalog_version"],
-                       "product": data.get("product") or state["product"], **data.get("ui", {})}
+            payload = {**data.get("ui", {}), "revision": state["revision"], "layout": list(assignments.values()),
+                       "catalog_version": version or state["catalog_version"], "product": self.import_product(state, data),
+                       "confirm_product": False}
             updated = self.update(session_id, payload)
             if version:
                 updated["catalog_version"] = version

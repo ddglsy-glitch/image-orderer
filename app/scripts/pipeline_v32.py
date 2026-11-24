@@ -10,6 +10,7 @@ import threading
 import uuid
 import zipfile
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import image_zip
 from image_validation import require_image
@@ -44,6 +45,66 @@ def copy_verified(source, destination, expected):
         temporary.unlink(missing_ok=True)
 
 
+def batch_delivery(task):
+    output = Path(task['output_root'])
+    delivery = Path(task['delivery_root'])
+    require(delivery.parent == output and delivery.resolve() == delivery, '输出批次超出登记目录')
+    return delivery
+
+
+def archive_names(product, count):
+    return [f'{product}_ASIN_{index:02d}.zip' for index in range(1, count + 1)]
+
+
+def is_file_prefix(partial, complete):
+    if partial.stat().st_size > complete.stat().st_size:
+        return False
+    with partial.open('rb') as prefix, complete.open('rb') as source:
+        while chunk := prefix.read(1024 * 1024):
+            if chunk != source.read(len(chunk)):
+                return False
+    return True
+
+
+def archives_complete(delivery, internal, expected):
+    require(delivery.is_dir() and delivery.resolve() == delivery, '已有输出不是本批目录，不能覆盖')
+    actual = {path.name: path for path in delivery.iterdir()}
+    require(actual, '已有空目录无法确认归属，不能移动或覆盖')
+    for name, path in actual.items():
+        require(path.resolve() == path and path.is_file(), '已有输出包含其他文件，不能覆盖')
+        if name in expected:
+            item = expected[name]
+            require(path.stat().st_size == item['bytes'] and sha256(path) == item['sha256'],
+                    '已有 ZIP 与本批输出不同，不能覆盖')
+        else:
+            item = expected.get(name.removesuffix('.partial'))
+            require(item and is_file_prefix(path, internal / item['name']), '已有输出包含其他文件，不能覆盖')
+    return actual.keys() == expected.keys()
+
+
+def publish_archives(delivery, internal, packages, product, job_id):
+    expected = dict(zip(archive_names(product, len(packages)), packages))
+    paths = [str(delivery / name) for name in expected]
+    existing = delivery.exists()
+    if existing and archives_complete(delivery, internal, expected):
+        return paths
+
+    with TemporaryDirectory(prefix=f'.building-zip-{job_id}-', dir=delivery.parent) as directory:
+        payload = Path(directory) / 'payload'
+        payload.mkdir()
+        for name, item in expected.items():
+            copy_verified(internal / item['name'], payload / name, {'sha256': item['sha256'], 'size': item['bytes']})
+        if existing and delivery.exists():
+            if archives_complete(delivery, internal, expected):
+                return paths
+            # Legacy publishers wrote into the final directory. Keep recognized
+            # incomplete outputs intact, away from the final publication path.
+            delivery.rename(delivery.with_name(f'.interrupted-zip-{job_id}-{uuid.uuid4().hex}'))
+        require(not delivery.exists(), '本批输出目录已存在，不能覆盖')
+        payload.rename(delivery)
+    return paths
+
+
 class Pipeline(LegacyPipeline):
     version = "3.2.1"
     supported_versions = {"3.2.0", "3.2.1"}
@@ -58,9 +119,17 @@ class Pipeline(LegacyPipeline):
         if path.is_file():
             task = load_json(path)
             if task.get("stage") == "reviewed-packaging" and task["status"] in {"queued", "running"} and not process_alive(task.get("worker_pid")):
-                task.update(status="review-pack-failed", stage="done", error="上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留")
+                self._recover_reviewed_output(task)
                 durable_json(path, task)
-                return task
+            if task.get('version') in self.supported_versions and task.get('operation') != 'export-only':
+                self._discover_naming_undo(task, path)
+                if task.get('naming_undo_status') in {'moving', 'needs-recovery'}:
+                    return task
+                if task.get('recovery_status') == 'needs-recovery':
+                    record = path.with_name('organize-record.json')
+                    if record.is_file() and load_json(record)['status'] == 'undone':
+                        task.update(status='undone', stage='undone', recovery_status='undone')
+                        durable_json(path, task)
         return super().task(job_id)
 
     def prepare(self, session_id, action="package", **kwargs):
@@ -127,11 +196,10 @@ class Pipeline(LegacyPipeline):
         selected_files = state.get("input_mode") == "selected-files"
         common = image_zip.make_plan(state["root"], order, plan["mapping"], selected_files=selected_files)
         durable_json(job / "asin-output-plan.json", common)
-        delivery = Path(plan["delivery_root"])
-        require(delivery.resolve().parent == Path(plan["output_root"]).resolve(), "输出目录超出登记范围")
-        if not delivery.exists():
-            delivery.mkdir()
+        delivery = batch_delivery(plan)
         if task["output_mode"] == "images":
+            if not delivery.exists():
+                delivery.mkdir()
             final = delivery / "ASIN图片"
             if final.exists():
                 actual = self._inventory(final, {e["target"].split(".")[0] for e in common["entries"]})
@@ -157,20 +225,15 @@ class Pipeline(LegacyPipeline):
                         generated_inventory=inventory)
         else:
             internal, report = image_zip.build(state["root"], order, plan["mapping"], job / "packages", selected_files=selected_files)
-            published = []
-            try:
-                for i, entry in enumerate(report["packages"], 1):
-                    destination = delivery / f"{state['product']}_ASIN_{i:02d}.zip"
-                    if destination.exists():
-                        require(destination.is_file() and destination.stat().st_size == entry["bytes"] and sha256(destination) == entry["sha256"], "已有 ZIP 与本批输出不同，不能覆盖")
-                    else:
-                        copy_verified(internal / entry["name"], destination, {"sha256": entry["sha256"], "size": entry["bytes"]})
-                        published.append(destination)
-            except Exception:
-                for path in published:
-                    path.unlink(missing_ok=True)
-                raise
-            task.update(status="packaged", stage="done", zip_output=str(delivery), zip_files=[str(delivery / f"{state['product']}_ASIN_{i:02d}.zip") for i in range(1, len(report["packages"])+1)],
+            recovery_folder = "ZIP-恢复"
+            if (task["version"] != self.version and delivery.is_dir()
+                    and {path.name for path in delivery.iterdir()} <= {recovery_folder}):
+                # Older publishers created the final directory before writing
+                # any ZIP. Use a separate child without moving that directory.
+                delivery = delivery / recovery_folder
+                require(delivery.resolve() == delivery, "恢复输出目录超出登记范围")
+            paths = publish_archives(delivery, internal, report['packages'], state['product'], task['task_id'])
+            task.update(status="packaged", stage="done", zip_output=str(delivery), zip_files=paths,
                         packages=report["packages"], image_count=report["image_count"])
         task.pop("error", None)
         durable_json(job / "task.json", task)
@@ -199,11 +262,11 @@ class Pipeline(LegacyPipeline):
             require(content_signature(state, plan["scope"]) == expected, "图片位置、命名或映射已变化，请重新预览")
             require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "任务正在执行")
             self.sessions.verify(state)
-            self.sessions.busy.add(state["session_id"])
-            self.running_roots.add(path_key(state["root"]))
             task.update(status="queued", stage="packaging", worker_pid=os.getpid(), export_signature=expected,
                         started_at=now())
             durable_json(self.task_path(job_id) / "task.json", task)
+            self.sessions.busy.add(state["session_id"])
+            self.running_roots.add(path_key(state["root"]))
             def run():
                 try:
                     self._package(plan, state, task)
@@ -242,10 +305,7 @@ class Pipeline(LegacyPipeline):
     def preview_output(self, job_id):
         with self.guard:
             task = self.task(job_id)
-            require(task.get("images_dir"), "该批次没有 ASIN 图片文件夹")
-            folder = Path(task["images_dir"]).resolve()
-            require(Path(task["delivery_root"]).resolve().parent == Path(task["output_root"]).resolve(), "输出批次超出登记目录")
-            require(folder.parent == Path(task["delivery_root"]).resolve(), "图片目录超出本批输出范围")
+            folder = self._reviewed_images(task)
             current = self._inventory(folder, set(task["allowed_asins"]))
             old = task["generated_inventory"]
             changes = {"added": sorted(current.keys() - old.keys()), "removed": sorted(old.keys() - current.keys()),
@@ -256,6 +316,53 @@ class Pipeline(LegacyPipeline):
             durable_json(self.previews / (value["preview_id"] + "-output.json"), value)
             return value
 
+    @staticmethod
+    def _reviewed_images(task):
+        require(task.get('images_dir'), '该批次没有 ASIN 图片文件夹')
+        folder = Path(task['images_dir'])
+        require(folder.parent == batch_delivery(task) and folder.resolve() == folder, '图片目录超出本批输出范围')
+        return folder
+
+    @staticmethod
+    def _reviewed_destination(task, preview_id):
+        require(isinstance(preview_id, str) and re.fullmatch(r'[0-9a-f]{32}', preview_id), '成品预览标识无效')
+        folder = batch_delivery(task) / ('ZIP-' + preview_id[:12])
+        require(folder.resolve() == folder, 'ZIP 输出超出本批范围')
+        return folder
+
+    def _recover_reviewed_output(self, task):
+        preview_id = task.get('pack_preview_id')
+        try:
+            folder = self._reviewed_destination(task, preview_id)
+            preview = load_json(self.previews / (preview_id + '-output.json'))
+            require(preview['task_id'] == task['task_id'] and preview['preview_id'] == preview_id, '成品预览与本批不一致')
+            batches = image_zip.split_entries(list(preview['files'].values()))
+            names = archive_names(task['product'], len(batches))
+            require({path.name for path in folder.iterdir()} == set(names), '已有 ZIP 清单与本批不同')
+            for name, batch in zip(names, batches):
+                path = folder / name
+                require(path.resolve() == path and path.is_file() and path.stat().st_size < image_zip.MAX_BYTES,
+                        '已有 ZIP 不存在或超出本批范围')
+                with zipfile.ZipFile(path) as archive:
+                    require(archive.namelist() == [row['target'] for row in batch], '已有 ZIP 清单与本批不同')
+                    for row in batch:
+                        require(archive.getinfo(row['target']).file_size == row['size'], '已有 ZIP 图片大小已变化')
+                        with archive.open(row['target']) as stream:
+                            require(hashlib.file_digest(stream, 'sha256').hexdigest() == row['sha256'], '已有 ZIP 图片已变化')
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, zipfile.BadZipFile):
+            task.update(status='review-pack-failed', stage='done', error='上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留')
+            return
+        receipt = self.task_path(task['task_id']) / ('pack-' + preview_id + '.json')
+        if not receipt.is_file():
+            durable_json(receipt, preview)
+        self._finish_reviewed_output(task, preview, folder, names)
+
+    @staticmethod
+    def _finish_reviewed_output(task, preview, folder, names):
+        task.update(status='packaged', stage='done', zip_output=str(folder), zip_files=[str(folder / name) for name in names],
+                    image_count=len(preview['files']))
+        task.pop('error', None)
+
     def pack_output(self, preview_id, *, background=True):
         require(isinstance(preview_id, str) and re.fullmatch(r"[0-9a-f]{32}", preview_id), "成品预览标识无效")
         with self.guard:
@@ -264,46 +371,36 @@ class Pipeline(LegacyPipeline):
             if task.get("pack_preview_id") == preview_id:
                 return task
             require(task["status"] not in {"running", "queued"}, "本批正在执行")
-            current = self._inventory(task["images_dir"], set(task["allowed_asins"]))
-            require(current == preview["files"], "成品在预览后发生变化，请重新检查并确认")
+            images = self._reviewed_images(task)
+            current = self._inventory(images, set(task['allowed_asins']))
+            require(str(images) == preview['images_dir'] and current == preview['files'], '成品在预览后发生变化，请重新检查并确认')
+            folder = self._reviewed_destination(task, preview_id)
             task.update(status="running", stage="reviewed-packaging", pack_preview_id=preview_id, worker_pid=os.getpid(),
                         started_at=now())
             durable_json(self.task_path(task["task_id"]) / "task.json", task)
             def run():
-                written = []
-                folder = Path(task["delivery_root"]) / ("ZIP-" + preview_id[:12])
                 try:
-                    require(not folder.exists(), "本次 ZIP 输出目录已存在")
-                    folder.mkdir()
-                    for index, entries in enumerate(image_zip.split_entries(list(current.values())), 1):
-                        target = folder / f"{task['product']}_ASIN_{index:02d}.zip"
-                        temporary = target.with_suffix(".zip.partial")
-                        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
-                            for row in entries:
-                                source = Path(task["images_dir"]) / row["source"]
-                                require(source.resolve().parent == Path(task["images_dir"]).resolve(), "成品图片超出目录")
-                                with source.open("rb") as src, archive.open(row["target"], "w") as out:
-                                    digest, size = hashlib.sha256(), 0
-                                    while chunk := src.read(1024 * 1024):
-                                        digest.update(chunk); size += len(chunk); out.write(chunk)
-                                require(digest.hexdigest() == row["sha256"] and size == row["size"], "打包期间成品图片变化，请重新检查")
-                        require(temporary.stat().st_size < image_zip.MAX_BYTES, "ZIP 超过容量上限")
-                        with zipfile.ZipFile(temporary) as archive:
-                            require(archive.namelist() == [row["target"] for row in entries], "ZIP 条目校验失败")
-                            for row in entries:
-                                with archive.open(row["target"]) as stream:
-                                    require(hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"], "ZIP 图片校验失败")
-                        temporary.rename(target)
-                        written.append(target)
-                    durable_json(self.task_path(task["task_id"]) / ("pack-" + preview_id + ".json"), preview)
-                    task.update(status="packaged", stage="done", zip_output=str(folder), zip_files=[str(p) for p in written], image_count=len(current))
-                    task.pop("error", None)
+                    require(not folder.exists(), '本次 ZIP 输出目录已存在')
+                    with TemporaryDirectory(prefix=f'.building-reviewed-zip-{preview_id}-', dir=folder.parent.parent) as directory:
+                        payload = Path(directory) / 'payload'
+                        payload.mkdir()
+
+                        def source(row):
+                            path = images / row['source']
+                            require(path.resolve().parent == images, '成品图片超出目录')
+                            return path
+
+                        packages = image_zip.write_archives(list(current.values()), payload, source)
+                        names = archive_names(task['product'], len(packages))
+                        for item, name in zip(packages, names):
+                            (payload / item['name']).rename(payload / name)
+                        require(self._reviewed_images(task) == images and self._inventory(images, set(task['allowed_asins'])) == current,
+                                '打包期间成品图片变化，请重新检查')
+                        require(self._reviewed_destination(task, preview_id) == folder and not folder.exists(), '本次 ZIP 输出目录已存在')
+                        durable_json(self.task_path(task['task_id']) / ('pack-' + preview_id + '.json'), preview)
+                        payload.rename(folder)
+                    self._finish_reviewed_output(task, preview, folder, names)
                 except Exception as exc:
-                    for path in written:
-                        path.unlink(missing_ok=True)
-                    if folder.exists():
-                        for path in folder.glob("*.partial"):
-                            path.unlink(missing_ok=True)
                     task.update(status="review-pack-failed", stage="done", error=str(exc))
                 finally:
                     durable_json(self.task_path(task["task_id"]) / "task.json", task)
@@ -313,6 +410,16 @@ class Pipeline(LegacyPipeline):
                 run()
             return self.task(task["task_id"])
 
+    @staticmethod
+    def _discover_naming_undo(task, task_path):
+        status = task.get('naming_undo_status')
+        if status in {'undone', 'needs-recovery'} or (status == 'moving' and process_alive(task.get('naming_undo_worker_pid'))):
+            return
+        path = task_path.with_name('name-undo-v31.json')
+        if path.is_file() and (status == 'moving' or load_json(path)['status'] in {'moving', 'undone', 'needs-recovery'}):
+            task.update(naming_undo_status='needs-recovery', recovery_status='needs-recovery')
+            durable_json(task_path, task)
+
     def undo(self, job_id):
         """Best-effort filename undo; never move archives or remove outputs."""
         with self.guard, self.sessions.lock:
@@ -320,9 +427,13 @@ class Pipeline(LegacyPipeline):
             if task.get("version") not in self.supported_versions:
                 return self._older().undo(job_id)
             require(task["status"] not in {"running", "queued"}, "本批正在执行")
+            require(task.get('naming_undo_status') != 'moving', '本批正在撤销命名')
             state = self.sessions.load(task["session_id"])
             require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "目录正在执行")
-            record = load_json(self.task_path(job_id) / "organize-record.json")
+            job = self.task_path(job_id)
+            record = load_json(job / "organize-record.json")
+            if task.get('naming_undo_status') == 'needs-recovery':
+                return self._apply_naming_undo(task, state, record, load_json(job / 'name-undo-v31.json'), resume=True)
             if record["status"] in {"moving", "needs-recovery"}:
                 return self._recover_scoped(task, state, record)
             require(record["status"] == "applied" and task.get("naming_undo_status") != "undone", "本批命名未执行或已撤销")
@@ -337,32 +448,59 @@ class Pipeline(LegacyPipeline):
                 if str(current) != str(target):
                     entries.append({"id": row["id"], "old": str(current), "new": str(target), "temporary": None,
                                     **{k: row[k] for k in ("sha256", "size", "file_id")}})
-            undo_record = {"entries": entries, "allowed_roots": [str(p) for p in self.sessions.allowed(state)], "status": "prepared"}
-            path = self.task_path(job_id) / "name-undo-v31.json"
-            previous = copy.deepcopy(state)
-            try:
-                durable_json(path, undo_record)
-                transition(undo_record, path, "new")
-                for item in entries:
-                    by_id[item["id"]]["source_path"] = item["new"]
-                state["revision"] += 1
-                state["history"] = [uid for uid in state["history"] if uid != job_id]
-                state["last_job"] = state["history"][-1] if state["history"] else None
-                self.sessions.verify(state)
+            undo_record = {'entries': entries, 'allowed_roots': [str(p) for p in self.sessions.allowed(state)],
+                           'status': 'prepared', 'job_id': job_id, 'session_id': state['session_id']}
+            durable_json(job / 'name-undo-v31.json', undo_record)
+            return self._apply_naming_undo(task, state, record, undo_record)
+
+    def _apply_naming_undo(self, task, state, record, undo_record, *, resume=False):
+        job_id = task['task_id']
+        session_id = task['session_id']
+        require(undo_record.get('job_id', job_id) == job_id and undo_record.get('session_id', session_id) == session_id,
+                '命名撤销记录与本批不一致')
+        require(record['status'] in {'applied', 'names-undone'}, '本批命名未执行')
+        committed = job_id not in state['history']
+        require(committed or state['last_job'] == job_id, '请先处理较新的命名批次')
+        by_id = {row['id']: row for row in state['files']}
+        for entry in undo_record['entries']:
+            row = by_id.get(entry['id'])
+            require(row and row['source_path'] == entry['new' if committed else 'old']
+                    and all(row[key] == entry[key] for key in ('sha256', 'size', 'file_id')),
+                    '命名撤销记录与当前图片不一致')
+
+        job = self.task_path(job_id)
+        path = job / 'name-undo-v31.json'
+        task.update(naming_undo_status='moving', naming_undo_worker_pid=os.getpid())
+        durable_json(job / 'task.json', task)
+        try:
+            if not committed:
+                transition(undo_record, path, 'new')
+                for entry in undo_record['entries']:
+                    by_id[entry['id']]['source_path'] = entry['new']
+                state['revision'] += 1
+                state['history'].remove(job_id)
+                state['last_job'] = state['history'][-1] if state['history'] else None
+                self.sessions.verify_recorded_files(state)
                 self.sessions.persist(state)
-            except Exception as exc:
-                try:
-                    transition(undo_record, path, "old")
-                except Exception:
-                    pass
-                raise image_zip.InputError("命名撤销未完成：" + str(exc) + "；可以重新读取目录后手动处理，成品保留") from exc
-            undo_record.update(status="undone", undone_at=now())
+                committed = True
+            else:
+                self.sessions.verify_recorded_files(state)
+            undo_record.update(status='undone', undone_at=now())
             durable_json(path, undo_record)
-            record["status"] = "names-undone"
-            durable_json(self.task_path(job_id) / "organize-record.json", record)
-            task["naming_undo_status"] = "undone"
-            durable_json(self.task_path(job_id) / "task.json", task)
-            return state
+            record['status'] = 'names-undone'
+            durable_json(job / 'organize-record.json', record)
+            task.update(naming_undo_status='undone', recovery_status='undone')
+            task.pop('naming_undo_worker_pid', None)
+            durable_json(job / 'task.json', task)
+        except Exception as exc:
+            if not resume and not committed and undo_record['status'] == 'prepared' and undo_record['entries']:
+                task.pop('naming_undo_status', None)
+            else:
+                task.update(naming_undo_status='needs-recovery', recovery_status='needs-recovery')
+            task.pop('naming_undo_worker_pid', None)
+            durable_json(job / 'task.json', task)
+            raise image_zip.InputError('命名撤销未完成：' + str(exc) + '；成品保留') from exc
+        return state
 
     def _recover_scoped(self, task, state, record):
         job = self.task_path(task['task_id'])

@@ -60,8 +60,12 @@ def mapping_for(catalog, product, scope, colors):
     if scope['mode'] == 'all':
         return catalog_data.mapping_for(catalog, product)
     product = catalog_data.resolve_product(catalog, product)
-    wanted = {color_key(c) for c in colors}
     rows = [r for r in catalog['records'] if r['spu'] == product]
+    return mapping_for_colors(rows, product, colors)
+
+
+def mapping_for_colors(rows, product, colors):
+    wanted = {color_key(c) for c in colors}
     selected = [r for r in rows if color_key(r['color']) in wanted]
     require(not any(not r['usable'] for r in selected), '所选颜色的 SKU/ASIN 存在无效数据或冲突，请核对报告')
     index = catalog_data.build_index(selected)
@@ -75,11 +79,14 @@ def mapping_for(catalog, product, scope, colors):
 
 def normalize_mapping(mapping, groups, scope):
     result = image_zip.normalize_mapping(mapping, groups)
-    if scope['mode'] == 'colors':
-        asins = {a for values in result.values() for a in values}
-        for color, values in mapping.items():
-            if color_key(color) not in result:
-                values = [values] if isinstance(values,str) else values
-                if isinstance(values,list):
-                    require(not any(isinstance(a,str) and a.strip().upper() in asins for a in values), '所选 ASIN 同时对应范围外颜色，须先核对冲突')
+    asins = {asin for values in result.values() for asin in values}
+    other = '范围外颜色' if scope['mode'] == 'colors' else '本次未输出的颜色'
+    for color, values in mapping.items():
+        if color_key(color) in result:
+            continue
+        if isinstance(values, str):
+            values = [values]
+        if isinstance(values, list):
+            require(not any(isinstance(asin, str) and asin.strip().upper() in asins for asin in values),
+                    f'所选 ASIN 同时对应{other}，须先核对冲突')
     return result

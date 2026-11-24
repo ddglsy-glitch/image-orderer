@@ -74,6 +74,7 @@ class SlotExport:
                 require(row['supported'] and Path(row['source_path']).suffix.lower() in image_zip.SUPPORTED,
                         '所选图片格式不能输出：' + Path(row['source_path']).name)
             require(state['product'], '请先明确款号或 seller SKU')
+            self.sessions.check_product(state)
             participating = list(dict.fromkeys(r['color'] for r in rows))
             scope = {'mode': 'colors', 'colors': participating}
             if mapping_override is None:
@@ -118,6 +119,8 @@ class SlotExport:
 
     def validate(self, plan, *, retry=False):
         state = self.sessions.load(plan['session_id'])
+        if not retry:
+            self.sessions.check_product(state)
         candidate = self.retry_state(state, plan) if retry else state
         require(self.signature(candidate, plan['colors'], plan['slots']) == plan['signature'], '所选图片、位置或数据版本已变化，请重新预览')
         for row in plan['source_files']:

@@ -254,7 +254,7 @@ class Drops:
                     return self.apply(increment['preview_id'])
             state = s.load(sid) if s.file(sid).exists() else None
             if state and (kind != 'append' or preview_id in state.get('drop_receipts', [])):
-                return dict(session=state, added_count=plan['added_count'], duplicates=plan['duplicates'])
+                return dict(session=s.present_product(state), added_count=plan['added_count'], duplicates=plan['duplicates'])
             if plan.get('new_copies') and not state:
                 recover_pending(s, {'session_id': sid, 'root': plan['root']})
             inputs = _inputs(plan['paths'], s.workspace)
@@ -270,7 +270,7 @@ class Drops:
                 state = self._commit(plan, state)
             else:
                 state = s.open_root(root, paths=photos if kind == 'select' else None, session_id=sid)
-            return dict(session=state, added_count=plan['added_count'], duplicates=plan['duplicates'])
+            return dict(session=s.present_product(state), added_count=plan['added_count'], duplicates=plan['duplicates'])
 
     def _commit(self, plan, state):
         s, sid = self.sessions, plan['session_id']

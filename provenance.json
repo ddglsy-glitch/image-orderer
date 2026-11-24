@@ -1,6 +1,6 @@
 {
   "application": "ImageOrderer",
-  "version": "3.4.7",
+  "version": "3.4.8",
   "edition": "standalone",
   "baseline": {
     "source": "GlassBox",

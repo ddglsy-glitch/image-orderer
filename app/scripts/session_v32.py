@@ -20,6 +20,12 @@ class Sessions(BaseSessions):
     def layout_payload(self, state, payload):
         return payload
 
+    def update_product(self, state, payload, version):
+        product = payload.get('product', state['product'])
+        if product and (product != state['product'] or version != state['catalog_version']):
+            product = catalog_data.resolve_product(self.catalog(version), product)
+        return product
+
     def persist(self, state):
         path = self.file(state['session_id'])
         old = load_json(path) if path.exists() else None
@@ -62,9 +68,7 @@ class Sessions(BaseSessions):
                 original[uid].update(color=color,position=n)
             version = payload.get('catalog_version',state['catalog_version'])
             if version:self.catalog(version)
-            product = payload.get('product',state['product'])
-            if product and (product != state['product'] or version != state['catalog_version']):
-                product = catalog_data.resolve_product(self.catalog(version),product)
+            product = self.update_product(state, payload, version)
             extra = payload.get('extra_colors',state['extra_colors'])
             require(isinstance(extra,list) and all(isinstance(c,str) and color_key(c) for c in extra),'新增颜色无效')
             behavior = payload.get('drag_behavior',state['drag_behavior'])

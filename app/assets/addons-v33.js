@@ -101,10 +101,16 @@ $('slot-export-order').onclick=guarded(async()=>{
 });
 const import32=$('import-file').onchange;
 $('import-file').onchange=guarded(async e=>{
- const file=e.target.files[0];if(!file)return;const data=JSON.parse(await file.text());
- if(data.format_version!==5)return import32(e);
- await flush();const plan=await api('/api/slot-from-order',{order:data});
- if(S.session?.session_id!==plan.session_id){const state=await api('/api/session/'+plan.session_id);await syncCatalog(state);setSession(state);}
- showSlotSelection(plan);notice('已恢复按位置输出选择；主页面排图未更改。');e.target.value='';
+ const file=e.target.files[0];if(!file)return;
+ busy(true,'正在读取清单…');
+ try {
+  const data=JSON.parse(await file.text());
+  if(data.format_version!==5){await import32(e);return;}
+  await scopeQueue.catch(()=>{});
+  await flush();
+  const plan=await api('/api/slot-from-order',{order:data});
+  if(S.session?.session_id!==plan.session_id)await installSession(await api('/api/session/'+plan.session_id));
+  showSlotSelection(plan);notice('已恢复按位置输出选择；主页面排图未更改。');
+ }finally{e.target.value='';busy(false);}
 });
 render();

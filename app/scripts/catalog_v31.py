@@ -7,11 +7,13 @@ import json
 import re
 import unicodedata
 import uuid
+from collections import defaultdict
 from pathlib import Path
 
 import catalog_data as base
-from image_zip import load_json, require, sha256
+from image_zip import InputError, load_json, require, sha256
 from rename_files import durable_json
+from scope_v32 import mapping_for_colors
 
 
 def header_key(value):
@@ -20,6 +22,24 @@ def header_key(value):
 
 SKU = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
 ASIN = {"asin", "asin1", "子asin", "子体asin", "商品asin"}
+
+
+def usable_mapping_count(records, products):
+    rows_by_product = defaultdict(list)
+    for row in records:
+        rows_by_product[row["spu"]].append(row)
+    count = 0
+    for product, info in products.items():
+        if not info["blocked"]:
+            count += len(info["colors"])
+            continue
+        for color in info["colors"]:
+            try:
+                mapping_for_colors(rows_by_product[product], product, [color])
+            except InputError:
+                continue
+            count += 1
+    return count
 
 
 class Reports:
@@ -87,6 +107,7 @@ class Reports:
         changes = base.diff_catalog(old, index)
         public = {**info, "needs_columns": False, "preview_id": preview_id, "version": version,
                   "records": len(records), "usable": sum(row["usable"] for row in records),
+                  "usable_mappings": usable_mapping_count(records, index["products"]),
                   "products": len(index["products"]), "issues": len(issues),
                   "conflicts": sum(bool(p["blocked"]) for p in index["products"].values()),
                   "changes": {k: len(v) for k, v in changes.items()},
@@ -103,7 +124,8 @@ class Reports:
             require(not self.sessions.busy, "请等待当前文件操作完成后更新报告")
             saved = load_json(self.staging / (preview_id + ".json"))
             data = saved["data"]
-            require(any(row["usable"] and row["spu"] for row in data["records"]), "报告没有可用映射，请先纠正冲突；原有效报告保留")
+            usable_mappings = usable_mapping_count(data["records"], data["products"])
+            require(usable_mappings, "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留")
             require(sha256(data["source"]["path"]) == data["source"]["sha256"], "报告在预览后发生变化，请重新预览")
             current = self.sessions.catalog()
             require(current["version"] in {saved["previous_version"], data["version"]}, "已有其他报告更新，请重新查看差异")
@@ -115,4 +137,4 @@ class Reports:
                 if not (directory / name).exists():
                     durable_json(directory / name, document)
             durable_json(self.workspace / "catalog-current.json", {"version": data["version"], "catalog": str(directory / "catalog.json"), "activated_at": base.now()})
-            return saved["public"]
+            return {**saved["public"], "usable_mappings": usable_mappings}

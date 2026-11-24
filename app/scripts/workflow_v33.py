@@ -43,7 +43,7 @@ def context(sessions, args):
 
 
 def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
-    commands = {"open", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
+    commands = {"open", "confirm-product", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve", "merge-preview", "merge-run", "suffix-preview", "suffix-run", "prep-status", "prep-undo", "slot-preview", "slot-run"}
     # Old catalog/check/rename/package/page commands keep their exact semantics.
     if len(sys.argv) > 1 and sys.argv[1] not in commands:
@@ -82,6 +82,14 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             result = prep.task(args.task)
         elif args.command == "prep-undo":
             result = prep.undo(args.task)
+        elif args.command in {"run", "slot-run"} and args.preview_id:
+            extra = [name.replace("_", "-") for name, value in vars(args).items()
+                     if name not in {"command", "workspace", "preview_id"} and value != parser.get_default(name)]
+            require(not extra, "按预览编号执行不能同时指定 " + "、".join("--" + name for name in extra))
+            plan = pipeline.preview(args.preview_id)
+            require((plan.get("operation") == "export-only") == (args.command == "slot-run"),
+                    "预览操作类型不匹配，请选择 run 或 slot-run")
+            result = pipeline.start(args.preview_id, background=False)
         elif args.command in {"slot-preview", "slot-run"} or args.command in {"preview", "run"} and args.order and load_json(args.order).get("format_version") == 5:
             if args.order:
                 require(not args.color and not args.slot, "确认清单执行使用已确认范围；更改范围请重新预览")
@@ -98,7 +106,13 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             return 0
         elif args.command == "open":
             require(args.root, "open 需要 --root")
+            require(not args.sku, "请用 confirm-product --session <任务ID> --sku <款号> 确认本任务的款号")
             result = sessions.open_root(args.root)
+        elif args.command == "confirm-product":
+            require(args.session and args.sku, "需要 --session 和 --sku")
+            confirm = getattr(sessions, "confirm_product", None)
+            require(confirm, "当前版本不支持命令行选款")
+            result = confirm(args.session, args.sku, args.revision)
         elif args.command == "settings":
             result = sessions.set_output(args.output_root) if args.output_root else sessions.settings()
         elif args.command == "report-preview":
