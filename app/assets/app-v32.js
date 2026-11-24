@@ -33,7 +33,9 @@ function remember(){S.history.push({files:M.clone(S.files),extra:[...S.extra],ac
 function changed(){S.dirty++;S.preview=null;$('save-state').textContent='正在保存本机草稿…';if(S.job)renderResult();clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(e=>notice(e.message,true)),350);}
 function change(fn){if(S.working||!$('busy').hidden)throw Error('请等待当前操作完成');const files=M.checkScope(S.files,fn(),S.scope);remember();S.files=files;changed();render();}
 let retryStatusEpoch = 0;
-function batchRunning(job) { return ['queued','running'].includes(job?.status); }
+function batchRunning(job) {
+  return ['queued','running'].includes(job?.status) || (job?.status === 'organized' && job.action === 'package');
+}
 function refreshRetryStatus(session, deferred = false) {
   const request = ++retryStatusEpoch, epoch = S.dirty, revision = session.revision;
   const current = () => request === retryStatusEpoch && S.session === session && S.dirty === epoch &&
@@ -50,30 +52,40 @@ function refreshRetryStatus(session, deferred = false) {
     if (!current()) return;
     if (!idle()) return again(500);
     try {
-      let latest = await api('/api/session/'+session.session_id);
-      if (!current()) return;
-      if (!idle() || latest.retry_status_unavailable) return again();
       const wasWorking = S.working;
-      if (!S.job || batchRunning(S.job)) {
-        const jobId = visibleSessionJob(latest);
-        const job = jobId ? await api('/api/task/'+jobId) : null;
+      let latest, job = S.job;
+      const refreshJob = !job || batchRunning(job);
+      if (refreshJob) {
+        let jobId = job?.task_id;
+        if (!jobId) {
+          latest = await api('/api/session/'+session.session_id);
+          if (!current()) return;
+          if (!idle()) return again(500);
+          jobId = visibleSessionJob(latest);
+        }
+        job = jobId ? await api('/api/task/'+jobId) : null;
         if (!current()) return;
         if (!idle()) return again(500);
         if (job && job.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
-        if (job && !batchRunning(job) && job.operation !== 'export-only') {
-          latest = await api('/api/session/'+session.session_id);
-          if (!current()) return;
-          if (!idle() || latest.retry_status_unavailable) return again();
-          if (latest.revision !== session.revision) setSession(latest);
-        }
-        S.job = job;
         if (batchRunning(job)) {
+          S.job = job;
           if (S.working !== wasWorking) render();
           renderResult();
           return again(500);
         }
       }
-      presentRetryStatus(S.session, latest);
+      const refreshPaths = refreshJob && job && job.operation !== 'export-only';
+      if (!latest || refreshPaths) latest = await api('/api/session/'+session.session_id);
+      if (!current()) return;
+      if (!idle()) return again(500);
+      if (refreshPaths && latest.revision !== session.revision) setSession(latest);
+      S.job = job;
+      if (latest.retry_status_unavailable) {
+        renderResult();
+        again();
+      } else {
+        presentRetryStatus(S.session, latest);
+      }
       if (S.working !== wasWorking) render();
     } catch {
       again();
@@ -238,7 +250,7 @@ function render(){
 
 function renderResult(){
  const el=$('result'),job=S.job;if(!job){el.hidden=true;return;}el.hidden=false;
- const running=['queued','running'].includes(job.status),failed=job.status.endsWith('failed');el.className='result'+(failed?' error':'');
+ const running=batchRunning(job),failed=job.status.endsWith('failed');el.className='result'+(failed?' error':'');
  let text=job.status==='packaged'?`图包已生成：${job.image_count} 张图片。`:job.status==='images-ready'?`ASIN 图片已生成：${job.image_count} 张，可先打开文件夹检查。`:job.status==='organized'?'原图整理完成。':job.status==='undone'?'旧批次已恢复。':running?'正在处理并校验文件…':`本批未完成：${job.error||job.status}`;
  if(job.naming_undo_status==='undone')text+=' 本批命名已撤销，成品保留。';
  if(job.warning)text+=' '+job.warning;
@@ -250,7 +262,7 @@ async function preview(action,advanced=false){if(S.scope.mode==='colors'&&!S.sco
 
 async function pollJob(id){
  S.working=true;render();let task;
- try{do{task=await api('/api/task/'+id);S.job=task;renderResult();if(!['queued','running'].includes(task.status))break;await new Promise(r=>setTimeout(r,400));}while(true);
+ try{do{task=await api('/api/task/'+id);S.job=task;renderResult();if(!batchRunning(task))break;await new Promise(r=>setTimeout(r,400));}while(true);
  const state=await api('/api/session/'+task.session_id);setSession(state);S.job=task;renderResult();await recent();if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
  }finally{S.working=false;render();}
 }

@@ -2,7 +2,6 @@
 
 const nativeDrop = {busy: false, plan: null, depth: 0};
 const fileName = path => String(path || '').split(/[\\/]/).pop();
-const isRunning = task => ['queued', 'running'].includes(task?.status);
 
 const colorSwatches = {
   black:'#252525', white:'#fdfdfa', cream:'#f4e6c9', ivory:'#f9f5e5', offwhite:'#f1efe6',
@@ -209,7 +208,7 @@ function drawPreparationPreview34(plan) {
 renderResult = function() {
   const el = $('result'), job = S.job;
   if (!job) { el.hidden = true; el.replaceChildren(); return; }
-  const running = isRunning(job), status = job.status, failed = status.endsWith('failed');
+  const running = batchRunning(job), status = job.status, failed = status.endsWith('failed');
   const imageCount = job.image_count ?? 0, zips = job.zip_files || [];
   const reviewed = status === 'review-pack-failed', retry = status === 'package-failed';
   const retryKnown = !S.session?.retry_status_unavailable && S.saved === S.dirty;
