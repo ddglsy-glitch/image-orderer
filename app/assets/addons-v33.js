@@ -16,7 +16,7 @@ async function pollSlotJob(id){
   do{task=await api('/api/task/'+id);S.job=task;if(!['queued','running'].includes(task.status))break;renderResult();await new Promise(r=>setTimeout(r,350));}while(true);
   await finishBatchView(task);
   await recent();if(task.status.endsWith('failed'))notice(task.error,true);
- }finally{S.working=false;render();}
+ }finally{S.working=false;render();renderResult();}
 }
 pollJob=async function(id){const task=await api('/api/task/'+id);if(task.operation==='export-only')return pollSlotJob(id);return pollJob32(id);};
 

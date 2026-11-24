@@ -42,8 +42,9 @@ const previousRender34 = render;
 render = function() {
   previousRender34();
   $('task-heading').hidden = $('task-sidebar').hidden = !S.session;
-  $('end-session').disabled = S.working || nativeDrop.busy;
-  for (const button of $('recent').querySelectorAll('button')) button.disabled = S.working || nativeDrop.busy;
+  const navigationLocked = (S.working && !canLeaveFailedSync()) || nativeDrop.busy;
+  $('end-session').disabled = navigationLocked;
+  for (const button of $('recent').querySelectorAll('button')) button.disabled = navigationLocked;
   if (S.session) {
     $('folder-title').textContent = S.session.product || fileName(S.session.root);
     $('root-path').textContent = S.session.root;
@@ -227,13 +228,18 @@ renderResult = function() {
   else if (reviewed) message = '检查后打包失败 · ' + job.error;
   else message = '本批未完成 · ' + (job.error || status);
   if (retry && retryKnown && S.session?.retry_job !== job.task_id) message += ' · 请重新预览生成';
-  if (S.session?.batch_sync_pending) message += ' · 正在同步草稿…';
+  if (S.session?.batch_sync_error) message += ' · 同步失败：' + S.session.batch_sync_error;
+  else if (S.session?.batch_sync_pending) message += ' · 正在同步草稿…';
   else if (S.session?.retry_status_unavailable) message += ' · 正在核对输出重试条件…';
   if (job.naming_undo_status === 'undone') message += ' · 本批命名已撤销';
-  const button = (action,label) => `<button data-job-action="${action}">${label}</button>`;
+  const button = (action,label) => {
+    const waiting = S.session?.batch_sync_pending && !['open','images','sync-draft'].includes(action);
+    return `<button data-job-action="${action}"${waiting ? ' disabled' : ''}>${label}</button>`;
+  };
   const primary = [];
   if (retry && retryKnown && S.session?.retry_job === job.task_id) primary.push(button('retry','只重试输出'));
   if (reviewed) primary.push(button('pack','重新检查并打包'));
+  if (canLeaveFailedSync()) primary.push(button('sync-draft','重试同步草稿'));
   if (status === 'packaged') primary.push(button('open','打开输出目录'));
   if (status === 'images-ready') primary.push(button('images','打开 ASIN 图片'),button('pack','检查后生成 ZIP'));
   if (job.recovery_status === 'needs-recovery' && job.operation !== 'export-only')
@@ -264,6 +270,10 @@ function externalFiles(event) {
 }
 function mayReceiveDrop() {
   return !S.working && !nativeDrop.busy && $('busy').hidden && !document.querySelector('dialog[open]');
+}
+function mayLeaveSession() {
+  return mayReceiveDrop() || (canLeaveFailedSync() && !nativeDrop.busy &&
+    $('busy').hidden && !document.querySelector('dialog[open]'));
 }
 document.addEventListener('dragenter', event => {
   if (!externalFiles(event)) return;
@@ -419,11 +429,11 @@ $('open-folder').onclick = $('open-empty').onclick = guarded(pickFolder34);
 $('open-path').onclick = guarded(() => receivePaths([$('input-path').value.trim().replace(/^"|"$/g,'')],false));
 $('recent').onclick = guarded(e => {
   const button = e.target.closest('[data-session]');
-  if (button && mayReceiveDrop()) return loadSession(button.dataset.session);
+  if (button && mayLeaveSession()) return loadSession(button.dataset.session);
 });
 
 $('end-session').onclick = guarded(async () => {
-  if (!S.session || !mayReceiveDrop()) return;
+  if (!S.session || !mayLeaveSession()) return;
   nativeDrop.busy = true;
   busy(true,'正在保存本次排图…');
   try {

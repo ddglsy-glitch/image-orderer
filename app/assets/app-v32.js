@@ -36,11 +36,16 @@ let retryStatusEpoch = 0;
 function batchRunning(job) {
   return ['queued','running'].includes(job?.status) || (job?.status === 'organized' && job.action === 'package');
 }
+function canLeaveFailedSync() {
+  return Boolean(S.session?.batch_sync_error) && !S.foregroundWorking;
+}
 function showTrackedBatch(session, job, syncing) {
   const wasWorking = S.working;
+  const hadSyncError = Boolean(session.batch_sync_error);
   S.job = job;
   session.batch_sync_pending = syncing;
-  if (S.working !== wasWorking) render();
+  session.batch_sync_error = null;
+  if (S.working !== wasWorking || hadSyncError) render();
   renderResult();
 }
 function refreshRetryStatus(session, deferred = false) {
@@ -80,15 +85,18 @@ function refreshRetryStatus(session, deferred = false) {
       if (!current()) return;
       if (!idle()) return again(500);
       if (session.batch_sync_pending) {
-        const visibleId = visibleSessionJob(latest);
-        if (visibleId && visibleId !== S.job?.task_id) {
+        const previous = S.job;
+        const visibleId = latest.pending_job || visibleSessionJob(latest);
+        if (visibleId && (visibleId !== previous?.task_id || latest.pending_job === visibleId)) {
           const next = await api('/api/task/'+visibleId);
           if (!current()) return;
           if (!idle()) return again(500);
           if (next.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
           const running = batchRunning(next);
           showTrackedBatch(session, next, !running);
-          return again(running ? 500 : 0);
+          if (running) return again(500);
+          if (['task_id','status','started_at','pack_preview_id','revision_after'].some(key => next[key] !== previous?.[key]))
+            return again(0);
         }
         if (latest.revision !== session.revision) setSession(latest);
         showTrackedBatch(S.session, S.job, false);
@@ -99,7 +107,13 @@ function refreshRetryStatus(session, deferred = false) {
       } else {
         presentRetryStatus(S.session, latest);
       }
-    } catch {
+    } catch (error) {
+      if (current() && idle() && (session.batch_sync_pending || batchRunning(S.job))
+          && error.message !== session.batch_sync_error) {
+        session.batch_sync_error = error.message;
+        render();
+        renderResult();
+      }
       again();
     }
   }
@@ -119,9 +133,15 @@ function presentRetryStatus(session, latest) {
   session.retry_status_unavailable = false;
   renderResult();
 }
-function finishBatchView(task) {
+async function finishBatchView(task) {
   const session = S.session;
   if (session?.session_id !== task.session_id) return;
+  if (S.saved !== S.dirty) {
+    S.job = task;
+    renderResult();
+    await flush();
+    if (S.session !== session) return;
+  }
   showTrackedBatch(session, task, true);
   return refreshRetryStatus(session);
 }
@@ -282,7 +302,7 @@ async function pollJob(id){
  S.working=true;render();let task;
  try{do{task=await api('/api/task/'+id);S.job=task;renderResult();if(!batchRunning(task))break;await new Promise(r=>setTimeout(r,400));}while(true);
  await finishBatchView(task);await recent();if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
- }finally{S.working=false;render();}
+ }finally{S.working=false;render();renderResult();}
 }
 
 async function execute(){if(S.working)return;if(!S.preview)throw Error('请重新预览');const previewId=S.preview.preview_id;S.working=true;render();try{const task=await api('/api/run',{preview_id:previewId});$('preview-dialog').close();await pollJob(task.task_id);}finally{S.working=false;render();}}
@@ -384,10 +404,17 @@ $('recent').onclick=guarded(e=>{const b=e.target.closest('[data-session]');if(b)
 $('result').onclick=guarded(async e=>{
   const action = e.target.closest('[data-job-action]')?.dataset.jobAction;
   const job = S.job;
-  if (!action || !job || job.session_id !== S.session?.session_id || S.working || !$('busy').hidden) return;
+  const session = S.session;
+  if (!action || !job || job.session_id !== session?.session_id || !$('busy').hidden) return;
+  if (action === 'sync-draft') {
+    if (canLeaveFailedSync()) await refreshRetryStatus(session);
+    return;
+  }
+  const opensOutput = action === 'open' || action === 'images';
+  if (S.working && !(opensOutput && session.batch_sync_pending && !batchRunning(job))) return;
   const jobId = action === 'retry-output' ? S.session.retry_job : job.task_id;
   if (!jobId) return;
-  if (action === 'open' || action === 'images') {
+  if (opensOutput) {
     await api('/api/open-output',{job_id:jobId,...(action === 'images' ? {which:'images'} : {})});
   } else if (action === 'pack') {
     busy(true,'正在检查成品…');
@@ -474,7 +501,17 @@ $('switch-apply').onclick=guarded(async()=>{
   } finally { $('switch-apply').disabled=false; busy(false); }
 });
 async function inspectOutput(){packPreview=await api('/api/output/preview',{job_id:S.job.task_id});$('pack-path').textContent=packPreview.images_dir;const c=packPreview.changes;$('pack-summary').textContent=`按当前文件夹打包 ${packPreview.image_count} 张图片。\n新增 ${c.added.length}：${c.added.join('、')||'无'}\n删除 ${c.removed.length}：${c.removed.join('、')||'无'}\n内容变化 ${c.changed.length}：${c.changed.join('、')||'无'}\n不重新整理原图。`;$('pack-dialog').showModal();}
-$('pack-apply').onclick=guarded(async()=>{if(S.working)return;S.working=true;render();try{const task=await api('/api/output/package',{preview_id:packPreview.preview_id});$('pack-dialog').close();await pollJob(task.task_id);}finally{S.working=false;render();}});
+$('pack-apply').onclick=guarded(async()=>{
+  if(S.working||!packPreview)return;
+  const preview=packPreview;
+  S.working=true;render();
+  try {
+    await flush();
+    const task=await api('/api/output/package',{preview_id:preview.preview_id});
+    $('pack-dialog').close();
+    await pollJob(task.task_id);
+  } finally {S.working=false;render();}
+});
 
 function renderScope(){
  $('scope-mode').value=S.scope.mode;$('scope-colors').hidden=S.scope.mode!=='colors';
