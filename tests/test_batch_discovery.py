@@ -264,6 +264,33 @@ class BatchDiscoveryTests(unittest.TestCase):
             self.assertTrue(saved['retry_status_unavailable'])
             self.assertEqual(server.sessions.load(self.sid)['files'][0]['position'], 3)
 
+    def test_draft_remains_readable_when_retry_plan_is_locked(self):
+        failed_id = self.interrupt()
+        retry_plan = self.initial.pipeline.task_path(failed_id) / 'plan-v33.json'
+
+        def read(path):
+            if Path(path) == retry_plan:
+                raise PermissionError('synthetic sharing violation on retry plan')
+            return load_json(path)
+
+        with self.restarted() as server:
+            with patch('pipeline_v34.load_json', side_effect=read):
+                state = self.request(server, '/api/session/' + self.sid)
+                self.assertEqual(state['visible_job'], failed_id)
+                self.assertIsNone(state['pending_job'])
+                self.assertIsNone(state['retry_job'])
+                self.assertTrue(state['retry_status_unavailable'])
+                self.assertEqual(state['files'][0]['sha256'], self.digest)
+                saved = self.request(server, '/api/save', {
+                    'session_id':self.sid, 'revision':state['revision'], 'layout':state['files'],
+                    'include_retry_job':True,
+                })
+                self.assertTrue(saved['retry_status_unavailable'])
+                self.assertNotIn('retry_job', saved)
+            recovered = self.request(server, '/api/session/' + self.sid)
+            self.assertEqual(recovered['retry_job'], failed_id)
+            self.assertNotIn('retry_status_unavailable', recovered)
+
     def test_file_recovery_takes_priority_over_an_output_retry(self):
         failed_id = self.interrupt()
         blocked_id = 'v3-' + '1' * 24

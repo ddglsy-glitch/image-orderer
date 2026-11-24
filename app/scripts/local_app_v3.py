@@ -189,7 +189,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.sessions.update(data["session_id"], data)
                 if data.get("include_retry_job") is True:
                     try:
-                        result["retry_job"] = self.server.pipeline.session_batch_links(result["session_id"])["retry_job"]
+                        links = self.server.pipeline.session_batch_links(result["session_id"])
+                        if links.get("retry_status_unavailable"):
+                            result["retry_status_unavailable"] = True
+                        else:
+                            result["retry_job"] = links["retry_job"]
                     except (OSError, ValueError, KeyError, TypeError):
                         # Draft persistence has succeeded even if a batch record cannot be read.
                         result["retry_status_unavailable"] = True

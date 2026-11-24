@@ -40,15 +40,24 @@ function refreshRetryStatus(session, deferred = false) {
     try {
       const latest = await api('/api/session/'+session.session_id);
       if (!current()) return;
-      session.retry_job = latest.retry_job;
-      session.retry_status_unavailable = false;
-      renderResult();
-    } catch {
-      if (current()) setTimeout(() => read(Math.min(delay * 2, 8000)), delay);
-    }
+      if (!latest.retry_status_unavailable) {
+        applyRetryStatus(session, latest);
+        return;
+      }
+    } catch {}
+    if (current()) setTimeout(() => read(Math.min(delay * 2, 8000)), delay);
   }
   if (deferred) setTimeout(() => read(), 500);
   else return read();
+}
+function applyRetryStatus(session, latest) {
+  if (latest.retry_status_unavailable) {
+    refreshRetryStatus(session, true);
+  } else {
+    session.retry_job = latest.retry_job;
+    session.retry_status_unavailable = false;
+    renderResult();
+  }
 }
 async function flush(confirmedProduct = null) {
   clearTimeout(saveTimer);
@@ -74,13 +83,7 @@ async function flush(confirmedProduct = null) {
       choice = null;
       session.content_revision = saved.content_revision;
       S.saved = epoch;
-      if (Object.hasOwn(saved, 'retry_job')) {
-        session.retry_job = saved.retry_job;
-        session.retry_status_unavailable = false;
-        renderResult();
-      } else if (saved.retry_status_unavailable) {
-        refreshRetryStatus(session, true);
-      }
+      if (Object.hasOwn(saved, 'retry_job') || saved.retry_status_unavailable) applyRetryStatus(session, saved);
       $('save-state').textContent = S.saved === S.dirty ? '草稿已保存到本机' : '仍有修改等待保存';
     }
   });
@@ -94,6 +97,7 @@ function setSession(state){
     renderResult();
   }
   S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.scope=state.scope||{mode:'all',colors:[]};S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;try{localStorage.setItem('glassbox-v32-last',state.session_id);}catch{}render();
+  if (state.retry_status_unavailable) refreshRetryStatus(state, true);
 }
 function visibleSessionJob(state){
   return Object.hasOwn(state,'visible_job') ? state.visible_job :
@@ -339,9 +343,9 @@ $('result').onclick=guarded(async e=>{
       const state = await api('/api/undo',{job_id:jobId});
       setSession(state);
       const [task, latest] = await Promise.all([api('/api/task/'+jobId),api('/api/session/'+state.session_id)]);
-      S.session.retry_job = latest.retry_job;
+      if (S.session !== state) return;
       S.job = task;
-      renderResult();
+      applyRetryStatus(state, latest);
       await recent();
     } finally { busy(false); }
   }

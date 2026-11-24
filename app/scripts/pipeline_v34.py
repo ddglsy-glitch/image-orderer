@@ -35,10 +35,14 @@ class Pipeline(PreviousPipeline):
         links = super().session_batch_links(session_id)
         job_id = links['retry_job']
         if job_id:
-            task = self.task(job_id)
-            state = self.sessions.load(session_id)
-            if not self._retry_matches_layout(task, state):
-                links['retry_job'] = None
+            try:
+                task = self.task(job_id)
+                state = self.sessions.load(session_id)
+                if not self._retry_matches_layout(task, state):
+                    links['retry_job'] = None
+            except OSError:
+                # The batch links and the draft remain usable without a retry decision.
+                links.update(retry_job=None, retry_status_unavailable=True)
         return links
 
     def _retry_matches_layout(self, task, state):
