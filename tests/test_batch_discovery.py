@@ -260,7 +260,8 @@ class BatchDiscoveryTests(unittest.TestCase):
                     'include_retry_job':True,
                 })
             self.assertGreater(saved['revision'], state['revision'])
-            self.assertIsNone(saved['retry_job'])
+            self.assertNotIn('retry_job', saved)
+            self.assertTrue(saved['retry_status_unavailable'])
             self.assertEqual(server.sessions.load(self.sid)['files'][0]['position'], 3)
 
     def test_file_recovery_takes_priority_over_an_output_retry(self):

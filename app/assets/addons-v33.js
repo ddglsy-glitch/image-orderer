@@ -13,8 +13,11 @@ renderResult=function(){
 async function pollSlotJob(id){
  S.working=true;render();let task;
  try{
-  do{task=await api('/api/task/'+id);S.job=task;renderResult();if(!['queued','running'].includes(task.status))break;await new Promise(r=>setTimeout(r,350));}while(true);
-  if(S.session?.session_id===task.session_id)S.session.last_output_job=task.task_id;
+  do{task=await api('/api/task/'+id);S.job=task;if(!['queued','running'].includes(task.status))break;renderResult();await new Promise(r=>setTimeout(r,350));}while(true);
+  if(S.session?.session_id===task.session_id){
+   if(['packaged','images-ready'].includes(task.status))S.session.last_output_job=task.task_id;
+   await refreshRetryStatus(S.session);
+  }else renderResult();
   await recent();if(task.status.endsWith('failed'))notice(task.error,true);
  }finally{S.working=false;render();}
 }

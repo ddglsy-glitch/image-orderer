@@ -382,9 +382,12 @@ class Pipeline:
                 self.sessions.persist(state)
                 record["status"] = "applied"
                 durable_json(record_path, record)
+                if 'selected_images' not in task:
+                    task['selected_images'] = sum(row['position'] is not None for row in state['files'])
+                if 'extra_images' not in task:
+                    task['extra_images'] = sum(row['position'] is None for row in state['files'])
                 task.update(status="organized", stage="organized", revision_after=state["revision"],
-                            selected_images=sum(f["position"] is not None for f in state["files"]),
-                            extra_images=sum(f["position"] is None for f in state["files"]), archive_roots=state["archive_roots"],
+                            archive_roots=state["archive_roots"],
                             order=str(job / "order-after-organize-v3.json"))
                 durable_json(job / "task.json", task)
             except Exception as exc:

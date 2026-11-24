@@ -28,6 +28,28 @@ function boardId(color){return 'board-'+encodeURIComponent(M.aliasKey(color));}
 function remember(){S.history.push({files:M.clone(S.files),extra:[...S.extra],active:S.active,drag_behavior:S.drag_behavior});if(S.history.length>60)S.history.shift();}
 function changed(){S.dirty++;S.preview=null;$('save-state').textContent='正在保存本机草稿…';if(S.job)renderResult();clearTimeout(saveTimer);saveTimer=setTimeout(()=>flush().catch(e=>notice(e.message,true)),350);}
 function change(fn){if(S.working||!$('busy').hidden)throw Error('请等待当前操作完成');const files=M.checkScope(S.files,fn(),S.scope);remember();S.files=files;changed();render();}
+let retryStatusEpoch = 0;
+function refreshRetryStatus(session, deferred = false) {
+  const request = ++retryStatusEpoch, epoch = S.dirty, revision = session.revision;
+  const current = () => request === retryStatusEpoch && S.session === session && S.dirty === epoch &&
+    S.saved === epoch && session.revision === revision && session.retry_status_unavailable;
+  session.retry_status_unavailable = true;
+  renderResult();
+  async function read(delay = 500) {
+    if (!current()) return;
+    try {
+      const latest = await api('/api/session/'+session.session_id);
+      if (!current()) return;
+      session.retry_job = latest.retry_job;
+      session.retry_status_unavailable = false;
+      renderResult();
+    } catch {
+      if (current()) setTimeout(() => read(Math.min(delay * 2, 8000)), delay);
+    }
+  }
+  if (deferred) setTimeout(() => read(), 500);
+  else return read();
+}
 async function flush(confirmedProduct = null) {
   clearTimeout(saveTimer);
   const session = S.session;
@@ -54,7 +76,10 @@ async function flush(confirmedProduct = null) {
       S.saved = epoch;
       if (Object.hasOwn(saved, 'retry_job')) {
         session.retry_job = saved.retry_job;
+        session.retry_status_unavailable = false;
         renderResult();
+      } else if (saved.retry_status_unavailable) {
+        refreshRetryStatus(session, true);
       }
       $('save-state').textContent = S.saved === S.dirty ? '草稿已保存到本机' : '仍有修改等待保存';
     }
@@ -301,6 +326,7 @@ $('result').onclick=guarded(async e=>{
     render();
     try {
       await flush();
+      if (S.session.retry_status_unavailable) throw Error('正在核对输出重试条件，请稍候。');
       if (S.session.retry_job !== jobId) throw Error('本批原图片、位置或映射已变化，请重新预览。');
       const task = await api('/api/retry',{job_id:jobId});
       await pollJob(task.task_id);

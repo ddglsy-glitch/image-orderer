@@ -192,7 +192,7 @@ class Handler(BaseHTTPRequestHandler):
                         result["retry_job"] = self.server.pipeline.session_batch_links(result["session_id"])["retry_job"]
                     except (OSError, ValueError, KeyError, TypeError):
                         # Draft persistence has succeeded even if a batch record cannot be read.
-                        result["retry_job"] = None
+                        result["retry_status_unavailable"] = True
             elif path == "/api/import":
                 result = self.server.sessions.import_order(data["session_id"], data["order"])
             elif path == "/api/preview":

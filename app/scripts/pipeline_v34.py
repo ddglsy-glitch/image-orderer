@@ -61,7 +61,7 @@ class Pipeline(PreviousPipeline):
             elif task.get('export_signature'):
                 return legacy_signature(state) == task['export_signature']
             return state['last_job'] == task['task_id'] and state['revision'] == task['revision_after']
-        except (OSError, ValueError, KeyError, TypeError):
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
             return False
 
     def start(self, preview_id, *, background=True):

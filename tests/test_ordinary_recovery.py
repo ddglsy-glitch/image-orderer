@@ -22,6 +22,7 @@ from archive_stage import ArchiveStage, DESCRIPTOR_BYTES, OWNER, PAYLOAD, cleanu
 from catalog_v31 import Reports
 import image_zip
 from image_zip import load_json, sha256
+from pipeline_v3 import Pipeline as LegacyPipeline
 from pipeline_v34 import Pipeline
 from plan_v32 import package_order
 from rename_files import durable_json
@@ -478,6 +479,39 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         plan = self.plan()
         self.stop_child(plan['preview_id'], 'before-ordinary-publication', plan['delivery_root'])
         self.assert_cli_waits_for_recovery_cas(plan['job_id'], 'ordinary')
+
+    def test_scoped_counts_are_final_before_a_failed_worker_exits(self):
+        extra_names = {'Red (2).png', 'Blue (2).png'}
+        for name in extra_names:
+            Image.new('RGB', (3, 2), (30, 80, 110)).save(self.photos / name)
+        state = self.sessions.open_root(self.photos)
+        for row in state['files']:
+            if Path(row['source_path']).name in extra_names:
+                row['position'] = None
+        self.sessions.persist(state)
+        self.sid = state['session_id']
+        plan = self.plan()
+        journal = self.pipeline.task_path(plan['job_id']) / 'task.json'
+        execute = LegacyPipeline._execute_locked
+        observed = {}
+
+        def read_at_worker_boundary(pipeline, confirmed, **kwargs):
+            observed['queued'] = load_json(journal)
+            result = execute(pipeline, confirmed, **kwargs)
+            observed['failed'] = load_json(journal)
+            return result
+
+        with (
+            patch.object(LegacyPipeline, '_execute_locked', read_at_worker_boundary),
+            patch.object(ArchiveStage, 'build', side_effect=OSError('synthetic output failure')),
+        ):
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(observed['queued']['status'], 'queued')
+        self.assertEqual(observed['failed']['status'], 'package-failed')
+        for task in observed.values():
+            self.assertEqual((task['selected_images'], task['extra_images']), (1, 1))
+        self.assertEqual(failed, observed['failed'])
+        self.assert_zip(self.pipeline.retry_package(plan['job_id'], background=False))
 
     def test_slot_status_recovery_serializes_against_cli_retry(self):
         plan = self.pipeline.exports.prepare(self.sid, 'package', colors=['Red'], slots=['MAIN'])

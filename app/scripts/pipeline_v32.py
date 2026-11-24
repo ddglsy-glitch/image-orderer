@@ -165,11 +165,15 @@ class Pipeline(LegacyPipeline):
                 require(sha256(plan['catalog_file'])==plan['mapping_sha256'],'映射文件在预览后已变化，请重新预览')
             confirmed = self.sessions.export(plan['before'],confirmed=True)
             job.mkdir(exist_ok=True)
+            processed = set(plan['processed_ids'])
+            handled = [row for row in plan['before']['files'] if row['id'] in processed]
+            selected = sum(row['position'] is not None for row in handled)
             task = {'task_id':plan['job_id'],'version':self.version,'session_id':state['session_id'],'root':state['root'],
                     'created_at':now(),'status':'queued','stage':'organizing','action':plan['action'],'product':state['product'],
                     'catalog_version':state['catalog_version'],'output':str(job),'record':str(job/'organize-record.json'),
                     'zip_files':[],'worker_pid':os.getpid(),'scope':plan['scope'],
-                    'handled_colors':plan['handled_colors'],'untouched_colors':plan['untouched_colors']}
+                    'handled_colors':plan['handled_colors'],'untouched_colors':plan['untouched_colors'],
+                    'selected_images':selected,'extra_images':len(handled) - selected}
             # Publish the queued job only after its immutable inputs are durable.
             journal = job / 'task.json'
             with task_journal.transaction(journal):
@@ -197,13 +201,6 @@ class Pipeline(LegacyPipeline):
                 snapshot = load_json(self.task_path(plan["job_id"]) / "order-after-organize-v3.json")
                 failed = dict(latest, status="package-failed", stage="packaging", export_signature=content_signature(snapshot, plan["scope"]))
                 task_journal.compare_and_write(journal, latest, failed, durable_json)
-        processed = set(plan['processed_ids'])
-        selected = sum(r['position'] is not None for r in plan['before']['files'] if r['id'] in processed)
-        extras = len(processed) - selected
-        with task_journal.transaction(journal):
-            latest = load_json(journal)
-            latest.update(selected_images=selected, extra_images=extras)
-            durable_json(journal, latest)
         return result
 
     def _package(self, plan, state, task):
