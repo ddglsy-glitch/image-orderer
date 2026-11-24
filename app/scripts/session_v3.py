@@ -93,6 +93,29 @@ def check_file(row, allowed):
     return path
 
 
+def _matches_product_inventory(root, files, expected, *, selected_files):
+    scanned = photo_inventory(files)
+    if len(files) != len(scanned):
+        return False
+    if not selected_files:
+        return scanned == expected
+    if any(expected.get(key) != fingerprint for key, fingerprint in scanned.items()):
+        return False
+    try:
+        paths = [path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in image_zip.PHOTO_EXT]
+        actual = {path_key(path): path for path in paths}
+        if len(paths) != len(expected) or actual.keys() != expected.keys():
+            return False
+        # The selected files were already scanned. The other files prove the
+        # inherited SKU without adding them to the selected-file session.
+        for key in expected.keys() - scanned.keys():
+            file_id, size, digest = expected[key]
+            check_file({"source_path": actual[key], "file_id": file_id, "size": size, "sha256": digest}, [root])
+    except (OSError, InputError):
+        return False
+    return True
+
+
 def scan_photo(path, root, known):
     require(path.resolve().is_relative_to(root), "目录包含指向外部的图片，请选择实际图片目录")
     before = path.stat()
@@ -179,8 +202,8 @@ class Sessions:
             row["position"] = n if n and n <= 9 else None
             files.append(row)
         require(files, "这个目录没有可识别的图片文件")
-        if product_inventory is not None and (
-                len(files) != len(product_inventory) or photo_inventory(files) != product_inventory):
+        if product and product_inventory is not None and not _matches_product_inventory(
+                root, files, product_inventory, selected_files=paths is not None):
             product = ""
         state = {"format": "glassbox-image-session", "format_version": 3, "tool_version": VERSION,
                  "session_id": session_id or uuid.uuid4().hex, "root": str(root), "created_at": now(), "revision": 0,

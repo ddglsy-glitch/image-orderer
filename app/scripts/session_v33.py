@@ -19,7 +19,8 @@ VERSION = "3.3.1"
 def merge_product_candidates(plan):
     products = {label.casefold(): label for label in plan.get('merge_product_candidates', [])}
     # 3.4.4 discarded inferred SKUs from other folders when any source had a draft.
-    if 'merge_product_candidates' not in plan or plan.get('version') == '3.4.4':
+    # Old row labels can reveal a conflict, but cannot establish a SKU on their own.
+    if products and plan.get('version') == '3.4.4':
         for row in plan['rows']:
             if row.get('product'):
                 products.setdefault(row['product'].casefold(), row['product'])

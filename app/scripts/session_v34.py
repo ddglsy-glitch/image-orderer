@@ -9,7 +9,7 @@ from pipeline_v3 import batch_blocks_edits
 from session_v3 import path_key
 from session_v33 import Sessions as PreviousSessions
 
-VERSION = '3.4.5'
+VERSION = '3.4.6'
 
 
 def _groups(labels):

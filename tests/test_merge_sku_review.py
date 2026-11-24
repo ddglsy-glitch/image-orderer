@@ -164,6 +164,51 @@ class MergeSkuReviewTests(unittest.TestCase):
         durable_json(job / 'plan.json', legacy_plan)
         self.assert_sku_required(state['root'])
 
+    def test_empty_legacy_candidates_do_not_become_a_stale_row_sku(self):
+        first = self.source('Unknown source', 25)
+        other = self.source('Other source', 55)
+        draft = self.choose(self.sessions.open_root(first), 'B2')
+        self.write_image(first / 'Red-1.png', 99)
+        plan = self.preview(first, other, session=draft['session_id'])
+        self.assertEqual(plan['merge_product_candidates'], [])
+        self.assertEqual(plan['rows'][0]['product'], 'B2')
+        task, state = self.merge(plan)
+        task_path = self.preparation.task_dir(task['task_id']) / 'task.json'
+        legacy = load_json(task_path)
+        del legacy['merge_output_files']
+        durable_json(task_path, legacy)
+        plan_path = task_path.with_name('plan.json')
+        plan['version'] = '3.4.4'
+        durable_json(plan_path, plan)
+        with self.subTest(version='3.4.4'):
+            self.assert_sku_required(state['root'])
+        del plan['merge_product_candidates']
+        plan['version'] = '3.4.3'
+        durable_json(plan_path, plan)
+        with self.subTest(version='3.4.3'):
+            self.assert_sku_required(state['root'])
+
+    def test_unchanged_merged_directory_can_keep_sku_for_selected_files(self):
+        _, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        path = root / 'Red-1.png'
+        subset = self.sessions.open_root(root, paths=[path], session_id='sel-' + '1' * 32)
+        self.assertEqual(subset['input_mode'], 'selected-files')
+        self.assertEqual([row['source_path'] for row in subset['files']], [str(path)])
+        self.assertEqual(subset['product'], 'B2')
+        self.assertEqual({row['asin'] for row in self.output_plan(subset)['entries']}, {'B012345672'})
+
+    def test_changed_unselected_merge_photo_prevents_inheritance(self):
+        _, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        path = root / 'Red-1.png'
+        self.write_image(root / 'Red-1-2.png', 98)
+        subset = self.sessions.open_root(root, paths=[path], session_id='sel-' + '2' * 32)
+        self.assertEqual([row['source_path'] for row in subset['files']], [str(path)])
+        self.assertEqual(subset['product'], '')
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.output_plan(subset)
+
 
 if __name__ == '__main__':
     unittest.main()
