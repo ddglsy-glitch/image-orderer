@@ -142,6 +142,49 @@ class BatchDiscoveryTests(unittest.TestCase):
                 self.assertIsNone(state['retry_job'])
             self.assertEqual(load_json(failed_path)['status'], 'package-failed')
 
+    def execute_earlier_preview_last(self):
+        first = self.output_plan()
+        second = self.output_plan()
+        self.assertLess(first['created_at'], second['created_at'])
+        pipeline = self.initial.pipeline
+        success = pipeline.start(second['preview_id'], background=False)
+        self.assertEqual(success['status'], 'packaged')
+        with patch('image_zip.write_archives', side_effect=OSError('Synthetic write failure')):
+            failure = pipeline.start(first['preview_id'], background=False)
+        self.assertEqual(failure['status'], 'package-failed')
+        return success, failure
+
+    def test_later_execution_of_earlier_preview_is_the_retryable_batch(self):
+        success, failure = self.execute_earlier_preview_last()
+        self.assertLess(success['started_at'], failure['started_at'])
+        with self.restarted() as server:
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertEqual(state['last_output_job'], success['task_id'])
+            self.assertEqual(state['retry_job'], failure['task_id'])
+
+    def test_saved_confirmation_supplies_execution_time_for_legacy_slot_batches(self):
+        success, failure = self.execute_earlier_preview_last()
+        for task in (success, failure):
+            del task['started_at']
+            durable_json(self.initial.pipeline.task_path(task['task_id']) / 'task.json', task)
+        with self.restarted() as server:
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertEqual(state['retry_job'], failure['task_id'])
+
+    def test_explicit_retry_records_a_new_attempt_time(self):
+        earlier_plan = self.output_plan()
+        pipeline = self.initial.pipeline
+        with patch('image_zip.write_archives', side_effect=OSError('Synthetic write failure')):
+            old_failure = pipeline.start(earlier_plan['preview_id'], background=False)
+        newer = pipeline.start(self.output_plan()['preview_id'], background=False)
+        self.assertEqual(newer['status'], 'packaged')
+        self.assertIsNone(pipeline.session_batch_links(self.sid)['retry_job'])
+        with patch('image_zip.write_archives', side_effect=OSError('Synthetic write failure on retry')):
+            new_failure = pipeline.retry_package(old_failure['task_id'], background=False)
+        self.assertEqual(new_failure['status'], 'package-failed')
+        self.assertLess(newer['started_at'], new_failure['started_at'])
+        self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], old_failure['task_id'])
+
     def test_file_recovery_takes_priority_over_an_output_retry(self):
         failed_id = self.interrupt()
         blocked_id = 'v3-' + '1' * 24

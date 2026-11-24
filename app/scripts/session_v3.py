@@ -80,6 +80,10 @@ def path_key(path):
     return os.path.normcase(str(Path(path).absolute())).casefold()
 
 
+def photo_inventory(rows, path_field="source_path"):
+    return {path_key(row[path_field]): (row["file_id"], row["size"], row["sha256"]) for row in rows}
+
+
 def check_file(row, allowed):
     path = Path(row["source_path"])
     resolved = path.resolve()
@@ -154,7 +158,7 @@ class Sessions:
         return self.directory.glob("*/session.json")
 
     def open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
-                  product_override=None, catalog_version=None):
+                  product_override=None, catalog_version=None, product_inventory=None):
         root = Path(root).resolve()
         require(root.is_dir(), "原图目录不存在")
         require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
@@ -175,6 +179,9 @@ class Sessions:
             row["position"] = n if n and n <= 9 else None
             files.append(row)
         require(files, "这个目录没有可识别的图片文件")
+        if product_inventory is not None and (
+                len(files) != len(product_inventory) or photo_inventory(files) != product_inventory):
+            product = ""
         state = {"format": "glassbox-image-session", "format_version": 3, "tool_version": VERSION,
                  "session_id": session_id or uuid.uuid4().hex, "root": str(root), "created_at": now(), "revision": 0,
                  "catalog_version": catalog["version"], "product": product, "files": files, "archive_roots": [],

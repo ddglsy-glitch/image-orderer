@@ -8,7 +8,7 @@ import catalog_data
 import scope_v32
 from image_zip import InputError, color_key, load_json
 from image_validation import LEGACY_ERROR, inspect_image
-from session_v3 import check_file, path_key
+from session_v3 import check_file, path_key, photo_inventory
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions
 from session_v32 import Sessions as BaseSessions
@@ -17,9 +17,12 @@ VERSION = "3.3.1"
 
 
 def merge_product_candidates(plan):
-    if 'merge_product_candidates' in plan:
-        return plan['merge_product_candidates']
-    products = {row['product'].casefold(): row['product'] for row in plan['rows'] if row.get('product')}
+    products = {label.casefold(): label for label in plan.get('merge_product_candidates', [])}
+    # 3.4.4 discarded inferred SKUs from other folders when any source had a draft.
+    if 'merge_product_candidates' not in plan or plan.get('version') == '3.4.4':
+        for row in plan['rows']:
+            if row.get('product'):
+                products.setdefault(row['product'].casefold(), row['product'])
     return sorted(products.values(), key=str.casefold)
 
 
@@ -94,28 +97,58 @@ class Sessions(BaseSessions):
         return {'color': next(iter(colors.values())) if len(colors) == 1 else None,
                 'ambiguous': len(colors) > 1, 'products': entry.get('products', [])}
 
-    def find_merge_products(self, root):
+    def _merge_origin(self, root):
         root = Path(root).resolve()
-        # Use the recorded destination, not an expression matching arbitrary source names.
+        # The suffix limits the search. A matching destination is only a lookup key.
         match = re.search(r'-合并-\d{8}-\d{6}-([a-f0-9]{6})$', root.name)
         if match:
             for path in (self.workspace / 'prep-tasks-v33').glob('prep-*' + match[1] + '/task.json'):
                 task = load_json(path)
                 if (task['mode'] == 'merge' and task['status'] == 'merge-ready'
                         and path_key(task['destination']) == path_key(root)):
-                    plan = load_json(path.with_name('plan.json'))
+                    plan_path = path.with_name('plan.json')
+                    if not plan_path.is_file():
+                        return [], {}
+                    plan = load_json(plan_path)
                     if plan['task_id'] == task['task_id'] and path_key(plan['destination']) == path_key(root):
-                        return merge_product_candidates(plan)
+                        return merge_product_candidates(plan), self._merge_inventory(root, plan, task)
+                    return [], {}
         return None
 
-    def open_root(self, root, *, merge_products=None, merge_catalog_version=None, **selection):
+    def _merge_inventory(self, root, plan, task):
+        files = task.get('merge_output_files')
+        if files is None:
+            # Older tasks did not store copied-file identities outside the original draft.
+            session_id = task.get('session_id')
+            if not session_id or not self.file(session_id).is_file():
+                return {}
+            original = load_json(self.file(session_id))
+            if path_key(original['root']) != path_key(root):
+                return {}
+            files = original['files']
+        inventory = photo_inventory(files)
+        planned = {path_key(row['destination']): (row['size'], row['sha256']) for row in plan['rows']}
+        return inventory if {key: value[1:] for key, value in inventory.items()} == planned else {}
+
+    def find_merge_products(self, root, rows):
+        origin = self._merge_origin(root)
+        if origin is not None:
+            products, inventory = origin
+            if len(rows) == len(inventory) and photo_inventory(rows, 'source') == inventory:
+                return products
+            return []
+        return None
+
+    def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None, **selection):
         with self.lock:
-            if merge_products is None:
-                merge_products = self.find_merge_products(root)
+            inventory = None if merge_output_files is None else photo_inventory(merge_output_files)
+            origin = self._merge_origin(root) if merge_products is None else None
+            if origin is not None:
+                merge_products, inventory = origin
             if merge_products is not None:
                 catalog = self.catalog(merge_catalog_version)
                 selection.update(product_override=resolve_merge_product(catalog, merge_products),
-                                 catalog_version=catalog['version'])
+                                 catalog_version=catalog['version'], product_inventory=inventory)
             state = super().open_root(root, **selection)
             changed, products, warnings = False, set(), []
             hints = self.hints()

@@ -173,7 +173,7 @@ class SlotExport:
                 'catalog_version': plan['catalog_version'], 'colors': plan['colors'], 'slots': plan['slots'], 'missing': plan['missing'],
                 'scope': {'mode': 'colors', 'colors': plan['colors']}, 'output_mode': plan['output_mode'], 'action': plan['action'],
                 'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
-                'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid()}
+                'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid(), 'started_at': now()}
         if not retry:
             job.mkdir(exist_ok=True)
             durable_json(job / 'plan-v33.json', plan)
@@ -308,7 +308,13 @@ class SlotExport:
                 else:
                     name = path.name.removesuffix('.partial')
                     require(name != path.name and name in scratch, '临时目录包含其他文件：' + str(path))
-        remove_owned_tree(stage, stage.parent, stage.name)
+        # Once verified, move the entire tree out of the retry path before deleting it.
+        # An interrupted deletion can then leave debris without blocking a retry.
+        retired = stage.with_name(f'{stage.name}-cleanup-{uuid.uuid4().hex}')
+        require(retired.resolve() == retired and not retired.exists(),
+                '清理目录已被占用：' + str(retired))
+        stage.rename(retired)
+        remove_owned_tree(retired, stage.parent, retired.name)
 
     def _remove_empty_stage(self, stage, owner):
         try:

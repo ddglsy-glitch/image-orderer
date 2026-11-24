@@ -96,7 +96,7 @@ class Preparation:
         return root, rows, len(paths) - len(photos), states
 
     def _merge_products(self, scans, active_session, catalog):
-        recorded, inferred = {}, {}
+        candidates = {}
         for root, rows, _, states in scans:
             if not rows:
                 continue
@@ -112,16 +112,16 @@ class Preparation:
                 if state is selected:
                     selected_paths = paths
             if root_products:
-                recorded.update((product.casefold(), product) for product in sorted(root_products))
+                candidates.update((product.casefold(), product) for product in sorted(root_products))
             else:
-                prepared = self.sessions.find_merge_products(root)
+                prepared = self.sessions.find_merge_products(root, rows)
                 if prepared is not None:
-                    recorded.update((product.casefold(), product) for product in prepared)
+                    candidates.update((product.casefold(), product) for product in prepared)
                 else:
                     product = infer_product(catalog, root.name)
                     if product:
-                        inferred[product.casefold()] = product
-        return sorted((recorded or inferred).values(), key=str.casefold)
+                        candidates[product.casefold()] = product
+        return sorted(candidates.values(), key=str.casefold)
 
     def prepare(self, mode, *, sources=None, root=None, output_root=None, suffix='-', session_id=None):
         require(mode in {'merge', 'suffix'}, '未知文件夹准备方式')
@@ -256,10 +256,14 @@ class Preparation:
         stage = parent / ('.building-' + plan['task_id'])
         require(not stage.exists() and not final.exists(), '本批合并输出已被占用')
         hints_before, published = self.sessions.hints(), False
+        merge_output_files = []
         stage.mkdir()
         try:
             for count, row in enumerate(plan['rows'], 1):
-                copy_verified(row['source'], stage / Path(row['destination']).name, row)
+                copied = stage / Path(row['destination']).name
+                copy_verified(row['source'], copied, row)
+                merge_output_files.append({'source_path': row['destination'], 'file_id': identity(copied),
+                                           'size': row['size'], 'sha256': row['sha256']})
                 task['progress'] = count
                 durable_json(self.task_dir(plan['task_id']) / 'task.json', task)
             self._verify(plan)
@@ -268,9 +272,11 @@ class Preparation:
             self.sessions.remember_colors(plan['rows'], plan['task_id'])
             candidates = merge_product_candidates(plan)
             state = self.sessions.open_root(final, merge_products=candidates,
-                                            merge_catalog_version=plan.get('merge_catalog_version'))
+                                            merge_catalog_version=plan.get('merge_catalog_version'),
+                                            merge_output_files=merge_output_files)
             task.update(status='merge-ready', session_id=state['session_id'], image_count=len(plan['rows']),
-                        merge_product=state['product'], merge_product_candidates=candidates)
+                        merge_product=state['product'], merge_product_candidates=candidates,
+                        merge_output_files=merge_output_files)
             durable_json(self.task_dir(plan['task_id']) / 'task.json', task)
         except Exception:
             durable_json(self.sessions.hints_file, hints_before)

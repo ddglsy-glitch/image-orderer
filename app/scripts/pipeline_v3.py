@@ -150,18 +150,39 @@ class Pipeline:
                 return task["task_id"]
         return None
 
+    def output_started_at(self, task):
+        started_at = task.get("started_at")
+        if isinstance(started_at, str) and started_at:
+            return started_at
+        if task.get("operation") == "export-only":
+            # Older slot exports stored preview time in the task. Their saved
+            # confirmation was written when execution was accepted.
+            path = self.task_path(task["task_id"]) / "input-order-v5.json"
+            try:
+                order = load_json(path)
+            except (OSError, ValueError):
+                pass
+            else:
+                if (isinstance(order, dict) and order.get("task_id") == task["session_id"]
+                        and order.get("operation") == "export-only"):
+                    exported_at = order.get("exported_at")
+                    if isinstance(exported_at, str) and exported_at:
+                        return exported_at
+        return task.get("created_at") or ""
+
     def session_batch_links(self, session_id):
         """Offer the newest failed output without ignoring a batch that still blocks edits."""
         pending = None
         latest_output = None
+        latest_start = ""
         for task in self.session_batches(session_id):
             if pending is None and batch_blocks_edits(task):
                 pending = task["task_id"]
             if task["status"] in {"packaged", "images-ready", "package-failed", "review-pack-failed"}:
-                # Reporting a stale worker can rewrite the journal. Use creation time,
-                # so this read cannot make an older failure supersede a newer result.
-                if latest_output is None or task.get("created_at", "") > latest_output.get("created_at", ""):
+                started = self.output_started_at(task)
+                if latest_output is None or started > latest_start:
                     latest_output = task
+                    latest_start = started
         retry = latest_output["task_id"] if latest_output and latest_output["status"] == "package-failed" else None
         return {"pending_job": pending, "retry_job": retry}
 
@@ -398,7 +419,7 @@ class Pipeline:
             self.sessions.verify(state)
             self.sessions.busy.add(state["session_id"])
             self.running_roots.add(path_key(state["root"]))
-            task.update(status="queued", stage="packaging", worker_pid=os.getpid())
+            task.update(status="queued", stage="packaging", worker_pid=os.getpid(), started_at=now())
             durable_json(job / "task.json", task)
             def run():
                 try:

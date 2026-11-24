@@ -170,7 +170,7 @@ class Pipeline(LegacyPipeline):
             plan = load_json(self.task_path(job_id) / "plan-v3.json")
             self.sessions.busy.add(state["session_id"])
             self.running_roots.add(path_key(state["root"]))
-            task.update(status="queued", stage="packaging", worker_pid=os.getpid())
+            task.update(status="queued", stage="packaging", worker_pid=os.getpid(), started_at=now())
             durable_json(self.task_path(job_id) / "task.json", task)
             def run():
                 try:
@@ -234,7 +234,8 @@ class Pipeline(LegacyPipeline):
             require(task["status"] not in {"running", "queued"}, "本批正在执行")
             current = self._inventory(task["images_dir"], set(task["allowed_asins"]))
             require(current == preview["files"], "成品在预览后发生变化，请重新检查并确认")
-            task.update(status="running", stage="reviewed-packaging", pack_preview_id=preview_id, worker_pid=os.getpid())
+            task.update(status="running", stage="reviewed-packaging", pack_preview_id=preview_id, worker_pid=os.getpid(),
+                        started_at=now())
             durable_json(self.task_path(task["task_id"]) / "task.json", task)
             def run():
                 written = []

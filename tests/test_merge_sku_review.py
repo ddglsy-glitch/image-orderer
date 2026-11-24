@@ -1,0 +1,169 @@
+"""Synthetic regressions for merge SKU conflicts and output provenance."""
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from zipfile import ZipFile
+
+from PIL import Image
+
+DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
+sys.path.insert(0, str(Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()))
+
+import catalog_data
+from image_zip import InputError, load_json
+from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
+from rename_files import durable_json
+from session_v3 import identity
+from session_v34 import Sessions
+
+
+class MergeSkuReviewTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix='image-orderer-merge-review-')
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name).resolve()
+        self.workspace = self.home / 'workspace'
+        self.output = self.home / 'out'
+        self.output.mkdir()
+        self.sessions = Sessions(self.workspace)
+        self.pipeline = Pipeline(self.sessions)
+        self.preparation = Preparation(self.sessions, self.pipeline)
+        report = self.home / 'catalog.tsv'
+        report.write_text('seller-sku\tasin1\n'
+                          'A1-Red-S\tB012345671\nB2-Red-S\tB012345672\n',
+                          encoding='utf-8')
+        catalog_data.update_catalog(report, self.workspace)
+
+    def source(self, folder, color):
+        path = self.home / folder / 'Red-1.png'
+        path.parent.mkdir()
+        self.write_image(path, color)
+        return path.parent
+
+    def write_image(self, path, color):
+        Image.new('RGB', (4, 3), (color, 55, 115)).save(path)
+
+    def choose(self, state, product):
+        return self.sessions.update(state['session_id'],
+            {'revision': state['revision'], 'layout': state['files'], 'product': product})
+
+    def preview(self, *sources, session=None):
+        return self.preparation.prepare('merge', sources=list(map(str, sources)),
+                                        output_root=str(self.output), session_id=session)
+
+    def merge(self, plan):
+        task = self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'merge-ready', task)
+        return task, self.sessions.load(task['session_id'])
+
+    def output_plan(self, state):
+        return self.pipeline.exports.prepare(state['session_id'], 'package', colors=['Red'], slots=['MAIN'],
+                                             output_root=self.output)
+
+    def test_draft_sku_does_not_hide_another_sources_inferred_sku(self):
+        first = self.source('A1照片', 25)
+        other = self.source('B2照片', 55)
+        draft = self.sessions.open_root(first)
+        plan = self.preview(first, other, session=draft['session_id'])
+        self.assertEqual(plan['merge_product_candidates'], ['A1', 'B2'])
+        self.assertEqual(plan['merge_product'], '')
+        _, state = self.merge(plan)
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.output_plan(state)
+
+        selected = self.choose(state, 'B2')
+        job = self.pipeline.start(self.output_plan(selected)['preview_id'], background=False)
+        self.assertEqual(job['status'], 'packaged', job)
+        with ZipFile(job['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B012345672.MAIN.png'])
+
+    def test_verified_draft_only_overrides_its_own_folder_inference(self):
+        first = self.source('A1照片', 25)
+        other = self.source('B2照片', 55)
+        draft = self.choose(self.sessions.open_root(first), 'B2')
+        plan = self.preview(first, other, session=draft['session_id'])
+        self.assertEqual(plan['merge_product_candidates'], ['B2'])
+        self.assertEqual(plan['merge_product'], 'B2')
+        self.assertEqual(self.merge(plan)[1]['product'], 'B2')
+
+    def merge_confirmed_b2(self):
+        first = self.source('A1照片', 25)
+        other = self.source('Unknown', 55)
+        draft = self.choose(self.sessions.open_root(first), 'B2')
+        return self.merge(self.preview(first, other, session=draft['session_id']))
+
+    def assert_sku_required(self, root):
+        reopened = self.sessions.open_root(root)
+        self.assertEqual(reopened['product'], '')
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.output_plan(reopened)
+        return reopened
+
+    def test_reopened_merge_compares_content_and_can_pick_a_new_sku(self):
+        _, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        self.assertEqual(self.sessions.open_root(root)['product'], 'B2')
+        path = root / 'Red-1.png'
+        self.write_image(path, 98)
+        reopened = self.assert_sku_required(root)
+        selected = self.choose(reopened, 'A1')
+        self.assertEqual(self.sessions.load(selected['session_id'])['product'], 'A1')
+        self.assertEqual({row['asin'] for row in self.output_plan(selected)['entries']}, {'B012345671'})
+
+    def test_byte_identical_replacement_still_requires_a_sku(self):
+        task, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        path = root / 'Red-1.png'
+        replacement = root / 'replacement.tmp'
+        contents = path.read_bytes()
+        original_id = identity(path)
+        replacement.write_bytes(contents)
+        replacement.replace(path)
+        self.assertNotEqual(identity(path), original_id)
+        self.assertEqual(path.read_bytes(), contents)
+        self.assertTrue(task['merge_output_files'])
+        self.assert_sku_required(root)
+
+    def test_added_or_missing_photos_prevent_automatic_sku_on_reopen(self):
+        _, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        added = root / 'Red-9.png'
+        self.write_image(added, 90)
+        with self.subTest(change='added'):
+            self.assert_sku_required(root)
+        added.unlink()
+        (root / 'Red-1-2.png').unlink()
+        with self.subTest(change='missing'):
+            self.assert_sku_required(root)
+
+    def test_legacy_merge_requires_original_draft_evidence(self):
+        task, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        record = self.preparation.task_dir(task['task_id']) / 'task.json'
+        legacy = load_json(record)
+        del legacy['merge_output_files']
+        durable_json(record, legacy)
+        self.assertEqual(self.sessions.open_root(root)['product'], 'B2')
+        self.sessions.file(state['session_id']).unlink()
+        self.assert_sku_required(root)
+
+    def test_legacy_conflicts_cannot_reuse_a_3_4_4_reduced_candidate_list(self):
+        first = self.source('A1照片', 25)
+        other = self.source('B2照片', 55)
+        draft = self.sessions.open_root(first)
+        task, state = self.merge(self.preview(first, other, session=draft['session_id']))
+        job = self.preparation.task_dir(task['task_id'])
+        legacy_task = load_json(job / 'task.json')
+        del legacy_task['merge_output_files']
+        durable_json(job / 'task.json', legacy_task)
+        legacy_plan = load_json(job / 'plan.json')
+        legacy_plan.update(version='3.4.4', merge_product='A1', merge_product_candidates=['A1'])
+        durable_json(job / 'plan.json', legacy_plan)
+        self.assert_sku_required(state['root'])
+
+
+if __name__ == '__main__':
+    unittest.main()
