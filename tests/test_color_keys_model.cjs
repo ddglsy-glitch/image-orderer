@@ -31,12 +31,13 @@ test('Python keys drive scope and a move inside the same color', () => {
   assert.equal(model.appendTarget(files, 1, 'Straße', scope).unchanged, true);
 });
 
-test('punctuation stays significant but cannot bypass a collision guard', () => {
+test('punctuation separates layout slots while retaining the shared mapping key', () => {
   model.registerColorKeys([
     ['Straße-Grün','strasse-grün','strassegrün'],
     ['STRASSE GRÜN','strassegrün','strassegrün'],
   ]);
   assert.equal(model.sameColor('Straße-Grün','STRASSE GRÜN'), false);
-  assert.throws(() => model.validate([image(1,'Straße-Grün',3), image(2,'STRASSE GRÜN',3)]),
-    /同色位置已被占用/);
+  const files = [image(1,'Straße-Grün',3), image(2,'STRASSE GRÜN',3)];
+  assert.equal(model.key(files[0].color), model.key(files[1].color));
+  assert.equal(model.validate(files), files);
 });

@@ -57,18 +57,25 @@ def infer_product(catalog, folder_name):
     return ""
 
 
-def infer_color(filename, colors):
+def infer_color_match(filename, colors):
     stem = Path(filename).stem
-    candidates = []
+    # Preserve punctuation in the color itself, while accepting the numeric
+    # suffixes already used for source photos (e.g. Khaki (3).1).
+    prefixes = [stem[:end] for end in range(1, len(stem) + 1)
+                if re.fullmatch(r"[\s\d_().（）\-]*", stem[end:])]
+    spellings = {catalog_data.color_spelling(prefix) for prefix in prefixes}
+    loose = {color_key(prefix) for prefix in prefixes}
+    labels = {}
     for color in colors:
-        # Only accept a complete color followed by numeric/punctuation suffixes.
-        # Handles Apricot1, Burgundy-1 (10), Navy (9） (1), Khaki (3).1.
-        for end in range(1, len(stem) + 1):
-            if color_key(stem[:end]) == color_key(color) and re.fullmatch(r"[\s\d_().（）\-]*", stem[end:]):
-                candidates.append(color)
-                break
-    keys = {color_key(c) for c in candidates}
-    return candidates[0] if len(keys) == 1 else None
+        labels.setdefault(catalog_data.color_spelling(color), color)
+    exact = [color for spelling, color in labels.items() if spelling in spellings]
+    if len(exact) == 1:
+        return exact[0], []
+    return None, exact or [color for color in labels.values() if color_key(color) in loose]
+
+
+def infer_color(filename, colors):
+    return infer_color_match(filename, colors)[0]
 
 
 def identity(path):
@@ -125,13 +132,32 @@ def scan_photo(path, root, known):
     after = path.stat()
     require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) ==
             (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns), "图片在读取期间变化：" + path.name)
-    return {"id": uuid.uuid4().hex, "source_path": str(path), "origin_relative": path.relative_to(root).as_posix(),
-            "file_id": [after.st_dev, after.st_ino], "size": after.st_size, "sha256": digest,
-            "color": infer_color(path.name, known), "position": None, "supported": validation["supported"],
-            "preview_error": validation["preview_error"]}
+    color, candidates = infer_color_match(path.name, known)
+    row = {"id": uuid.uuid4().hex, "source_path": str(path), "origin_relative": path.relative_to(root).as_posix(),
+           "file_id": [after.st_dev, after.st_ino], "size": after.st_size, "sha256": digest,
+           "color": color, "position": None, "supported": validation["supported"],
+           "preview_error": validation["preview_error"]}
+    if candidates:
+        row["color_candidates"] = candidates
+    return row
 
 
 class Sessions:
+    @staticmethod
+    def lock_root(root, *, required=True):
+        from root_journal import transaction
+        return transaction(root, required=required)
+
+    def lock_session(self, session_id, *, required=True):
+        # Read only the draft's routing information here. Mutation callers
+        # reread its state and revision once they own the root.
+        state = Sessions.load(self, session_id)
+        return self.lock_root(state['root'], required=required)
+
+    def require_recovered_sources(self, roots, *, excluding=None):
+        from task_journal import require_recovered_sources
+        require_recovered_sources(self.workspace, roots, excluding=excluding)
+
     def __init__(self, workspace):
         self.workspace = Path(workspace).resolve()
         self.directory = self.workspace / "sessions-v3"
@@ -150,10 +176,11 @@ class Sessions:
         return load_json(path)
 
     def persist(self, state):
-        path = self.file(state["session_id"])
-        path.parent.mkdir(parents=True, exist_ok=True)
-        state["updated_at"] = now()
-        durable_json(path, state)
+        with self.lock, self.lock_root(state['root']):
+            path = self.file(state["session_id"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            state["updated_at"] = now()
+            durable_json(path, state)
 
     def catalog(self, version=None):
         if version is None:
@@ -297,8 +324,8 @@ class Sessions:
     def import_product(self, state, data):
         return data.get("product") or state["product"]
 
-    def import_order(self, session_id, data):
-        with self.lock:
+    def import_order(self, session_id, data, *, preserve_scope=False):
+        with self.lock, self.lock_session(session_id):
             state = self.load(session_id)
             saved_id = data.get("task_id") if data.get("format_version") == 3 else None
             if saved_id and saved_id != session_id and self.file(saved_id).is_file():
@@ -355,7 +382,8 @@ class Sessions:
             payload = {**data.get("ui", {}), "revision": state["revision"], "layout": list(assignments.values()),
                        "catalog_version": version or state["catalog_version"], "product": self.import_product(state, data),
                        "confirm_product": False}
-            updated = self.update(session_id, payload)
+            updated = (self.update(session_id, payload, preserve_scope=True) if preserve_scope
+                       else self.update(session_id, payload))
             if version:
                 updated["catalog_version"] = version
                 self.persist(updated)

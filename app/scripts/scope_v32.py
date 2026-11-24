@@ -19,25 +19,25 @@ def normalize(value=None, state=None, *, nonempty=False):
     if value['mode'] == 'all':
         require(not colors, '全部颜色模式不应同时指定颜色')
         return copy.deepcopy(ALL)
-    keys = [color_key(c) for c in colors]
+    keys = [catalog_data.color_spelling(c) for c in colors]
     require(len(keys) == len(set(keys)), '处理颜色重复或标准化后有歧义')
     if state is not None:
         known = {}
         for color in [r.get('color') for r in state['files']] + state.get('extra_colors', []):
             if color:
-                known.setdefault(color_key(color), set()).add(color)
+                known.setdefault(catalog_data.color_spelling(color), color)
         resolved = []
-        for color in colors:
-            candidates = known.get(color_key(color), set())
-            require(len(candidates) == 1, '本任务找不到唯一颜色：' + color)
-            resolved.append(next(iter(candidates)))
+        for color, key in zip(colors, keys):
+            require(key in known, '本任务找不到唯一颜色：' + color)
+            resolved.append(known[key])
         colors = resolved
     require(not nonempty or colors, '请至少选择一个处理颜色')
     return {'mode': 'colors', 'colors': colors}
 
 
 def includes(scope, color):
-    return scope['mode'] == 'all' or bool(color) and color_key(color) in {color_key(c) for c in scope['colors']}
+    return (scope['mode'] == 'all' or bool(color)
+            and catalog_data.color_spelling(color) in {catalog_data.color_spelling(c) for c in scope['colors']})
 
 
 def check_layout(before, rows, scope):
@@ -78,6 +78,8 @@ def mapping_for_colors(rows, product, colors):
 
 
 def normalize_mapping(mapping, groups, scope):
+    require(len({color_key(group['label']) for group in groups}) == len(groups),
+            '所选颜色标准化后冲突，请先核对颜色，再生成图片或 ZIP')
     result = image_zip.normalize_mapping(mapping, groups)
     asins = {asin for values in result.values() for asin in values}
     other = '范围外颜色' if scope['mode'] == 'colors' else '本次未输出的颜色'

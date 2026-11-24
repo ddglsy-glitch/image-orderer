@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import threading
+import time
 import uuid
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,7 +20,8 @@ from image_zip import color_key, load_json, require, sha256
 from pipeline_v32 import copy_verified
 from preparation_v33 import remove_owned_tree
 from rename_files import durable_json, valid_name
-from session_v3 import check_file, now, path_key, position, slot
+from session_v3 import check_file, identity, now, path_key, position, slot
+from catalog_data import CATALOG_REQUIRED, color_spelling
 
 
 STAGE_OWNER = '.owner-v33.json'
@@ -30,17 +33,19 @@ class SlotExport:
         self.pipeline, self.sessions = pipeline, pipeline.sessions
 
     def selection(self, state, colors=None, slots=None):
-        known = {}
+        known, exact = {}, {}
         for row in state['files']:
             if row['color']:
                 known.setdefault(color_key(row['color']), set()).add(row['color'])
+                exact.setdefault(color_spelling(row['color']), set()).add(row['color'])
         requested = list(dict.fromkeys(row['color'] for row in state['files'] if row['color'])) if colors is None else colors
         require(isinstance(requested, list) and requested, '请选择至少一个有图片的颜色')
         chosen = []
         for color in requested:
-            require(isinstance(color, str) and color_key(color) in known and len(known[color_key(color)]) == 1,
-                    '找不到唯一的有图颜色：' + str(color))
-            label = next(iter(known[color_key(color)]))
+            require(isinstance(color, str), '找不到唯一的有图颜色：' + str(color))
+            candidates = exact.get(color_spelling(color)) or known.get(color_key(color), set())
+            require(len(candidates) == 1, '找不到唯一的有图颜色：' + color)
+            label = next(iter(candidates))
             require(label not in chosen, '所选颜色重复')
             chosen.append(label)
         values = ['MAIN'] if slots is None else slots
@@ -63,7 +68,7 @@ class SlotExport:
         return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def prepare(self, session_id, action='package', *, colors=None, slots=None, output_root=None,
-                mapping_override=None, mapping_path=None):
+                mapping_override=None, mapping_path=None, expected_mapping_sha256=None):
         require(action in {'images', 'package'}, '按位置生成只支持 ASIN 图片或 ZIP')
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, '任务正在执行')
@@ -79,11 +84,13 @@ class SlotExport:
             participating = list(dict.fromkeys(r['color'] for r in rows))
             scope = {'mode': 'colors', 'colors': participating}
             if mapping_override is None:
+                require(state['catalog_version'], CATALOG_REQUIRED)
                 mapping = scopes.mapping_for(self.sessions.catalog(state['catalog_version']), state['product'], scope, participating)
                 catalog_file = self.sessions.workspace / 'catalogs' / state['catalog_version'] / 'catalog.json'
             else:
                 require(mapping_path, '临时映射需要记录来源文件')
                 mapping, catalog_file = mapping_override, Path(mapping_path).resolve()
+            self.sessions.check_mapping_colors(state, mapping, participating, '商品报告' if mapping_override is None else '临时映射')
             normalized = scopes.normalize_mapping(mapping, [{'label': c, 'order': [r['id'] for r in rows if r['color'] == c]}
                                                             for c in participating], scope)
             entries, targets = [], set()
@@ -103,12 +110,15 @@ class SlotExport:
             job_id = 'v3-' + uuid.uuid4().hex[:24]
             delivery = output / (state['product'] + '_' + job_id)
             require(not delivery.exists(), '输出批次已存在')
+            mapping_sha256 = sha256(catalog_file)
+            if expected_mapping_sha256:
+                require(mapping_sha256 == expected_mapping_sha256, '读取期间临时映射已变化，请重新预览')
             plan = {'kind': 'slot-export', 'operation': 'export-only', 'tool_version': self.pipeline.version, 'preview_id': uuid.uuid4().hex,
                     'job_id': job_id, 'session_id': session_id, 'root': state['root'], 'revision': state['revision'],
                     'product': state['product'], 'catalog_version': state['catalog_version'], 'colors': chosen, 'slots': values,
                     'output_mode': 'images' if action == 'images' else 'zip', 'action': action, 'missing': missing,
                     'source_files': copy.deepcopy(rows), 'entries': entries, 'allowed_roots': [str(p) for p in allowed],
-                    'mapping': mapping, 'catalog_file': str(catalog_file), 'mapping_sha256': sha256(catalog_file),
+                    'mapping': mapping, 'catalog_file': str(catalog_file), 'mapping_sha256': mapping_sha256,
                     'output_root': str(output), 'delivery_root': str(delivery), 'created_at': now(),
                     'output_count': len(entries), 'asin_count': len({e['asin'] for e in entries}),
                     'signature': self.signature(state, chosen, values)}
@@ -119,6 +129,9 @@ class SlotExport:
         return state
 
     def validate_selection(self, state, plan, *, retry=False):
+        if retry:
+            self.sessions.check_retry_product(state, plan.get('created_at'),
+                                               selected_ids={row['id'] for row in plan['source_files']})
         candidate = self.retry_state(state, plan) if retry else state
         require(self.signature(candidate, plan['colors'], plan['slots']) == plan['signature'], '所选图片、位置或数据版本已变化，请重新预览')
 
@@ -149,10 +162,20 @@ class SlotExport:
                 and original['slots'] == data['slots'] and original['action'] == data['action']
                 and original['output_root'] == data['output_root'], '确认单与本机预览记录不一致，请重新预览')
         require(sha256(original['catalog_file']) == original['mapping_sha256'], '确认单使用的映射已变化')
+        older_preview = original.get('tool_version') != self.pipeline.version
+        if older_preview:
+            pinned = self.sessions.workspace / 'catalogs' / str(original['catalog_version']) / 'catalog.json'
+            require(Path(original['catalog_file']).resolve() == pinned.resolve(),
+                    '旧版确认单使用临时映射，请用当前版本重新预览并核对 ASIN')
         plan = self.prepare(data['task_id'], data['action'], colors=data['colors'], slots=data['slots'],
-                            output_root=output_root or original['output_root'], mapping_override=original['mapping'],
-                            mapping_path=original['catalog_file'])
+                            output_root=output_root or original['output_root'],
+                            mapping_override=None if older_preview else original['mapping'],
+                            mapping_path=original['catalog_file'], expected_mapping_sha256=original['mapping_sha256'])
         require(plan['signature'] == data['selection_signature'], '确认清单与当前所选图片不一致，请重新预览')
+        if older_preview:
+            expected = {(row['id'], row['target']) for row in original['entries']}
+            actual = {(row['id'], row['target']) for row in plan['entries']}
+            require(actual == expected, '旧版确认单的 ASIN 名称与当前校验结果不同，请重新预览并确认')
         return plan
 
     def start(self, preview_id, *, background=True):
@@ -210,7 +233,11 @@ class SlotExport:
         owner = {'job_id': plan['job_id'], 'signature': plan['signature']}
         published, stage_created = False, False
         try:
-            with self.sessions.lock:
+            with self.sessions.lock, self.sessions.lock_root(plan['root']), ExitStack() as leases:
+                root = Path(plan['root'])
+                for folder in {Path(entry['source']).parent for entry in plan['entries']}:
+                    if not folder.is_relative_to(root):
+                        leases.enter_context(self.sessions.lock_root(folder))
                 task.update(status='running', stage='exporting')
                 durable_json(job / 'task.json', task)
                 self.validate(plan, retry=retry)
@@ -247,8 +274,7 @@ class SlotExport:
                     task.update(packages=packages, zip_files=[str(final / p['name']) for p in packages],
                                 zip_output=str(final), status='packaged')
                 self.validate(plan, retry=retry)
-                require(not final.exists(), '已有输出与本批不一致，不能覆盖')
-                payload.rename(final)
+                self._publish(payload, final, owner=owner)
                 published = True
                 self._remove_empty_stage(stage, owner)
                 self._finish(plan, task)
@@ -287,6 +313,24 @@ class SlotExport:
     def _require_owner(stage, owner):
         marker = stage / STAGE_OWNER
         require(marker.is_file() and load_json(marker) == owner, '临时目录被其他文件占用，不能清理：' + str(stage))
+
+    def _publish(self, payload, final, *, owner=None):
+        directory_id = identity(payload)
+        for attempt in range(8):
+            require(payload.is_dir() and payload.resolve() == payload and identity(payload) == directory_id,
+                    '临时输出目录已变化，已保留：' + str(payload))
+            if owner is not None:
+                self._require_owner(payload.parent, owner)
+            require(not final.exists() and not final.is_symlink() and final.resolve() == final,
+                    '已有输出与本批不一致，不能覆盖')
+            try:
+                payload.rename(final)
+                return
+            except PermissionError as exc:
+                if os.name != 'nt' or getattr(exc, 'winerror', None) not in {5, 32} or attempt == 7:
+                    raise
+                # Windows can briefly deny directory rename while handles are being released.
+                time.sleep(.025 * (attempt + 1))
 
     def _discard_stage(self, plan, stage, owner):
         children = self._direct_children(stage)
@@ -356,8 +400,7 @@ class SlotExport:
             self._adopt_completed(plan, task, folder=stage)
         except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile) as exc:
             raise image_zip.InputError('无法确认临时目录属于本批，已保留：' + str(stage)) from exc
-        require(not final.exists(), '已有输出与本批不一致，不能覆盖')
-        stage.rename(final)
+        self._publish(stage, final)
         return True
 
     @staticmethod

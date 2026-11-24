@@ -72,7 +72,7 @@
 
 3.1 命名撤销记录 `name-undo-v31.json`，只恢复当前目录内原文件名；备用目录和现布局不回滚。`naming_undo_status: undone` 与成品状态分开，下载仍可用。旧3.0批次按旧撤销语义处理。
 
-报告选择先存 `report-previews-v31/`；确认后原子更新 catalog-current。快照记录 `cleaner_schema: 3`、source.selection（工作表与0起始列索引）。版本由原报告 SHA-256、清洗版本、工作表及列选择决定。问题和完整差异单独保存。父 ASIN 表头不能选为子 ASIN；全无可用映射不激活。
+报告选择先存 `report-previews-v31/`；确认后原子更新 catalog-current。快照记录 `cleaner_schema: 4`、source.selection（工作表与0起始列索引）。版本由原报告 SHA-256、清洗版本、工作表及列选择决定。问题和完整差异单独保存。父 ASIN 表头不能选为子 ASIN；全无可用映射不激活。
 
 ## 1.0 兼容格式（旧版）
 

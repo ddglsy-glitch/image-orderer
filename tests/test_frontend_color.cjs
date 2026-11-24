@@ -34,9 +34,8 @@ test('scope includes spelling aliases and keeps punctuation distinct', () => {
   assert.deepEqual(model.clear(files, 'GreyPurple', scope).map(f => f.position), [null, 2]);
 });
 
-test('conflicting mapping keys cannot occupy the same slot', () => {
-  assert.throws(
-    () => model.validate([image(1, 'Greypurple', 1), image(2, 'Grey-Purple', 1)]),
-    /同色位置已被占用/
-  );
+test('distinct color labels have independent slots even if the mapping keys coincide', () => {
+  const files = [image(1, 'Greypurple', 1), image(2, 'Grey-Purple', 1)];
+  assert.equal(model.validate(files), files);
+  assert.throws(() => model.validate([image(1, 'Greypurple', 1), image(2, 'Grey Purple', 1)]), /同色位置已被占用/);
 });

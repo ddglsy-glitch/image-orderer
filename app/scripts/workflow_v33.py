@@ -6,8 +6,10 @@ import json
 import sys
 from pathlib import Path
 
+import catalog_data
 import image_zip
 import workflow as legacy
+from scope_v32 import normalize as normalize_scope
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v33 import Pipeline
@@ -17,8 +19,9 @@ from session_v3 import path_key
 from session_v33 import Sessions
 
 
-def context(sessions, args):
-    order = load_json(args.order) if args.order else None
+def context(sessions, args, order=None):
+    if order is None and args.order:
+        order = load_json(args.order)
     operation = (order or {}).get("operation", "organize")
     default_action = "organize" if operation == "rename-only" else "package"
     action = "organize" if args.only_organize else args.action or (order or {}).get("action", default_action)
@@ -26,29 +29,58 @@ def context(sessions, args):
     targets = None
     if order:
         versions = {3, 4, 6} if getattr(sessions, "selected_file_orders", False) else {3, 4}
-        require(order.get("format_version") in versions and order.get("kind") == "confirmed", "需要受支持的确认清单，草稿须先预览确认")
+        require(order.get("format") == "glassbox-image-order" and order.get("format_version") in versions
+                and order.get("kind") == "confirmed", "需要受支持的确认清单，草稿须先预览确认")
         sid = order.get("task_id")
         alternate = getattr(args, "session", None)
-        if sid and sessions.file(sid).is_file():
-            require(not alternate or alternate == sid, "清单已有原任务，不能改用另一份草稿")
-            state = sessions.load(sid)
-            require(path_key(state["root"]) == path_key(order["source_root"]), "清单与任务目录不一致")
-            require(state["revision"] == order["revision"], "导出之后任务已有变化，请重新确认")
-        else:
-            require(order["format_version"] in {3, 4}, "找不到确认单指定的选图任务，请重新拖入所选文件")
-            require(alternate, "找不到清单原任务，请打开同一目录并运行 confirm-product，再用 --session 指定已确认的本地草稿")
-            state = sessions.load(alternate)
-            require(state.get("input_mode") != "selected-files"
-                    and path_key(state["root"]) == path_key(order["source_root"]), "补用草稿与清单原图目录或选图范围不一致")
-            sessions.require_replacement_product(state, order.get("product"))
-        old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
-        state = sessions.import_order(state["session_id"], {**order, "action": action})
+        with sessions.lock, sessions.lock_root(order["source_root"]):
+            existing = sid and sessions.file(sid).is_file()
+            if existing:
+                require(not alternate or alternate == sid, "清单已有原任务，不能改用另一份草稿")
+                state = sessions.load(sid)
+                require(path_key(state["root"]) == path_key(order["source_root"]), "清单与任务目录不一致")
+                require(state["revision"] == order["revision"], "导出之后任务已有变化，请重新确认")
+            else:
+                require(order["format_version"] in {3, 4}, "找不到确认单指定的选图任务，请重新拖入所选文件")
+                require(alternate, "找不到清单原任务，请打开同一目录并运行 confirm-product，再用 --session 指定已确认的本地草稿")
+                state = sessions.load(alternate)
+                require(state.get("input_mode") != "selected-files"
+                        and path_key(state["root"]) == path_key(order["source_root"]), "补用草稿与清单原图目录或选图范围不一致")
+                sessions.require_replacement_product(state, order.get("product"))
+            scope = normalize_scope(order.get("scope"))
+            unchanged = existing and all(order.get(key) == state.get(key) for key in ("files", "product", "catalog_version"))
+            if unchanged:
+                snapshot = sessions.export({**state, "scope": scope}, confirmed=True)
+                unchanged = all(order.get(key) == snapshot.get(key) for key in ("format_version", "input_mode"))
+            old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
+            if not unchanged:
+                state = sessions.import_order(state["session_id"], {**order, "action": action}, preserve_scope=True)
         ids = {path_key(row["source_path"]): row["id"] for row in state["files"]}
         targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
     else:
         require(args.session, "需要 --session 或 --order")
         state = sessions.load(args.session)
-    return state, action, operation, targets, (order or {}).get("output_root")
+    return state, action, operation, targets, (order or {}).get("output_root"), scope if order else None
+
+
+def temporary_mapping(sessions, state, path, requested):
+    if not path:
+        return None, None
+    mapping_hash = image_zip.sha256(path)
+    workbook = Path(path).suffix.lower() == ".xlsx"
+    if workbook or requested:
+        require(state["catalog_version"], catalog_data.CATALOG_REQUIRED)
+        current = sessions.check_product(state)
+        catalog = sessions.catalog(state["catalog_version"])
+        canonical = catalog_data.resolve_product(catalog, current)
+        chosen = catalog_data.resolve_product(catalog, requested.strip()) if requested else canonical
+        mapping_label = "临时 Excel 映射" if workbook else "临时 JSON 映射"
+        require(chosen == canonical, mapping_label + "的款号与当前草稿不同，请先确认草稿款号或更换映射")
+    if workbook:
+        contested = any(product != canonical and product.casefold() == canonical.casefold()
+                        for product in catalog['products'])
+        return image_zip.read_mapping(path, canonical, exact_product=contested), mapping_hash
+    return image_zip.read_mapping(path), mapping_hash
 
 
 def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
@@ -107,9 +139,11 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                         "按位置清单使用原确认的输出方式、映射、颜色和槽位，请重新预览以修改这些设置")
                 plan = pipeline.exports.from_manifest(load_json(args.order), output_root=args.output_root)
             else:
-                mapping = image_zip.read_mapping(args.mapping, args.sku or sessions.load(args.session)["product"]) if args.mapping else None
-                plan = pipeline.exports.prepare(args.session, args.action or "package", colors=args.color, slots=args.slot,
-                    output_root=args.output_root, mapping_override=mapping, mapping_path=args.mapping)
+                with sessions.lock, sessions.lock_session(args.session):
+                    mapping, mapping_hash = temporary_mapping(sessions, sessions.load(args.session), args.mapping, args.sku)
+                    plan = pipeline.exports.prepare(args.session, args.action or "package", colors=args.color, slots=args.slot,
+                        output_root=args.output_root, mapping_override=mapping, mapping_path=args.mapping,
+                        expected_mapping_sha256=mapping_hash)
             result = pipeline.start(plan["preview_id"], background=False) if args.command in {"slot-run", "run"} else plan
         elif args.command == "serve":
             if serve_function is None:
@@ -140,11 +174,20 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             require(not args.slot, "--slot 只用于 slot-preview 或 slot-run")
             require(not args.order or not (args.color or args.all_colors),
                     "确认清单使用原处理颜色，请重新预览以更改颜色范围")
-            state, action, operation, targets, output_root = context(sessions, args)
-            mapping = image_zip.read_mapping(args.mapping, args.sku or state["product"]) if args.mapping else None
-            plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
-                operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
-                scope={"mode":"colors","colors":args.color} if args.color is not None else {"mode":"all","colors":[]} if args.all_colors else None)
+            order = load_json(args.order) if args.order else None
+            require(order or args.session, "需要 --session 或 --order")
+            with sessions.lock:
+                lease = sessions.lock_root(order["source_root"]) if order else sessions.lock_session(args.session)
+                with lease:
+                    state, action, operation, targets, output_root, scope = context(sessions, args, order)
+                    if args.color is not None:
+                        scope = {"mode": "colors", "colors": args.color}
+                    elif args.all_colors:
+                        scope = {"mode": "all", "colors": []}
+                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku)
+                    plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
+                        operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
+                        expected_mapping_sha256=mapping_hash, scope=scope)
             result = pipeline.start(plan["preview_id"], background=False) if args.command == "run" else plan
         elif args.command == "retry":
             result = pipeline.retry_package(args.task, background=False)

@@ -12,12 +12,16 @@ from image_zip import load_json, require
 
 
 _held = threading.local()
+PENDING_RENAME_STATES = {'moving', 'needs-recovery', 'undoing'}
+COMPLETED_RENAME_STATES = {'applied', 'rolled-back', 'undone', 'names-undone'}
+ORIGINAL_FILE_JOURNALS = {'organize-record.json', 'name-undo-v31.json', 'rename-record.json'}
 
 
 def is_batch_task(path):
     path = Path(path)
-    return (path.name == 'task.json' and path.parent.parent.name == 'tasks'
-            and re.fullmatch(r'v3-[0-9a-f]{24}', path.parent.name) is not None)
+    prefix = {'tasks': 'v3', 'prep-tasks-v33': 'prep'}.get(path.parent.parent.name)
+    return (path.name == 'task.json' and prefix is not None
+            and re.fullmatch(prefix + r'-[0-9a-f]{24}', path.parent.name) is not None)
 
 
 @contextmanager
@@ -75,3 +79,33 @@ def compare_and_write(path, observed, replacement, save):
 def claim_transition(path, observed, replacement, save):
     changed, _ = compare_and_write(path, observed, replacement, save)
     require(changed, '本批状态已变化，请刷新后重试')
+
+
+def require_recovered_sources(workspace, roots, *, excluding=None):
+    """Protect the physical paths still needed by an interrupted rename."""
+    from root_journal import require_no_registered_renames
+
+    paths = {Path(root).resolve() for root in roots}
+    if not paths:
+        return
+    require_no_registered_renames(workspace, paths, excluding=excluding)
+    if workspace is None:
+        return
+    for pattern in ('tasks/*/organize-record.json', 'tasks/*/name-undo-v31.json',
+                    'tasks/*/rename-record.json', 'prep-tasks-v33/prep-*/rename-record.json'):
+        for path in Path(workspace).glob(pattern):
+            if path.parent.name == excluding:
+                continue
+            record = load_json(path)
+            if record.get('status') not in PENDING_RENAME_STATES:
+                continue
+            require(not rename_roots_overlap(paths, rename_record_roots(record)),
+                    f'原图目录有未完成的改名恢复，请先恢复批次 {path.parent.name}')
+
+
+def rename_record_roots(record):
+    return {Path(root).resolve() for root in record.get('allowed_roots') or [record['root']]}
+
+
+def rename_roots_overlap(roots, other_roots):
+    return any(root.is_relative_to(other) or other.is_relative_to(root) for root in roots for other in other_roots)

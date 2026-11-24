@@ -1,6 +1,11 @@
+from pathlib import Path
+
+import catalog_data
+import image_zip
+import scope_v32 as scopes
 from catalog_data import color_spelling
 from export_v33 import SlotExport
-from image_zip import load_json, require
+from image_zip import InputError, load_json, require, sha256
 from pipeline_v33 import Pipeline as PreviousPipeline
 from scope_v32 import includes, signature
 from session_v31 import content_signature as legacy_signature
@@ -11,6 +16,12 @@ COLOR_RETRY_VERSIONS = {'3.3.1', '3.4.0', '3.4.1'}
 
 
 class CompatibleSlotExport(SlotExport):
+    def validate(self, plan, *, retry=False):
+        state = super().validate(plan, retry=retry)
+        if retry:
+            self.pipeline.validate_previous_mapping(plan, state)
+        return state
+
     def retry_state(self, state, plan):
         if plan.get('tool_version') not in COLOR_RETRY_VERSIONS:
             return state
@@ -27,9 +38,14 @@ class CompatibleSlotExport(SlotExport):
 class Pipeline(PreviousPipeline):
     version = VERSION
     supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {
-        '3.4.2', '3.4.3', '3.4.4', '3.4.5', '3.4.6', '3.4.7', VERSION,
+        '3.4.2', '3.4.3', '3.4.4', '3.4.5', '3.4.6', '3.4.7', '3.4.8', VERSION,
     }
     slot_export_type = CompatibleSlotExport
+
+    def _older(self):
+        legacy = super()._older()
+        legacy.retry_mapping_guard = self.validate_previous_mapping
+        return legacy
 
     def session_batch_links(self, session_id):
         links = super().session_batch_links(session_id)
@@ -71,12 +87,57 @@ class Pipeline(PreviousPipeline):
     def start(self, preview_id, *, background=True):
         with self.guard, self.sessions.lock:
             plan = self.preview(preview_id)
-            if (plan.get('operation') != 'export-only' and plan['action'] != 'organize'
-                    and not (self.task_path(plan['job_id']) / 'task.json').exists()):
-                self.sessions.check_product(self.sessions.load(plan['session_id']))
+            if plan['action'] != 'organize' and not (self.task_path(plan['job_id']) / 'task.json').exists():
+                require(plan.get('tool_version') == self.version,
+                        '旧版本的输出预览尚未执行，请用当前版本重新预览并核对 ASIN')
+                if plan.get('operation') != 'export-only':
+                    self.sessions.check_product(self.sessions.load(plan['session_id']))
             return super().start(preview_id, background=background)
 
+    def validate_previous_mapping(self, plan, state):
+        if plan.get('tool_version') == self.version:
+            return
+        try:
+            slot_export = plan.get('operation') == 'export-only'
+            rows = plan['source_files'] if slot_export else [row for row in plan['summary'] if row.get('slot')]
+            colors = list(dict.fromkeys(row['color'] for row in rows))
+            require(colors, '批次没有可核对的颜色')
+            scope = {'mode': 'colors', 'colors': colors} if slot_export else plan.get('scope', scopes.ALL)
+            frozen = plan.get('before', state)
+            product = plan.get('product', frozen['product'])
+            version = plan.get('catalog_version', frozen['catalog_version'])
+            path = Path(plan['catalog_file']).resolve()
+            require(sha256(path) == plan['mapping_sha256'], '映射数据发生变化')
+            pinned = self.sessions.workspace / 'catalogs' / str(version) / 'catalog.json'
+            if path == pinned.resolve():
+                mapping = scopes.mapping_for(self.sessions.catalog(version), product, scope, colors)
+                source = '商品报告'
+            elif path.suffix.lower() == '.xlsx':
+                require(version, '未记录临时 Excel 所属报告')
+                catalog = self.sessions.catalog(version)
+                product = catalog_data.resolve_product(catalog, product)
+                contested = any(other != product and other.casefold() == product.casefold() for other in catalog['products'])
+                mapping = image_zip.read_mapping(path, product, exact_product=contested)
+                source = '临时映射'
+            else:
+                mapping = image_zip.read_mapping(path)
+                source = '临时映射'
+            self.sessions.check_mapping_colors({**frozen, 'product': product, 'catalog_version': version},
+                                               mapping, colors, source)
+            groups = [{'label': color, 'order': [row['id'] for row in rows if row['color'] == color]} for color in colors]
+            approved = scopes.normalize_mapping(plan['mapping'], groups, scope)
+            rechecked = scopes.normalize_mapping(mapping, groups, scope)
+            require({c: set(asins) for c, asins in approved.items()} == {c: set(asins) for c, asins in rechecked.items()},
+                    '原批次的 ASIN 与重新核对结果不同')
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise InputError(f'旧批次的 ASIN 映射无法核验（{exc}），请用当前版本重新预览；已整理的图片可按位置生成') from exc
+
+    def _package(self, plan, state, task):
+        self.validate_previous_mapping(plan, state)
+        return super()._package(plan, state, task)
+
     def retry_inputs(self, state, plan, task):
+        self._check_retry_product(state, plan, task)
         expected = task.get('export_signature')
         if task.get('version') not in COLOR_RETRY_VERSIONS:
             return state, expected

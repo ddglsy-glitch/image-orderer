@@ -17,7 +17,7 @@
     for(const f of files){
       if(ids.has(f.id))throw Error('同一图片重复出现');ids.add(f.id);
       if(f.position!==null){slot(f.position);if(!key(f.color)||!f.supported)throw Error('图片缺少颜色或无法放入槽位');
-        const k=key(f.color)+':'+f.position;if(occupied.has(k))throw Error('同色位置已被占用');occupied.add(k);}
+        const k=aliasKey(f.color)+':'+f.position;if(occupied.has(k))throw Error('同色位置已被占用');occupied.add(k);}
     }
     return files;
   }

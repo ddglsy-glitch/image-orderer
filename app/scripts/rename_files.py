@@ -11,14 +11,17 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from image_zip import PHOTO_EXT, JSON_IO_LOCK, InputError, color_key, load_json, require, safe_source, sha256, validate_order, write_json
-from task_journal import is_batch_task, transaction
+from task_journal import ORIGINAL_FILE_JOURNALS, is_batch_task, require_recovered_sources, transaction
+from root_journal import track_rename, transaction as source_transaction
 
 
 def durable_json(path, value):
     if is_batch_task(path):
         with transaction(path):
             return _durable_json(path, value)
-    return _durable_json(path, value)
+    _durable_json(path, value)
+    if path.name in ORIGINAL_FILE_JOURNALS:
+        track_rename(path, value)
 
 
 def _durable_json(path, value):
@@ -193,6 +196,14 @@ def rebind_order(manifest, mapping):
 
 
 def apply_plan(root, manifest, task, *, fault_after=None):
+    with source_transaction(root):
+        task = Path(task).resolve()
+        workspace = task.parent.parent if task.parent.name == 'tasks' else None
+        require_recovered_sources(workspace, [root], excluding=task.name)
+        return _apply_plan(root, manifest, task, fault_after=fault_after)
+
+
+def _apply_plan(root, manifest, task, *, fault_after=None):
     root, entries = check_plan(root, manifest)
     task = Path(task).resolve()
     require(not task.is_relative_to(root), "记录目录必须位于源图片目录之外")
@@ -229,10 +240,19 @@ def apply_plan(root, manifest, task, *, fault_after=None):
 
 def undo(record_path):
     record_path = Path(record_path).resolve()
+    root = Path(load_json(record_path)['root']).resolve()
+    with source_transaction(root):
+        return _undo(root, record_path)
+
+
+def _undo(root, record_path):
     record = load_json(record_path)
     require(record.get("format") == "glassbox-rename-record" and record.get("status") in {"applied", "moving", "needs-recovery", "undoing"},
             "该记录尚未执行、已撤销，或不是有效的改名记录")
-    root = Path(record["root"]).resolve()
+    require(Path(record['root']).resolve() == root, '改名记录的原图目录已变化')
+    if record['status'] == 'applied':
+        workspace = record_path.parents[2] if record_path.parent.parent.name == 'tasks' else None
+        require_recovered_sources(workspace, [root], excluding=record_path.parent.name)
     for row in record["entries"]:
         for value in (row["old"], row["new"], row.get("temporary")):
             if value:

@@ -1,0 +1,232 @@
+"""Check that ambiguous photo labels and one-off batch choices stay explicit."""
+import json
+import os
+from pathlib import Path
+from shutil import copyfile
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from PIL import Image
+
+DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+sys.path.insert(0, str(SCRIPTS))
+
+from catalog_v31 import Reports
+from image_zip import InputError, load_json, sha256
+from pipeline_v3 import transition
+from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
+from rename_files import durable_json
+from session_v3 import infer_color_match
+from session_v34 import Sessions
+from scope_v32 import ALL
+
+
+def colors(*labels):
+    return {'mode': 'colors', 'colors': list(labels)}
+
+
+class ColorScopeStabilityTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix='image-orderer-color-scope-')
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.workspace, self.root, self.output = self.base / 'workspace', self.base / 'ME1', self.base / 'output'
+        self.root.mkdir()
+        self.output.mkdir()
+        self.sessions = Sessions(self.workspace)
+        self.pipeline = Pipeline(self.sessions)
+
+    def draft(self, labels, filenames):
+        report = self.base / 'products.tsv'
+        report.write_text('seller-sku\tasin1\nME2-Black-S\tB999999999\n' + ''.join(
+            f'ME1-{label}-S\tB{i:09d}\n' for i, label in enumerate(labels, 1)), encoding='utf8')
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+        for i, filename in enumerate(filenames):
+            Image.new('RGB', (5, 4), (i, 100, 200)).save(self.root / filename)
+        return self.sessions.open_root(self.root)
+
+    def command(self, command, *args):
+        result = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+             command, '--workspace', str(self.workspace), *map(str, args)],
+            capture_output=True, text=True, encoding='utf8', check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def change_scope(self, state, scope):
+        return self.sessions.update(state['session_id'], {'revision': state['revision'], 'layout': state['files'], 'scope': scope})
+
+    def test_filename_keeps_punctuation_and_accepts_same_name_aliases(self):
+        self.assertEqual(infer_color_match('Blue-Green 3.jpg', ['BlueGreen', 'Blue-Green']), ('Blue-Green', []))
+        self.assertEqual(infer_color_match('ＢＬＵＥ Ｇｒｅｅｎ.1.jpg', ['BlueGreen', 'blue green']), ('BlueGreen', []))
+        self.assertEqual(infer_color_match('Blue.Green.jpg', ['BlueGreen']), (None, ['BlueGreen']))
+        self.assertEqual(infer_color_match('Navy (9） (1).png', ['Navy']), ('Navy', []))
+        self.assertEqual(infer_color_match('other.png', ['Red']), (None, []))
+        state = self.draft(['BlueGreen', 'Blue-Green'], ['BlueGreen 3.jpg', 'Blue-Green 3.jpg'])
+        self.assertEqual({row['color']: row['position'] for row in state['files']}, {'BlueGreen': 1, 'Blue-Green': 1})
+        batch = self.pipeline.prepare(state['session_id'], 'organize', scope=colors('blue-green'))
+        self.assertEqual(batch['handled_colors'], ['Blue-Green'])
+        self.assertEqual(batch['untouched_colors'], ['BlueGreen'])
+        self.assertEqual(self.pipeline.start(batch['preview_id'], background=False)['status'], 'organized')
+        self.assertTrue((self.root / 'BlueGreen 3.jpg').is_file())
+        self.assertTrue((self.root / 'Blue-Green-1.jpg').is_file())
+
+    def test_true_matches_require_confirmation_without_blocking_other_colors(self):
+        state = self.draft(['Red', 'Red-1', 'Blue'], ['Red-1.jpg', 'Blue.jpg', 'other.jpg'])
+        by_name = {Path(row['source_path']).name: row for row in state['files']}
+        uncertain = by_name['Red-1.jpg']
+        uid = uncertain['id']
+        self.assertIsNone(uncertain['color'])
+        self.assertIsNone(uncertain['position'])
+        self.assertEqual(set(uncertain['color_candidates']), {'Red', 'Red-1'})
+        self.assertNotIn('color_candidates', by_name['other.jpg'])
+        sid = state['session_id']
+        for action in ('organize', 'images', 'package'):
+            with self.subTest(action=action), self.assertRaisesRegex(InputError, '确认图片颜色：Red-1.jpg'):
+                self.pipeline.prepare(sid, action, output_root=self.output)
+        with self.assertRaisesRegex(InputError, '确认图片颜色：Red-1.jpg'):
+            self.pipeline.prepare(sid, 'organize', operation='rename-only', targets=[{'id': uid, 'name': 'chosen.jpg'}])
+        blue = self.pipeline.prepare(sid, 'organize', scope=colors('Blue'))
+        self.assertIn(uid, blue['untouched_ids'])
+        self.assertTrue(all((self.root / name).is_file() for name in by_name))
+        uncertain.update(color='Red-1', position=1)
+        state = self.sessions.update(sid, {'revision': state['revision'], 'layout': state['files']})
+        confirmed = self.pipeline.prepare(sid, 'organize')
+        self.assertIn(by_name['other.jpg']['id'], {row['id'] for row in confirmed['summary'] if row['extra']})
+        self.assertIn(uid, confirmed['processed_ids'])
+
+    def test_conflicting_saved_color_hints_cannot_turn_into_an_archive_extra(self):
+        state = self.draft(['Red', 'Blue'], ['Blue.jpg', 'decorated.jpg'])
+        extra = next(row for row in state['files'] if not row['color'])
+        hints = [{'destination': extra['source_path'], 'sha256': extra['sha256'], 'color': label}
+                 for label in ('Red', 'Blue')]
+        self.sessions.remember_colors(hints, 'synthetic-provenance')
+        reopened = self.sessions.open_root(self.root)
+        pending = next(row for row in reopened['files'] if not row['color'])
+        self.assertEqual(pending['color_candidates'], ['Red', 'Blue'])
+        with self.assertRaisesRegex(InputError, '确认图片颜色：decorated.jpg'):
+            self.pipeline.prepare(reopened['session_id'], 'organize')
+        self.assertTrue((self.root / 'decorated.jpg').is_file())
+
+    def test_cross_root_suffix_rollback_keeps_other_process_color_hints(self):
+        first = self.draft(['Red', 'Blue'], ['Red.png'])
+        second_root = self.base / 'ME1 other'
+        second_root.mkdir()
+        original = self.root / 'Red.png'
+        copyfile(original, second_root / original.name)
+        second = self.sessions.open_root(second_root)
+        second['files'][0]['color'] = 'Blue'
+        self.sessions.update(second['session_id'], {'revision': second['revision'], 'layout': second['files']})
+        destination_name, digest = 'Red-custom.png', sha256(original)
+        key = self.sessions.hint_key(destination_name, digest)
+        old_hint = {'colors': ['Black'], 'batches': ['legacy'], 'products': ['ME1']}
+        durable_json(self.sessions.hints_file, {key: old_hint})
+        prep = Preparation(self.sessions, self.pipeline)
+        first_plan = prep.prepare('suffix', root=self.root, session_id=first['session_id'], suffix='-custom')
+        second_plan = prep.prepare('suffix', root=second_root, session_id=second['session_id'], suffix='-custom')
+        remember = self.sessions.remember_colors
+
+        def fail_after_other_process_commits(rows, task_id):
+            remember(rows, task_id)
+            result = self.command('suffix-run', '--preview-id', second_plan['preview_id'])
+            self.assertEqual(result['status'], 'renamed')
+            raise OSError('synthetic failure after concurrent successful suffix')
+
+        with patch.object(self.sessions, 'remember_colors', side_effect=fail_after_other_process_commits):
+            result = prep.start(first_plan['preview_id'], background=False)
+        self.assertEqual(result['status'], 'prepare-failed')
+        self.assertIn('synthetic failure after concurrent successful suffix', result['error'])
+        self.assertTrue(original.is_file())
+        self.assertTrue((second_root / destination_name).is_file())
+        hint = self.sessions.color_hint(destination_name, digest)
+        self.assertEqual(hint['products'], ['ME1'])
+        self.assertEqual(set(hint['color_candidates']), {'Black', 'Blue'})
+
+    def test_suffix_keeps_unconfirmed_candidates_when_the_filename_no_longer_matches(self):
+        state = self.draft(['Red', 'Red-1', 'Blue'], ['Red-1.png', 'Blue.png'])
+        prep = Preparation(self.sessions, self.pipeline)
+        plan = prep.prepare('suffix', root=self.root, session_id=state['session_id'], suffix='-custom')
+        self.assertEqual(prep.start(plan['preview_id'], background=False)['status'], 'renamed')
+        state = self.sessions.open_root(self.root)
+        pending = next(row for row in state['files'] if not row['color'])
+        self.assertEqual(Path(pending['source_path']).name, 'Red-1-custom.png')
+        self.assertEqual(set(pending['color_candidates']), {'Red', 'Red-1'})
+        with self.assertRaisesRegex(InputError, '确认图片颜色：Red-1-custom.png'):
+            self.pipeline.prepare(state['session_id'], 'organize')
+
+    def test_legacy_approved_scope_runs_exactly_and_undo_keeps_draft_scope(self):
+        state = self.draft(['Red', 'Blue'], ['Red.jpg', 'Blue.jpg'])
+        sid = state['session_id']
+        draft_scope, batch_scope = colors('Red'), colors('Blue')
+        state = self.change_scope(state, draft_scope)
+        original_red = (self.root / 'Red.jpg').read_bytes()
+        plan = self.command('preview', '--session', sid, '--color', 'Blue', '--output-root', self.output)
+        self.assertEqual(plan['before']['scope'], draft_scope)
+        self.assertEqual(plan['scope'], batch_scope)
+        # An earlier release stored the batch scope in both fields.
+        plan['before']['scope'] = batch_scope
+        durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
+        result = self.command('run', '--preview-id', plan['preview_id'])
+        self.assertEqual(result['status'], 'packaged')
+        self.assertEqual(result['scope'], batch_scope)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000002.MAIN.jpg'])
+        self.assertEqual((self.root / 'Red.jpg').read_bytes(), original_red)
+        job = self.pipeline.task_path(result['task_id'])
+        self.assertEqual(load_json(job / 'plan-v3.json')['before']['scope'], draft_scope)
+        for name in ('input-order-v3.json', 'order-after-organize-v3.json'):
+            with self.subTest(manifest=name):
+                manifest = load_json(job / name)
+                self.assertEqual(manifest['scope'], batch_scope)
+                self.assertEqual([group['label'] for group in manifest['groups']], ['Blue'])
+        updated = self.sessions.load(sid)
+        self.assertEqual(updated['scope'], draft_scope)
+        self.change_scope(updated, ALL)
+        undone = self.command('undo', '--task', result['task_id'])
+        self.assertEqual(undone['scope'], ALL)
+        self.assertEqual(self.pipeline.task(result['task_id'])['naming_undo_status'], 'undone')
+        self.assertEqual(self.sessions.load(sid)['scope'], ALL)
+        self.assertTrue((self.root / 'Blue.jpg').is_file())
+
+    def test_failed_naming_rolls_back_under_the_draft_scope(self):
+        state = self.draft(['Red', 'Blue'], ['Red.jpg', 'Blue.jpg'])
+        state = self.change_scope(state, colors('Red'))
+        sid = state['session_id']
+        plan = self.pipeline.prepare(sid, 'organize', scope=colors('Blue'))
+
+        def fail_after_first_move(record, path, destination, **kwargs):
+            if destination == 'new':
+                kwargs['fault_after'] = 1
+            return transition(record, path, destination, **kwargs)
+
+        with patch('pipeline_v3.transition', side_effect=fail_after_first_move):
+            result = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual((result['status'], result['recovery_status']), ('organize-failed', 'rolled-back'))
+        self.assertEqual(self.sessions.load(sid)['scope'], colors('Red'))
+        self.assertEqual({path.name for path in self.root.glob('*.jpg')}, {'Blue.jpg', 'Red.jpg'})
+
+    def test_confirmed_order_scope_is_applied_to_one_run(self):
+        state = self.draft(['Red', 'Blue'], ['Red.jpg', 'Blue.jpg'])
+        state = self.change_scope(state, colors('Red'))
+        sid = state['session_id']
+        order = self.sessions.export({**state, 'scope': colors('Blue')}, confirmed=True)
+        path = self.base / 'confirmed.json'
+        durable_json(path, {**order, 'action': 'organize'})
+        result = self.command('run', '--order', path)
+        self.assertEqual(result['status'], 'organized')
+        self.assertEqual(result['scope'], colors('Blue'))
+        self.assertEqual(self.sessions.load(sid)['scope'], colors('Red'))
+        self.assertTrue((self.root / 'Blue-1.jpg').is_file())
+        self.assertTrue((self.root / 'Red.jpg').is_file())
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -45,6 +45,9 @@ render = function() {
   const navigationLocked = (S.working && !canLeaveFailedSync()) || nativeDrop.busy;
   $('end-session').disabled = navigationLocked;
   for (const button of $('recent').querySelectorAll('button')) button.disabled = navigationLocked;
+  const recovery = $('drop-recovery-warning');
+  recovery.textContent = S.session?.drop_recovery_warning || '';
+  recovery.hidden = !recovery.textContent;
   if (S.session) {
     $('folder-title').textContent = S.session.product || fileName(S.session.root);
     $('root-path').textContent = S.session.root;
@@ -246,7 +249,9 @@ renderResult = function() {
     primary.push(button('undo',job.naming_undo_status === 'needs-recovery' ? '继续撤销本批命名' : '恢复中断操作'));
   if (retryKnown && !running && job.recovery_status !== 'needs-recovery' && S.session?.retry_job && S.session.retry_job !== job.task_id)
     primary.push(button('retry-output','重试上一次失败输出'));
-  const links = zips.map((p,i) => `<a href="/api/download/${esc(job.task_id)}/${i}">${esc(fileName(p))}</a>`);
+  const version = outputVersion(job);
+  const query = version ? '?version=' + encodeURIComponent(version) : '';
+  const links = zips.map((p,i) => `<a href="/api/download/${esc(job.task_id)}/${i}${esc(query)}">${esc(fileName(p))}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
   if (job.operation !== 'export-only' && ['organized','packaged','images-ready','package-failed'].includes(status)
       && job.naming_undo_status !== 'undone' && job.recovery_status !== 'needs-recovery') links.push(button('undo','撤销本批命名'));
@@ -302,7 +307,7 @@ document.addEventListener('drop', event => {
   if (!mayReceiveDrop()) return;
   try {
     const bridge = window.chrome?.webview;
-    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.8 启动入口直接拖入，或点击“选择图片目录”。');
+    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.9 启动入口直接拖入，或点击“选择图片目录”。');
     const files = [...event.dataTransfer.files];
     if (!files.length) throw Error('没有读到可用的本地文件或文件夹，请从资源管理器重新拖入。');
     bridge.postMessageWithAdditionalObjects({kind:'glassbox-drop'},files);
@@ -355,6 +360,11 @@ function describeDrop(plan) {
   $('drop-summary').textContent = resume
     ? `${fileName(plan.root)}\n上次排图 ${prettyTime(plan.recent?.updated_at)}`
     : `新增 ${plan.added_count} 张 · 其中 ${plan.copy_count} 张从外部复制 · ${plan.collision_count} 张避让重名\n复制位置 ${plan.copy_to}`;
+  if (plan.product_conflicts?.length) {
+    const sources = plan.product_conflicts.map(row => `${fileName(row.source)}（${row.product}）`);
+    $('drop-summary').textContent += '\n补图来源款号有冲突：' + sources.join('、') +
+      '。出包前请核对图片并确认目标款号。';
+  }
   const changes = plan.conflicts || [];
   $('drop-conflicts').replaceChildren();
   if (changes.length) {

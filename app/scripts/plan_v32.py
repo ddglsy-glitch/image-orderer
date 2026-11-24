@@ -3,8 +3,10 @@ from __future__ import annotations
 import copy
 import uuid
 from pathlib import Path
+from catalog_data import CATALOG_REQUIRED
 
 import archive_stage
+from catalog_data import color_spelling
 import image_zip
 from image_zip import require, sha256, color_key
 from rename_files import durable_json, valid_name
@@ -13,14 +15,21 @@ from pipeline_v3 import in_scope
 import scope_v32 as scopes
 
 
+def require_color_confirmation(row):
+    candidates = row.get('color_candidates')
+    require(row['color'] or not candidates,
+            f"请先确认图片颜色：{Path(row['source_path']).name}（{' / '.join(candidates or [])}）")
+
+
 def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
-            operation='organize', targets=None, mapping_override=None, mapping_path=None):
+            operation='organize', targets=None, mapping_override=None, mapping_path=None, expected_mapping_sha256=None):
     require(action in {'organize','package','images'} and operation in {'organize','rename-only'},'未知执行方式')
     require(operation!='rename-only' or action=='organize','高级替换仅负责改名')
     sessions = pipeline.sessions
     with sessions.lock:
         require(session_id not in sessions.busy,'任务正在执行')
         state = sessions.load(session_id)
+        sessions.require_recovered_sources(sessions.allowed(state))
         sessions.verify(state)
         scope = scopes.normalize(scope if scope is not None else state['scope'],state,nonempty=True)
         rows = [r for r in state['files'] if scopes.includes(scope,r['color'])]
@@ -40,13 +49,16 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         desired = {}
         selected = [r for r in rows if r['position'] is not None]
         if operation=='organize':
+            for row in rows:
+                require_color_confirmation(row)
             require(selected,'请至少选一张本次范围内的图片放入槽位')
             positions = set()
             for row in selected:
                 n,color = row['position'],row['color']
                 slot(n);valid_name(color)
-                require((color_key(color),n) not in positions,'同色同位置有多张图片')
-                positions.add((color_key(color),n))
+                key = color_spelling(color), n
+                require(key not in positions,'同色同位置有多张图片')
+                positions.add(key)
                 desired[row['id']] = str(root / Path(row['origin_relative']).parent / f"{color}-{n}{Path(row['source_path']).suffix}")
             for row in rows:
                 if row['id'] in desired:continue
@@ -58,6 +70,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             for target in targets:
                 uid,name=target.get('id'),target.get('name')
                 require(uid in by_id and uid not in seen,'高级替换包含重复、未知或范围外图片')
+                require_color_confirmation(by_id[uid])
                 seen.add(uid);valid_name(name)
                 current = Path(by_id[uid]['source_path'])
                 require(Path(name).suffix==current.suffix,'高级替换必须保留扩展名')
@@ -87,11 +100,14 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(len({color_key(c) for c in colors}) == len(colors),
                     '所选颜色标准化后冲突，请先核对颜色，再生成图片或 ZIP')
             if mapping_override is None:
+                require(state['catalog_version'], CATALOG_REQUIRED)
                 mapping=scopes.mapping_for(sessions.catalog(state['catalog_version']),state['product'],scope,colors)
                 catalog_file=str(sessions.workspace/'catalogs'/state['catalog_version']/'catalog.json')
             else:
                 require(mapping_path,'临时映射需要记录其来源文件')
                 mapping=mapping_override;catalog_file=str(Path(mapping_path).resolve())
+            if hasattr(sessions, 'check_mapping_colors'):
+                sessions.check_mapping_colors(state, mapping, colors, '商品报告' if mapping_override is None else '临时映射')
             groups=[{'label':c,'order':[r['id'] for r in selected if r['color']==c]} for c in colors]
             normalized=scopes.normalize_mapping(mapping,groups,scope)
             asin_by_color = {label: normalized[color_key(label)] for label in colors}
@@ -103,13 +119,16 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             else:
                 image_zip.split_entries(estimates)
             output_count=len(estimates)
-        before=copy.deepcopy(state);before['scope']=scope
+        mapping_sha256=sha256(catalog_file) if catalog_file else None
+        if expected_mapping_sha256 and catalog_file:
+            require(mapping_sha256 == expected_mapping_sha256, '读取期间临时映射已变化，请重新预览')
+        before=copy.deepcopy(state)
         plan={'tool_version':pipeline.version,'preview_id':uuid.uuid4().hex,'job_id':job_id,'session_id':session_id,
               'revision':state['revision'],'action':'organize' if action=='organize' else 'package',
               'output_mode':'images' if action=='images' else 'zip','operation':operation,'root':state['root'],
               'archive_root':str(archive),'allowed_roots':allowed,'created_at':now(),'entries':entries,
               'desired':desired,'summary':summary,'mapping':mapping,'catalog_file':catalog_file,
-              'mapping_sha256':sha256(catalog_file) if catalog_file else None,'output_count':output_count,
+              'mapping_sha256':mapping_sha256,'output_count':output_count,
               'asin_count':asin_count,'asin_by_color':asin_by_color,'before':before,'scope':scope,'processed_ids':[r['id'] for r in rows],
               'untouched_ids':[r['id'] for r in state['files'] if not scopes.includes(scope,r['color'])],
               'handled_colors':list(dict.fromkeys(r['color'] for r in rows)),

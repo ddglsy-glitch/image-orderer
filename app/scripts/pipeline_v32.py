@@ -9,6 +9,7 @@ import shutil
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import archive_stage
@@ -25,14 +26,19 @@ from session_v3 import path_key, now
 from scope_v32 import signature as content_signature
 
 
-def copy_verified(source, destination, expected):
+def copy_verified(source, destination, expected, *, record_temporary=None):
     destination = Path(destination)
-    require(not destination.exists(), "输出名称已存在：" + destination.name)
+    require(not destination.exists() and not destination.is_symlink(), "输出名称已存在：" + destination.name)
     temporary = destination.with_name(destination.name + ".partial")
-    require(not temporary.exists(), "输出临时名称已存在")
+    require(not temporary.exists() and not temporary.is_symlink(), "输出临时名称已存在")
+    owned = None
     try:
         digest, size = hashlib.sha256(), 0
         with Path(source).open("rb") as src, temporary.open("xb") as out:
+            stat = os.fstat(out.fileno())
+            owned = stat.st_dev, stat.st_ino
+            if record_temporary is not None:
+                record_temporary(temporary, owned)
             while chunk := src.read(1024 * 1024):
                 digest.update(chunk)
                 size += len(chunk)
@@ -41,9 +47,19 @@ def copy_verified(source, destination, expected):
             os.fsync(out.fileno())
         require(digest.hexdigest() == expected["sha256"] and size == expected["size"], "复制期间图片发生变化")
         require(sha256(temporary) == expected["sha256"], "成品内容校验失败")
+        stat = temporary.lstat()
+        require((stat.st_dev, stat.st_ino) == owned and not temporary.is_symlink(), "输出临时文件已被替换")
+        require(not destination.exists() and not destination.is_symlink(), "输出名称已存在：" + destination.name)
         temporary.rename(destination)
     finally:
-        temporary.unlink(missing_ok=True)
+        if owned is not None:
+            try:
+                stat = temporary.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (stat.st_dev, stat.st_ino) == owned:
+                    temporary.unlink(missing_ok=True)
 
 
 def batch_delivery(task):
@@ -160,10 +176,13 @@ class Pipeline(LegacyPipeline):
             state = self.sessions.load(plan['session_id'])
             require(state['revision']==plan['revision'],'预览之后布局已变更，请重新预览')
             require(state['session_id'] not in self.sessions.busy and path_key(state['root']) not in self.running_roots,'这个图片目录已有任务正在执行')
+            self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
             self.sessions.verify(state)
             if plan.get('catalog_file'):
                 require(sha256(plan['catalog_file'])==plan['mapping_sha256'],'映射文件在预览后已变化，请重新预览')
-            confirmed = self.sessions.export(plan['before'],confirmed=True)
+            # Older previews embedded the approved batch scope in the draft.
+            plan = {**plan, 'before': {**plan['before'], 'scope': state['scope']}}
+            confirmed = self._export_confirmed_order(plan['before'], plan)
             job.mkdir(exist_ok=True)
             processed = set(plan['processed_ids'])
             handled = [row for row in plan['before']['files'] if row['id'] in processed]
@@ -234,6 +253,7 @@ class Pipeline(LegacyPipeline):
                 try:
                     for entry in common["entries"]:
                         copy_verified(Path(common["root"]) / entry["source"], staging / entry["target"], entry)
+                    self._check_retry_product(state, plan, task)
                     staging.rename(final)
                 except Exception:
                     require(staging.resolve().parent == delivery.resolve() and staging.name.startswith(".building-"), "临时输出目录越界")
@@ -268,6 +288,7 @@ class Pipeline(LegacyPipeline):
                     packages = verify_legacy_output(delivery, job, state['product'], common['entries'])
             if packages is None:
                 packages = stage.build()
+                self._check_retry_product(state, plan, task)
                 if existing and delivery.exists():
                     newer = verify_legacy_output(delivery, job, state['product'], common['entries'])
                     if newer is None:
@@ -475,7 +496,12 @@ class Pipeline(LegacyPipeline):
             self.running_roots.add(path_key(state["root"]))
             def run():
                 try:
-                    self._package(plan, state, task)
+                    with self.sessions.lock, self.sessions.lock_root(plan['root']), ExitStack() as leases:
+                        current, expected = self.retry_inputs(self.sessions.load(task['session_id']), plan, task)
+                        for archive in current['archive_roots']:
+                            leases.enter_context(self.sessions.lock_root(archive))
+                        require(content_signature(current, plan['scope']) == expected, '图片位置、命名或映射已变化，请重新预览')
+                        self._package(plan, current, task)
                 except Exception as exc:
                     task.update(status="package-failed", error=str(exc))
                     durable_json(self.task_path(job_id) / "task.json", task)
@@ -542,13 +568,24 @@ class Pipeline(LegacyPipeline):
             folder = self._reviewed_destination(task, preview_id)
             preview, stage = self._reviewed_stage(task, preview_id)
             packages = self._verified_published_zip(folder, stage)
-        except (OSError, ValueError, KeyError, TypeError):
-            task.update(status='review-pack-failed', stage='done', error='上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留')
+            receipt = self.task_path(task['task_id']) / ('pack-' + preview_id + '.json')
+            with task_journal.transaction(receipt):
+                recorded = load_json(receipt) if receipt.is_file() else None
+                if task.get('pack_receipt_version') == 2:
+                    require(isinstance(recorded, dict) and bool(recorded.get('packages')),
+                            '找不到本次 ZIP 的原交付回执，不能重新登记成果')
+                if recorded:
+                    require({key: value for key, value in recorded.items() if key != 'packages'} == preview,
+                            '本次 ZIP 回执与确认预览不同')
+                if recorded and 'packages' in recorded:
+                    require(recorded['packages'] == packages, '已发布 ZIP 的摘要与原交付回执不同')
+                else:
+                    durable_json(receipt, dict(preview, packages=packages))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            task.update(status='review-pack-failed', stage='done',
+                        error='上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留：' + str(exc))
             return
-        receipt = self.task_path(task['task_id']) / ('pack-' + preview_id + '.json')
-        if not receipt.is_file():
-            durable_json(receipt, preview)
-        self._finish_reviewed_output(task, preview, folder, [package['name'] for package in packages])
+        self._finish_reviewed_output(task, preview, folder, packages)
         return stage
 
     def _reviewed_stage(self, task, preview_id):
@@ -567,8 +604,9 @@ class Pipeline(LegacyPipeline):
                                                   list(preview['files'].values()), source)
 
     @staticmethod
-    def _finish_reviewed_output(task, preview, folder, names):
-        task.update(status='packaged', stage='done', zip_output=str(folder), zip_files=[str(folder / name) for name in names],
+    def _finish_reviewed_output(task, preview, folder, packages):
+        task.update(status='packaged', stage='done', zip_output=str(folder),
+                    zip_files=[str(folder / package['name']) for package in packages], packages=packages,
                     image_count=len(preview['files']))
         task.pop('error', None)
 
@@ -598,8 +636,8 @@ class Pipeline(LegacyPipeline):
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     task['warning'] = '此前打包暂存未能核验，已保留：' + str(exc)
             _, stage = self._reviewed_stage(task, preview_id)
-            task.update(status="running", stage="reviewed-packaging", pack_preview_id=preview_id, worker_pid=os.getpid(),
-                        started_at=now())
+            task.update(status="running", stage="reviewed-packaging", pack_preview_id=preview_id,
+                        pack_receipt_version=2, worker_pid=os.getpid(), started_at=now())
             journal = self.task_path(task['task_id']) / 'task.json'
             task_journal.claim_transition(journal, observed, task, durable_json)
             def run():
@@ -609,9 +647,9 @@ class Pipeline(LegacyPipeline):
                     require(self._reviewed_images(task) == images and self._inventory(images, set(task['allowed_asins'])) == current,
                             '打包期间成品图片变化，请重新检查')
                     require(self._reviewed_destination(task, preview_id) == folder, '本次 ZIP 输出目录已变化')
-                    durable_json(self.task_path(task['task_id']) / ('pack-' + preview_id + '.json'), preview)
+                    durable_json(self.task_path(task['task_id']) / ('pack-' + preview_id + '.json'), dict(preview, packages=packages))
                     stage.publish(folder)
-                    self._finish_reviewed_output(task, preview, folder, [package['name'] for package in packages])
+                    self._finish_reviewed_output(task, preview, folder, packages)
                     self._schedule_zip_cleanup(task, stage)
                 except Exception as exc:
                     task.update(status="review-pack-failed", stage="done", error=str(exc))
@@ -637,35 +675,48 @@ class Pipeline(LegacyPipeline):
 
     def undo(self, job_id):
         """Best-effort filename undo; never move archives or remove outputs."""
-        with self.guard, self.sessions.lock:
+        with self.guard, self.sessions.lock, ExitStack() as leases:
             task = self.task(job_id)
-            if task.get("version") not in self.supported_versions:
-                return self._older().undo(job_id)
-            require(task["status"] not in {"running", "queued"}, "本批正在执行")
-            require(not undo_work_running(task), '本批正在恢复命名')
-            state = self.sessions.load(task["session_id"])
-            require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "目录正在执行")
-            job = self.task_path(job_id)
-            record = load_json(job / "organize-record.json")
-            if task.get('naming_undo_status') == 'needs-recovery':
-                return self._apply_naming_undo(task, state, record, load_json(job / 'name-undo-v31.json'), resume=True)
-            if record["status"] in {"moving", "needs-recovery"}:
-                return self._recover_scoped(task, state, record)
-            require(record["status"] == "applied" and task.get("naming_undo_status") != "undone", "本批命名未执行或已撤销")
-            require(state["last_job"] == job_id, "请先处理较新的命名批次")
-            self.sessions.verify(state)
-            by_id = {row["id"]: row for row in state["files"]}
-            entries = []
-            for item in record["entries"]:
-                row = by_id[item["id"]]
-                current = Path(row["source_path"])
-                target = current.with_name(Path(item["old"]).name)
-                if str(current) != str(target):
-                    entries.append({"id": row["id"], "old": str(current), "new": str(target), "temporary": None,
-                                    **{k: row[k] for k in ("sha256", "size", "file_id")}})
-            undo_record = {'entries': entries, 'allowed_roots': [str(p) for p in self.sessions.allowed(state)],
-                           'status': 'prepared', 'job_id': job_id, 'session_id': state['session_id']}
-            return self._apply_naming_undo(task, state, record, undo_record)
+            leases.enter_context(self.sessions.lock_session(task['session_id']))
+            state = self.sessions.load(task['session_id'])
+            for root in state['archive_roots']:
+                leases.enter_context(self.sessions.lock_root(root))
+            record = self.task_path(job_id) / 'organize-record.json'
+            if record.is_file():
+                for root in load_json(record)['allowed_roots']:
+                    leases.enter_context(self.sessions.lock_root(root))
+            return self._undo_with_lock(job_id)
+
+    def _undo_with_lock(self, job_id):
+        task = self.task(job_id)
+        if task.get("version") not in self.supported_versions:
+            return self._older().undo(job_id)
+        require(task["status"] not in {"running", "queued"}, "本批正在执行")
+        require(not undo_work_running(task), '本批正在恢复命名')
+        state = self.sessions.load(task["session_id"])
+        require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "目录正在执行")
+        job = self.task_path(job_id)
+        record = load_json(job / "organize-record.json")
+        if task.get('naming_undo_status') == 'needs-recovery':
+            return self._apply_naming_undo(task, state, record, load_json(job / 'name-undo-v31.json'), resume=True)
+        if record["status"] in {"moving", "needs-recovery"}:
+            return self._recover_scoped(task, state, record)
+        require(record["status"] == "applied" and task.get("naming_undo_status") != "undone", "本批命名未执行或已撤销")
+        require(state["last_job"] == job_id, "请先处理较新的命名批次")
+        self.sessions.require_recovered_sources(self.sessions.allowed(state), excluding=job_id)
+        self.sessions.verify(state)
+        by_id = {row["id"]: row for row in state["files"]}
+        entries = []
+        for item in record["entries"]:
+            row = by_id[item["id"]]
+            current = Path(row["source_path"])
+            target = current.with_name(Path(item["old"]).name)
+            if str(current) != str(target):
+                entries.append({"id": row["id"], "old": str(current), "new": str(target), "temporary": None,
+                                **{k: row[k] for k in ("sha256", "size", "file_id")}})
+        undo_record = {'entries': entries, 'allowed_roots': [str(p) for p in self.sessions.allowed(state)],
+                       'status': 'prepared', 'job_id': job_id, 'session_id': state['session_id']}
+        return self._apply_naming_undo(task, state, record, undo_record)
 
     def _apply_naming_undo(self, task, state, record, undo_record, *, resume=False):
         job_id = task['task_id']

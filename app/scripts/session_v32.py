@@ -20,6 +20,9 @@ class Sessions(BaseSessions):
     def layout_payload(self, state, payload):
         return payload
 
+    def version_for_update(self, state, payload):
+        return payload.get('catalog_version', state['catalog_version'])
+
     def update_product(self, state, payload, version):
         product = payload.get('product', state['product'])
         if product and (product != state['product'] or version != state['catalog_version']):
@@ -36,8 +39,8 @@ class Sessions(BaseSessions):
         state.setdefault('drag_behavior','insert')
         LegacySessions.persist(self,state)
 
-    def update(self, session_id, payload):
-        with self.lock:
+    def update(self, session_id, payload, *, preserve_scope=False):
+        with self.lock, self.lock_session(session_id):
             require(session_id not in self.busy, '该任务正在执行，请稍候')
             state = self.load(session_id)
             require(payload.get('revision') == state['revision'], '页面数据已过期，请重新载入任务')
@@ -62,15 +65,20 @@ class Sessions(BaseSessions):
                 if n is not None:
                     slot(n)
                     require(color and original[uid]['supported'],'图片缺少颜色或格式无法用于槽位')
-                    key = color_key(color),n
+                    key = catalog_data.color_spelling(color),n
                     require(key not in occupied,'同色同位置有多张图片')
                     occupied.add(key)
                 original[uid].update(color=color,position=n)
-            version = payload.get('catalog_version',state['catalog_version'])
+            version = self.version_for_update(state, payload)
             if version:self.catalog(version)
             product = self.update_product(state, payload, version)
             extra = payload.get('extra_colors',state['extra_colors'])
             require(isinstance(extra,list) and all(isinstance(c,str) and color_key(c) for c in extra),'新增颜色无效')
+            if preserve_scope:
+                scope = state['scope']
+                assigned = {catalog_data.color_spelling(r['color']) for r in original.values() if r['color']}
+                extra = [*state['extra_colors'], *extra,
+                         *(c for c in scope['colors'] if catalog_data.color_spelling(c) not in assigned)]
             behavior = payload.get('drag_behavior',state['drag_behavior'])
             require(behavior in {'insert','swap'},'未知拖动方式')
             state.update(files=[original[r['id']] for r in rows],
@@ -91,7 +99,7 @@ class Sessions(BaseSessions):
         value['untouched_files'] = [r['id'] for r in state['files'] if not scope_rules.includes(scope,r['color'])]
         return value
 
-    def import_order(self, session_id, data):
+    def import_order(self, session_id, data, *, preserve_scope=False):
         version = data.get('format_version')
         require(version in {1,2,3,4},'不支持的清单格式')
         scope = scope_rules.normalize(data.get('scope'))
@@ -102,4 +110,4 @@ class Sessions(BaseSessions):
         adapted['scope'] = scope
         adapted.setdefault('ui',{})['scope'] = scope
         if version==4:adapted['format_version']=3
-        return super().import_order(session_id,adapted)
+        return super().import_order(session_id,adapted,preserve_scope=preserve_scope)

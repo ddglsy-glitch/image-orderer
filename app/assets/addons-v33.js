@@ -1,8 +1,14 @@
 'use strict';
 // Kept separate so the existing organize, drag, and image-review flows stay intact.
-const T33={prepPreview:null,prepTask:null,slotPreview:null};
-const render32=render,renderResult32=renderResult,pollJob32=pollJob,setSession32=setSession;
-render=function(){render32();$('prep-button').disabled=S.working;$('slot-button').disabled=S.working||!S.session;for(const e of $('prep-dialog').querySelectorAll('input,textarea,select,button:not([data-close])'))e.disabled=S.working;$('prep-execute').disabled=S.working||!T33.prepPreview;};
+const T33={prepPreview:null,prepTask:null,prepPending:null,prepError:null,slotPreview:null};
+const render32=render,renderResult32=renderResult,setSession32=setSession;
+render=function(){
+ render32();$('prep-button').disabled=S.working;$('slot-button').disabled=S.working||!S.session;
+ for(const control of $('prep-dialog').querySelectorAll('input,textarea,select,button')){
+  control.disabled=S.working||Boolean(T33.prepPending&&control.dataset.prepAction!=='resume');
+ }
+ $('prep-execute').disabled ||= !T33.prepPreview;
+};
 setSession=function(state){setSession32(state);if(state.color_hint_warnings?.length)notice('颜色记录有歧义，请指定颜色：'+state.color_hint_warnings.join('、'),true);};
 renderResult=function(){
  const job=S.job;if(job?.operation!=='export-only')return renderResult32();
@@ -10,40 +16,78 @@ renderResult=function(){
  const message=running?'正在只读生成所选图片…':failed?'输出失败：'+job.error:job.status==='images-ready'?'ASIN 图片已生成':'ZIP 已生成';
  el.innerHTML=`<b>${esc(message)} · ${job.image_count} 张</b><p>颜色：${esc(job.colors.join('、'))}；位置：${esc(job.slots.join('、'))}。原图和排图未整理。</p>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.delivery_root)}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="/api/download/${job.task_id}/${i}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack">检查本批图片并生成 ZIP</button>':''}${job.status==='package-failed'?'<button data-job-action="retry">只重试输出</button>':''}</div>`;
 };
-async function pollSlotJob(id){
- S.working=true;render();let task;
- try{
-  do{task=await api('/api/task/'+id);S.job=task;if(!['queued','running'].includes(task.status))break;renderResult();await new Promise(r=>setTimeout(r,350));}while(true);
-  await finishBatchView(task);
-  await recent();if(task.status.endsWith('failed'))notice(task.error,true);
- }finally{S.working=false;render();renderResult();}
-}
-pollJob=async function(id){const task=await api('/api/task/'+id);if(task.operation==='export-only')return pollSlotJob(id);return pollJob32(id);};
-
 function invalidatePrep(){T33.prepEpoch=(T33.prepEpoch||0)+1;T33.prepPreview=null;$('prep-execute').disabled=true;}
 function prepMode(){const merge=$('prep-mode').value==='merge';$('prep-merge-fields').hidden=!merge;$('prep-suffix-fields').hidden=merge;invalidatePrep();}
 async function prepHistory(){const rows=await api('/api/prep-recent');$('prep-history').innerHTML=rows.map(t=>`<button data-prep-history="${t.task_id}">${esc(t.mode==='merge'?'合并':'后缀改名')} · ${esc(t.status)} · ${esc(t.destination)}</button>`).join('')||'<small>尚无准备记录。</small>';}
+function preparationRunning(task){return ['queued','running'].includes(task.status);}
 function renderPrepTask(){
- const t=T33.prepTask,el=$('prep-result');if(!t){el.hidden=true;return;}el.hidden=false;
- const running=['queued','running'].includes(t.status),failed=t.status.endsWith('failed');el.className='result'+(failed?' error':'');
- const message=running?`正在${t.mode==='merge'?'合并副本':'改名'} ${t.progress||0} / ${t.total}`:t.status==='merge-ready'?`合并完成，共 ${t.image_count} 张`:t.status==='renamed'?`改名完成，共 ${t.image_count} 张`:t.status==='undone'?'本批名称已撤销':'准备失败：'+(t.error||t.status);
- el.innerHTML=`<b>${esc(message)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(t.destination)}</p><div class="actions">${!running?'<button data-prep-action="open">打开目录</button>':''}${t.mode==='suffix'&&(t.status==='renamed'||t.recovery_status==='needs-recovery')?'<button data-prep-action="undo">'+(t.recovery_status==='needs-recovery'?'恢复中断改名':'撤销本批后缀改名')+'</button>':''}</div>`;
+ const t=T33.prepTask,pending=T33.prepPending,error=T33.prepError,el=$('prep-result');
+ if(!t&&!pending){el.hidden=true;return;}el.hidden=false;
+ const running=t&&preparationRunning(t),failed=t?.status.endsWith('failed');
+ el.className='result'+(failed||error?' error':'');
+ const message=!t?'正在读取准备批次':running?`正在${t.mode==='merge'?'合并副本':'改名'} ${t.progress||0} / ${t.total}`:t.status==='merge-ready'?`合并完成，共 ${t.image_count} 张`:t.status==='renamed'?`改名完成，共 ${t.image_count} 张`:t.status==='undone'?'本批名称已撤销':'准备失败：'+(t.error||t.status);
+ el.innerHTML=`<b>${esc(message)}</b>${running&&!error?'<div class="progress-bar"><i></i></div>':''}${error?`<p>暂时无法核对批次结果：${esc(error)}</p>`:''}<p class="path">${esc(t?.destination)}</p><div class="actions">${pending?(error?'<button data-prep-action="resume">继续核对本批</button>':''):'<button data-prep-action="open">打开目录</button>'}${!pending&&t?.mode==='suffix'&&(t.status==='renamed'||t.recovery_status==='needs-recovery')?'<button data-prep-action="undo">'+(t.recovery_status==='needs-recovery'?'恢复中断改名':'撤销本批后缀改名')+'</button>':''}</div>`;
 }
-async function refreshPaths(){
- if(!S.session)return;const state=await api('/api/session/'+S.session.session_id);if(state.revision===S.session.revision)return;
- const history=S.history,checked=S.checked,byId=new Map(state.files.map(f=>[f.id,f]));
- setSession(state);S.history=history.map(h=>({...h,files:h.files.map(f=>{const current=byId.get(f.id);return current?{...f,source_path:current.source_path,file_id:current.file_id,sha256:current.sha256,size:current.size}:f;})}));S.checked=checked;render();
+async function refreshPaths(owner){
+ if(!owner||S.session!==owner)return;
+ const state=await api('/api/session/'+owner.session_id);
+ if(S.session!==owner||state.revision===owner.revision)return;
+ const sameLayout=state.catalog_version===owner.catalog_version&&state.product===owner.product&&
+  state.active_color===S.active&&(state.drag_behavior||'insert')===S.drag_behavior&&
+  JSON.stringify(state.scope)===JSON.stringify(S.scope)&&JSON.stringify(state.extra_colors)===JSON.stringify(S.extra)&&
+  state.files.length===S.files.length&&
+  state.files.every((current,i)=>{
+   const previous=S.files[i];
+   return current.id===previous.id&&current.sha256===previous.sha256&&current.color===previous.color&&current.position===previous.position;
+  });
+ const history=S.history,checked=new Set(S.checked),failed=new Set(S.failed),byId=new Map(state.files.map(f=>[f.id,f]));
+ if(state.catalog_version!==owner.catalog_version)await syncCatalog(state);
+ if(S.session!==owner)return;
+ setSession(state);
+ if(sameLayout){
+  S.history=history.map(h=>({...h,files:h.files.map(f=>{const current=byId.get(f.id);return current?{...f,source_path:current.source_path,file_id:current.file_id,sha256:current.sha256,size:current.size}:f;})}));
+  S.checked=checked;S.failed=failed;render();
+ }
 }
-async function pollPreparation(id){
- S.working=true;render();let task;
- try{
-  do{task=await api('/api/prep-task/'+id);T33.prepTask=task;renderPrepTask();if(!['queued','running'].includes(task.status))break;await new Promise(r=>setTimeout(r,350));}while(true);
-  if(task.status==='merge-ready'&&$('prep-auto-open').checked){
-   const state=await api('/api/session/'+task.session_id);await syncCatalog(state);setSession(state);S.job=null;renderResult();$('prep-dialog').close();notice('合并副本已打开，原文件夹保持原样。');
-  }else if(task.mode==='suffix')await refreshPaths();
-  await recent();await prepHistory();if(task.status.endsWith('failed'))notice(task.error,true);
- }finally{S.working=false;render();}
+async function managePreparation(operation){
+ if(S.working)return;
+ S.working=true;render();
+ try{await operation();}
+ finally{S.working=false;render();}
 }
+async function followPreparation(pending){
+ T33.prepPending=pending;T33.prepError=null;T33.prepTask=pending.task;
+ renderPrepTask();render();
+ let errors=0;
+ for(;;){
+  try{
+   if(!pending.task||preparationRunning(pending.task)){
+    const next=await api('/api/prep-task/'+pending.id);
+    if(next.task_id!==pending.id)throw Error('准备批次状态与提交不一致');
+    pending.task=next;T33.prepTask=next;T33.prepError=null;renderPrepTask();
+    errors=0;
+    if(preparationRunning(next)){await new Promise(resolve=>setTimeout(resolve,350));continue;}
+   }
+   const task=pending.task;
+   if(task.status==='merge-ready'&&pending.autoOpen&&S.session===pending.owner){
+    await installSession(await api('/api/session/'+task.session_id));
+    $('prep-dialog').close();notice('合并副本已打开，原文件夹保持原样。');
+   }else if(task.mode==='suffix')await refreshPaths(pending.owner);
+   if(task.status.endsWith('failed'))notice(task.error||'准备失败',true);
+   break;
+  }catch(error){
+   T33.prepError=error.message;renderPrepTask();render();
+   if(++errors===3){
+    if(!pending.task){T33.prepPending=null;renderPrepTask();notice('暂时无法读取准备批次：'+error.message,true);}
+    return;
+   }
+   await new Promise(resolve=>setTimeout(resolve,350));
+  }
+ }
+ T33.prepPending=null;T33.prepError=null;renderPrepTask();
+ await Promise.all([recent(),prepHistory()]);
+}
+$('prep-dialog').addEventListener('cancel',event=>{if(S.working||T33.prepPending)event.preventDefault();});
 $('prep-button').onclick=guarded(async()=>{await flush();$('prep-mode').value='merge';$('prep-root').value=S.session?.root||'';$('prep-suffix').value='-';prepMode();renderPrepTask();await prepHistory();$('prep-dialog').showModal();});
 $('prep-mode').onchange=prepMode;
 for(const id of ['prep-sources','prep-output','prep-root','prep-suffix'])$(id).oninput=invalidatePrep;
@@ -62,9 +106,32 @@ $('prep-preview').onclick=guarded(async()=>{
   }$('prep-table').hidden=false;$('prep-execute').disabled=false;$('prep-execute').textContent=mode==='merge'?'确认合并副本':'确认加后缀';
  }finally{busy(false);}
 });
-$('prep-execute').onclick=guarded(async()=>{if(S.working||!T33.prepPreview)return;const id=T33.prepPreview.preview_id;invalidatePrep();const task=await api('/api/prep-run',{preview_id:id});await pollPreparation(task.task_id);});
-$('prep-result').onclick=guarded(async e=>{const button=e.target.closest('[data-prep-action]');if(!button||!T33.prepTask)return;if(button.dataset.prepAction==='open')await api('/api/prep-open',{job_id:T33.prepTask.task_id});else{T33.prepTask=await api('/api/prep-undo',{job_id:T33.prepTask.task_id});await refreshPaths();renderPrepTask();await prepHistory();}});
-$('prep-history').onclick=guarded(async e=>{const button=e.target.closest('[data-prep-history]');if(!button)return;invalidatePrep();T33.prepTask=await api('/api/prep-task/'+button.dataset.prepHistory);renderPrepTask();});
+$('prep-execute').onclick=guarded(()=>managePreparation(async()=>{
+ if(!T33.prepPreview||T33.prepPending)return;
+ const preview=T33.prepPreview,owner=S.session,autoOpen=$('prep-auto-open').checked;
+ const task=await api('/api/prep-run',{preview_id:preview.preview_id});
+ invalidatePrep();
+ await followPreparation({id:task.task_id,task,owner,autoOpen});
+}));
+$('prep-result').onclick=guarded(e=>{
+ const action=e.target.closest('[data-prep-action]')?.dataset.prepAction;
+ if(!action)return;
+ return managePreparation(async()=>{
+  if(action==='resume'&&T33.prepPending)return followPreparation(T33.prepPending);
+  const current=T33.prepTask;
+  if(!current||T33.prepPending)return;
+  if(action==='open')await api('/api/prep-open',{job_id:current.task_id});
+  if(action==='undo'){
+   const owner=S.session,task=await api('/api/prep-undo',{job_id:current.task_id});
+   await followPreparation({id:task.task_id,task,owner});
+  }
+ });
+});
+$('prep-history').onclick=guarded(e=>{
+ const id=e.target.closest('[data-prep-history]')?.dataset.prepHistory;
+ if(!id||T33.prepPending)return;
+ return managePreparation(()=>{invalidatePrep();return followPreparation({id,task:null,owner:S.session});});
+});
 
 function slotButtons(){const chosen=[...$('export-slots').querySelectorAll('input:checked')];const valid=chosen.length&&($('export-color-mode').value==='all'||$('export-colors').querySelector('input:checked'));$('slot-images').disabled=!valid||S.working;$('slot-zip').disabled=!valid||S.working;T33.slotPreview=null;T33.slotEpoch=(T33.slotEpoch||0)+1;}
 function showSlotSelection(order=null){
@@ -92,7 +159,15 @@ async function previewSlotOutput(action){
  }finally{busy(false);}
 }
 $('slot-images').onclick=guarded(()=>previewSlotOutput('images'));$('slot-zip').onclick=guarded(()=>previewSlotOutput('package'));
-$('slot-execute').onclick=guarded(async()=>{if(S.working||!T33.slotPreview)return;const p=T33.slotPreview;S.working=true;render();try{const task=await api('/api/run',{preview_id:p.preview_id});T33.slotPreview=null;$('slot-preview-dialog').close();$('slot-dialog').close();await pollSlotJob(task.task_id);}finally{S.working=false;render();}});
+$('slot-execute').onclick=guarded(async()=>{
+ if(S.working||!T33.slotPreview)return;
+ const p=T33.slotPreview;
+ return submitBatch(() => api('/api/run',{preview_id:p.preview_id}), () => {
+  T33.slotPreview=null;
+  $('slot-preview-dialog').close();
+  $('slot-dialog').close();
+ });
+});
 $('slot-export-order').onclick=guarded(async()=>{
  if(!T33.slotPreview)throw Error('请重新预览');
  const response=await fetch('/api/slot-manifest',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({preview_id:T33.slotPreview.preview_id})});

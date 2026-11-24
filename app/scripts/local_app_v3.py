@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from hashlib import file_digest
 import hmac
 import json
 import mimetypes
@@ -76,20 +77,25 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(value)
 
-    def send_file(self, path, *, download=False):
+    def send_file(self, path, *, download=False, expected=None):
         path = Path(path)
         require(path.is_file(), "文件找不到")
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        self.send_response(200)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(path.stat().st_size))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        if download:
-            self.send_header("Content-Disposition", "attachment; filename=images.zip; filename*=UTF-8''" + quote(path.name))
-        self.end_headers()
         with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if expected is not None:
+                require(size == expected['bytes'] and file_digest(stream, 'sha256').hexdigest() == expected['sha256'],
+                        'ZIP 已变化，请核对本批成果或重新打包')
+                stream.seek(0)
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if download:
+                self.send_header("Content-Disposition", "attachment; filename=images.zip; filename*=UTF-8''" + quote(path.name))
+            self.end_headers()
             while chunk := stream.read(1024 * 1024):
                 self.wfile.write(chunk)
 

@@ -1,4 +1,6 @@
 """Verify that the CLI runs the exact saved scope in a confirmed preview."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -6,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from PIL import Image
@@ -18,6 +21,7 @@ from drops_v34 import Drops
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
 from session_v34 import Sessions
+from workflow_v34 import main as workflow_main
 
 
 class ConfirmedPreviewTests(unittest.TestCase):
@@ -151,6 +155,54 @@ class ConfirmedPreviewTests(unittest.TestCase):
         with ZipFile(execution['zip_files'][0]) as package:
             self.assertEqual(package.namelist(), ['B012345671.MAIN.jpg'])
             self.assertEqual(package.read('B012345671.MAIN.jpg'), red)
+
+    def test_confirmed_manifest_holds_source_through_import_and_preview(self):
+        sessions = Sessions(self.workspace)
+        state = sessions.load(self.session)
+        manifest = self.root.parent / 'concurrent-confirmed.json'
+        changed = sessions.export(state, confirmed=True)
+        next(row for row in changed['files'] if row['color'] == 'Red')['position'] = 2
+        manifest.write_text(json.dumps(changed), encoding='utf8')
+        original_import = Sessions.import_order
+        original_prepare = Pipeline.prepare
+        attempts = []
+
+        def other_process():
+            result = self.command('confirm-product', '--session', self.session, '--sku', 'ME1', expect=2)
+            self.assertIn('另一个进程', result['error'])
+            attempts.append(result)
+
+        def check_import(instance, *args, **kwargs):
+            other_process()
+            return original_import(instance, *args, **kwargs)
+
+        def check_prepare(instance, *args, **kwargs):
+            other_process()
+            return original_prepare(instance, *args, **kwargs)
+
+        cli = ['workflow_v34.py', 'preview', '--workspace', str(self.workspace), '--order', str(manifest),
+               '--output-root', str(self.output)]
+        output = StringIO()
+        with (patch.object(Sessions, 'import_order', check_import), patch.object(Pipeline, 'prepare', check_prepare),
+              patch.object(sys, 'argv', cli), redirect_stdout(output)):
+            self.assertEqual(workflow_main(), 0, output.getvalue())
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(json.loads(output.getvalue())['session_id'], self.session)
+        self.command('confirm-product', '--session', self.session, '--sku', 'ME1')
+
+    def test_previewing_same_current_manifest_twice_does_not_advance_draft_revision(self):
+        sessions = Sessions(self.workspace)
+        state = sessions.load(self.session)
+        manifest = self.root.parent / 'repeat-confirmed.json'
+        manifest.write_text(json.dumps(sessions.export(state, confirmed=True)), encoding='utf8')
+        outputs = []
+        for _ in range(2):
+            outputs.append(self.command('preview', '--order', manifest, '--output-root', self.output))
+            self.assertEqual(sessions.load(self.session), state)
+        self.assertEqual(outputs[0]['summary'], outputs[1]['summary'])
+        result = self.command('run', '--preview-id', outputs[0]['preview_id'])
+        with ZipFile(result['zip_files'][0]) as package:
+            self.assertEqual(sorted(package.namelist()), ['B012345671.MAIN.jpg', 'B012345672.MAIN.jpg'])
 
     def test_same_existing_selected_manifest_can_organize_with_stale_sku(self):
         sessions = Sessions(self.workspace)

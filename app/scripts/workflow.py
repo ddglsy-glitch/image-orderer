@@ -10,6 +10,7 @@ from pathlib import Path
 import catalog_data
 import image_zip
 import rename_files
+from root_journal import transaction as source_transaction
 from image_zip import InputError, load_json, require, sha256, write_json
 
 from project_paths import DEFAULT_WORKSPACE, LOCAL_DIRECTORY
@@ -186,8 +187,9 @@ def main():
                 job, task = new_task(workspace, args.root, order)
                 write_json(job / "input-order.json", order)
                 try:
-                    output, report = image_zip.build(args.root, order, mapping, job / "packages", mode=args.mode, slots=slots,
-                                                    order_path=args.order, mapping_path=mapping_path, slots_path=args.slots)
+                    with source_transaction(args.root):
+                        output, report = image_zip.build(args.root, order, mapping, job / "packages", mode=args.mode, slots=slots,
+                                                        order_path=args.order, mapping_path=mapping_path, slots_path=args.slots)
                     task.update(status="packaged", zip_output=str(output), packages=report["packages"],
                                 order=str(job / "input-order.json"), rename_record=order.get("rename_record"))
                     result = task

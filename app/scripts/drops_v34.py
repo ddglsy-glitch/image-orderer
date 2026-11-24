@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import uuid
 
-from image_zip import PHOTO_EXT, load_json, require, sha256
+from image_zip import InputError, PHOTO_EXT, load_json, require, sha256
 from pipeline_v32 import copy_verified
 from rename_files import durable_json
 from session_v3 import BASIC_COLORS, check_file, identity, natural, path_key, scan_photo
@@ -83,7 +83,11 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
         row = scan_photo(path, root if local else path.parent, known)
         hint = sessions.color_hint(path, row['sha256'], hints)
         if hint:
-            row['color'] = hint['color']
+            if hint['ambiguous']:
+                row['color'] = None
+                row['color_candidates'] = hint['color_candidates']
+            elif hint['color']:
+                row['color'] = hint['color']
         destination = path
         if not local:
             suffix_number, name = 2, path.name
@@ -98,6 +102,27 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
         result.append(dict(row, destination=str(destination), copy=not local))
     sessions.normalize_added_colors(state, result)
     return result, duplicates, conflicts
+
+
+def _product_conflicts(inputs, rows, state, sessions):
+    if not state or not state['product']:
+        return []
+    if not rows:
+        return []
+    source_paths = [(item, item if item.is_dir() else item.parent) for item in inputs]
+    roots = set()
+    for row in rows:
+        path = Path(row['source_path'])
+        # A recursive drop can contain a different, independently
+        # confirmed product inside the directory the user dropped.
+        for item, root in source_paths:
+            if path.is_relative_to(item):
+                roots.update(parent for parent in path.parents if parent.is_relative_to(root))
+    catalog = sessions.catalog(state['catalog_version'])
+    products = {root: sessions.supplement_source_product(root, catalog) for root in roots}
+    products.update(sessions.registered_supplement_sources(rows))
+    return [{'source': str(root), 'product': product} for root, product in sorted(products.items(), key=lambda pair: path_key(pair[0]))
+            if product and not sessions.same_product(state, product)]
 
 
 def _plan_file(sessions, preview_id):
@@ -130,7 +155,34 @@ def _clear_empty_stage(stage):
     return True
 
 
-def _clean_copy(directory, plan, *, keep=False, stage_file_id=None):
+class UnrecordedPartial(InputError):
+    """An expected partial name exists, but individual ownership was never journaled."""
+
+
+def _verify_copy_members(directory, plan, copy_file_ids, *, marker=None, complete=False):
+    allowed = {Path(row['destination']).name: row for row in plan['rows'] if row['copy']}
+    copied = [path for path in directory.iterdir() if path != marker]
+    unrecorded = []
+    for path in copied:
+        partial = path.name.endswith('.partial') and path.name[:-8] in allowed
+        name = path.name[:-8] if partial else path.name
+        error = '补图临时内容归属无法确认，已保留，请检查：' + str(path)
+        require(name in allowed and path.is_file() and not path.is_symlink(), error)
+        if partial and marker is None and name not in (copy_file_ids or {}):
+            unrecorded.append(str(path))
+            continue
+        if partial or copy_file_ids is not None:
+            require((copy_file_ids or {}).get(name) == identity(path), error)
+        if not partial:
+            require(sha256(path) == allowed[name]['sha256'], '补图临时内容已改变，请检查：' + str(path))
+    if unrecorded:
+        raise UnrecordedPartial('补图临时内容归属无法确认，已保留：' + '、'.join(unrecorded))
+    if complete:
+        require({path.name for path in copied} == allowed.keys(), '补图临时目录与确认清单不一致：' + str(directory))
+    return copied
+
+
+def _clean_copy(directory, plan, *, keep=False, stage_file_id=None, copy_file_ids=None):
     if not directory.exists():
         return
     error = '补图目录归属无法确认：' + str(directory)
@@ -142,14 +194,7 @@ def _clean_copy(directory, plan, *, keep=False, stage_file_id=None):
     else:
         require(identity(directory) == stage_file_id, error)
     if not keep:
-        allowed = {Path(row['destination']).name: row for row in plan['rows'] if row['copy']}
-        copied = [path for path in directory.iterdir() if path != marker]
-        for path in copied:
-            # A killed copy can leave one private .partial file before its rename.
-            partial = path.name.endswith('.partial') and path.name[:-8] in allowed
-            require(path.is_file() and not path.is_symlink() and (partial or path.name in allowed and
-                    sha256(path) == allowed[path.name]['sha256']), '补图临时内容已改变，请检查：' + str(path))
-        for path in copied:
+        for path in _verify_copy_members(directory, plan, copy_file_ids, marker=marker):
             path.unlink()
     if marker is not None:
         marker.unlink()
@@ -157,7 +202,7 @@ def _clean_copy(directory, plan, *, keep=False, stage_file_id=None):
         directory.rmdir()
 
 
-def recover_pending(sessions, state):
+def recover_pending(sessions, state, *, reopen_draft=False):
     pending = sessions.file(state['session_id']).parent / 'drop-pending.json'
     if not pending.exists():
         return
@@ -178,8 +223,14 @@ def recover_pending(sessions, state):
         require(not final.exists() and _clear_empty_stage(stage), '补图目录归属无法确认：' + str(stage))
     else:
         stage_file_id = journal['stage_file_id']
-        _clean_copy(stage, plan, stage_file_id=stage_file_id)
-        _clean_copy(final, plan, keep=committed, stage_file_id=stage_file_id)
+        copy_file_ids = journal.get('copy_file_ids')
+        try:
+            _clean_copy(stage, plan, stage_file_id=stage_file_id, copy_file_ids=copy_file_ids)
+        except UnrecordedPartial as exc:
+            if not reopen_draft or committed or final.exists():
+                raise
+            return f'已打开上次保存的排图。{exc}。核对后将所列文件移出临时目录，再重新拖入补图。'
+        _clean_copy(final, plan, keep=committed, stage_file_id=stage_file_id, copy_file_ids=copy_file_ids)
     pending.unlink()
 
 
@@ -211,6 +262,7 @@ class Drops:
             else:
                 if session_id:
                     state = s.load(session_id)
+                    require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
                     require(not self.pending_job(session_id), '请先恢复或完成旧批次，再补入图片')
                     root = Path(state['root'])
                     _check_recorded(state, s)
@@ -228,7 +280,8 @@ class Drops:
                 ncopy = sum(row['copy'] for row in rows)
                 plan.update(root=str(root), rows=rows, added_count=len(rows), copy_count=ncopy,
                             duplicates=duplicates, collision_count=len(conflicts), conflicts=conflicts,
-                            copy_to=str(copy_to) if ncopy else None)
+                             copy_to=str(copy_to) if ncopy else None,
+                             product_conflicts=_product_conflicts(inputs, rows, state, s))
             plan['inventory'] = list(map(str, photos))
             file = _plan_file(s, token)
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -237,15 +290,15 @@ class Drops:
 
     def apply(self, preview_id, choice=None):
         s = self.sessions
-        with s.lock:
+        plan = load_json(_plan_file(s, preview_id))
+        with s.lock, s.lock_root(plan['root']):
             require(not s.busy, '请等待当前任务完成')
-            plan = load_json(_plan_file(s, preview_id))
             kind, sid = plan['kind'], plan['session_id']
             if kind == 'resume':
                 require(choice in {'new', 'resume'}, '请选择继续上次排图或重新按文件名排')
                 if choice == 'resume':
                     state = s.load(plan['recent']['session_id'])
-                    if self.pending_job(state['session_id']):
+                    if state.get('drop_recovery_warning') or self.pending_job(state['session_id']):
                         photos = _photos(_inputs(plan['paths'], s.workspace))
                         return dict(session=state, added_count=0, duplicates=0,
                                     deferred_count=_deferred_count(photos, state))
@@ -263,6 +316,7 @@ class Drops:
             root = Path(plan['root'])
             if kind == 'append' or plan.get('new_copies'):
                 if state:
+                    require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
                     require(state['revision'] == plan['revision'], '排图已变化，请重新拖入')
                     require(not self.pending_job(sid), '请先恢复或完成旧批次，再补入图片')
                     s.require_color_editable(state)
@@ -278,9 +332,14 @@ class Drops:
         if not rows:
             return state
         root = Path(plan['root'])
-        allowed = [Path(p) if Path(p).is_dir() else Path(p).parent for p in plan['paths']]
+        s.require_recovered_sources([root])
+        inputs = [Path(p) for p in plan['paths']]
+        allowed = [p if p.is_dir() else p.parent for p in inputs]
         for row in rows:
             check_file(row, allowed)
+        expected_conflicts = plan.get('product_conflicts', [])
+        require(_product_conflicts(inputs, rows, state, s) == expected_conflicts,
+                '补图来源款号依据已变化，请重新拖入核对')
         pending = s.file(sid).parent / 'drop-pending.json'
         copied = plan['copy_count'] > 0
         if copied:
@@ -288,8 +347,12 @@ class Drops:
             final.parent.mkdir(parents=True, exist_ok=True)
             require(not stage.exists() and not final.exists(), '本批补图目录已被占用，请重新拖入')
             pending.parent.mkdir(parents=True, exist_ok=True)
-            journal = {'preview_id': plan['preview_id'], 'stage_file_id': None}
+            journal = {'preview_id': plan['preview_id'], 'stage_file_id': None, 'copy_file_ids': {}}
             durable_json(pending, journal)
+
+            def record_copy(temporary, file_id):
+                journal['copy_file_ids'][temporary.name.removesuffix('.partial')] = list(file_id)
+                durable_json(pending, journal)
         try:
             if copied:
                 stage.mkdir()
@@ -298,14 +361,20 @@ class Drops:
                 durable_json(pending, journal)
                 for row in rows:
                     if row['copy']:
-                        copy_verified(row['source_path'], stage / Path(row['destination']).name, row)
+                        copy_verified(row['source_path'], stage / Path(row['destination']).name, row,
+                                      record_temporary=record_copy)
+                require(stage.resolve() == stage and stage.is_dir() and identity(stage) == journal['stage_file_id'],
+                        '补图目录归属无法确认：' + str(stage))
+                _verify_copy_members(stage, plan, journal['copy_file_ids'], complete=True)
+                require(not final.exists() and not final.is_symlink(), '本批补图目录已被占用，请重新拖入')
                 stage.rename(final)
             added = []
             for source_row in rows:
                 row = dict(source_row)
                 destination, was_copied = Path(row.pop('destination')), row.pop('copy')
-                if was_copied:
+                if was_copied or state:
                     row['drop_origin'] = {k: row[k] for k in ('source_path', 'size', 'sha256', 'file_id')}
+                if was_copied:
                     row.update(source_path=str(destination), file_id=identity(destination),
                                origin_relative=destination.relative_to(root).as_posix())
                 added.append(row)
@@ -314,6 +383,11 @@ class Drops:
                 initial_rows = {path_key(row['source_path']): row for row in added}
                 state = s.open_root(root, session_id=sid, initial_rows=initial_rows, receipt=plan['preview_id'])
             else:
+                require(_product_conflicts(inputs, rows, state, s) == expected_conflicts,
+                        '补图来源款号依据已变化，请重新拖入核对')
+                if expected_conflicts:
+                    pending_conflicts = state.setdefault('drop_product_conflicts', [])
+                    pending_conflicts.extend(row for row in expected_conflicts if row not in pending_conflicts)
                 state['files'].extend(added)
                 state['revision'] += 1
                 state.setdefault('drop_receipts', []).append(plan['preview_id'])

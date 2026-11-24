@@ -14,6 +14,7 @@ DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
 sys.path.insert(0, str(Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()))
 
 import catalog_data
+import archive_stage
 from drops_v34 import Drops
 from image_zip import InputError, load_json
 from pipeline_v34 import Pipeline
@@ -94,6 +95,202 @@ class MergeProvenanceTests(unittest.TestCase):
             'B012345671.MAIN.png': root / 'Red-1.png',
             'B012345671.PT01.png': root / 'Red-2.png',
         })
+
+    def test_reset_layout_inherits_verified_manual_choice_but_not_stale_picture_evidence(self):
+        main = self.write_image(self.root / 'A1 named' / 'Red-1.png', 25)
+        self.write_image(main.with_name('Red-2.png'), 75)
+        original = self.sessions.open_root(main.parent)
+        self.sessions.confirm_product(original['session_id'], 'B2')
+        single = self.drops.apply(self.drops.preview([str(main)])['preview_id'])['session']
+        self.sessions.confirm_product(single['session_id'], 'A1')
+
+        rebuilt = self.drops.apply(self.drops.preview([str(main.parent)])['preview_id'], 'new')['session']
+        self.assertEqual(rebuilt['product'], 'B2')
+        self.assertNotEqual(rebuilt['session_id'], original['session_id'])
+        self.assert_zip(self.start(self.slot_plan(rebuilt)), {'B012345672.MAIN.png': main})
+
+        self.write_image(main.with_name('Red-3.png'), 200)
+        stale = self.drops.apply(self.drops.preview([str(main.parent)])['preview_id'], 'new')['session']
+        self.assertEqual(stale['product'], '')
+        self.assertIn('请先明确款号', stale['product_warning'])
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.slot_plan(stale)
+
+    def test_supplement_requires_explicit_acceptance_of_known_conflicting_source(self):
+        destination_image = self.write_image(self.root / 'A1 named' / 'Red-1.png', 25)
+        source_image = self.write_image(self.root / 'Other source' / 'Red-2.png', 75)
+        destination = self.sessions.open_root(destination_image.parent)
+        source = self.sessions.open_root(source_image.parent)
+        self.sessions.confirm_product(source['session_id'], 'B2')
+
+        preview = self.drops.preview([str(source_image)], destination['session_id'])
+        self.assertEqual(preview['product_conflicts'], [{'source': str(source_image.parent), 'product': 'B2'}])
+        pending = self.drops.apply(preview['preview_id'])['session']
+        self.assertEqual(pending['product'], '')
+        self.assertIn('补图来源款号', pending['product_warning'])
+        current = self.sessions.load(destination['session_id'])
+        rows = [{**row, 'position': 2 if row.get('drop_origin') else 1} for row in current['files']]
+        current = self.sessions.update(current['session_id'], {'revision': current['revision'], 'layout': rows})
+        with self.assertRaisesRegex(InputError, '补图来源款号'):
+            self.slot_plan(current, 'PT01')
+        with self.assertRaisesRegex(InputError, '补图来源款号'):
+            self.pipeline.prepare(current['session_id'], 'package', output_root=self.output)
+        rebuilt = self.drops.apply(self.drops.preview([str(destination_image.parent)])['preview_id'], 'new')['session']
+        self.assertIn('补图来源款号', rebuilt['product_warning'])
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.slot_plan(rebuilt)
+        confirmed = self.sessions.confirm_product(current['session_id'], 'A1')
+        self.assertNotIn('drop_product_conflicts', confirmed)
+        self.assert_zip(self.start(self.slot_plan(confirmed, 'PT01')), {'B012345671.PT01.png': source_image})
+
+    def test_supplement_rejects_preview_when_source_choice_changes_before_copy(self):
+        first = self.write_image(self.root / 'A1 named' / 'Red-1.png', 25)
+        second = self.write_image(self.root / 'Other source' / 'Red-2.png', 75)
+        target = self.sessions.open_root(first.parent)
+        source = self.sessions.open_root(second.parent)
+        self.sessions.confirm_product(source['session_id'], 'A1')
+        preview = self.drops.preview([str(second.parent)], target['session_id'])
+        self.assertEqual(preview['product_conflicts'], [])
+        self.sessions.confirm_product(source['session_id'], 'B2')
+        with self.assertRaisesRegex(InputError, '补图来源款号依据已变化'):
+            self.drops.apply(preview['preview_id'])
+        self.assertFalse(Path(preview['copy_to']).exists())
+        self.assertEqual(len(self.sessions.load(target['session_id'])['files']), 1)
+
+    def test_local_supplement_checks_a_separately_confirmed_subfolder(self):
+        destination_image = self.write_image(self.root / 'A1 named' / 'Red-1.png', 25)
+        target = self.sessions.open_root(destination_image.parent)
+        source_image = self.write_image(destination_image.parent / 'Nested supplement' / 'Red-2.png', 75)
+        source = self.sessions.open_root(source_image.parent)
+        self.sessions.confirm_product(source['session_id'], 'B2')
+        preview = self.drops.preview([str(destination_image.parent)], target['session_id'])
+        self.assertEqual(preview['copy_count'], 0)
+        self.assertEqual(preview['product_conflicts'], [{'source': str(source_image.parent), 'product': 'B2'}])
+        pending = self.drops.apply(preview['preview_id'])['session']
+        self.assertIn('补图来源款号', pending['product_warning'])
+        current = self.sessions.load(target['session_id'])
+        rows = [{**row, 'position': 2 if row.get('drop_origin') else 1} for row in current['files']]
+        self.sessions.update(current['session_id'], {'revision': current['revision'], 'layout': rows})
+        with self.assertRaisesRegex(InputError, '补图来源款号'):
+            self.pipeline.prepare(current['session_id'], 'package', output_root=self.output)
+        confirmed = self.sessions.confirm_product(current['session_id'], 'A1')
+        self.assert_zip(self.start(self.slot_plan(confirmed, 'PT01')), {'B012345671.PT01.png': source_image})
+
+    def test_recursive_supplement_checks_product_of_nested_source(self):
+        destination = self.write_image(self.root / 'A1 named' / 'Red-1.png', 25)
+        source = self.write_image(self.root / 'Assorted photos' / 'Unknown folder' / 'Red-2.png', 75)
+        source_state = self.sessions.open_root(source.parent)
+        self.sessions.confirm_product(source_state['session_id'], 'B2')
+        target = self.sessions.open_root(destination.parent)
+
+        preview = self.drops.preview([str(source.parent.parent)], target['session_id'])
+        self.assertEqual(preview['product_conflicts'], [{'source': str(source.parent), 'product': 'B2'}])
+        pending = self.drops.apply(preview['preview_id'])['session']
+        self.assertIn('补图来源款号', pending['product_warning'])
+        with self.assertRaisesRegex(InputError, '补图来源款号'):
+            self.slot_plan(pending)
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_nested_file_or_subfolder_uses_verified_registered_parent_product(self):
+        supplemental = self.write_image(self.root / 'B2 source' / 'Set-1' / 'Red-20.png', 70)
+        main = self.write_image(self.root / 'A1 initial' / 'Red-1.png', 35)
+        destination = self.sessions.open_root(main.parent)
+        unregistered = self.drops.preview([str(supplemental)], destination['session_id'])
+        self.assertEqual(unregistered['product_conflicts'], [])
+
+        registered = self.sessions.open_root(supplemental.parent.parent)
+        self.assertEqual(registered['product'], 'B2')
+        self.assertNotIn('product_proof', registered)
+        with self.assertRaisesRegex(InputError, '补图来源款号依据已变化'):
+            self.drops.apply(unregistered['preview_id'])
+        self.assertFalse(Path(unregistered['copy_to']).exists())
+
+        for label, dropped in (('folder', supplemental.parent), ('file', supplemental)):
+            with self.subTest(dropped=label):
+                main = self.write_image(self.root / ('A1 ' + label) / 'Red-1.png', 42)
+                destination = self.sessions.open_root(main.parent)
+                sid = destination['session_id']
+                preview = self.drops.preview([str(dropped)], sid)
+                self.assertEqual(preview['product_conflicts'], [{'source': registered['root'], 'product': 'B2'}])
+                pending = self.drops.apply(preview['preview_id'])['session']
+                self.assertIn('补图来源款号', pending['product_warning'])
+                current = self.sessions.load(sid)
+                rows = [{**row, 'position': 2 if row.get('drop_origin') else 1} for row in current['files']]
+                current = self.sessions.update(sid, {'revision': current['revision'], 'layout': rows})
+                with self.assertRaisesRegex(InputError, '补图来源款号'):
+                    self.pipeline.prepare(sid, 'package', output_root=self.output)
+                confirmed = self.sessions.confirm_product(sid, 'A1')
+                self.assert_zip(self.start(self.slot_plan(confirmed, 'PT01')), {'B012345671.PT01.png': supplemental})
+
+    def test_child_only_drop_uses_nearest_verified_registered_root(self):
+        supplemental = self.write_image(self.root / 'B2 broader' / 'A1 nearer' / 'Set-1' / 'Red-20.png', 73)
+        main = self.write_image(self.root / 'A1 destination' / 'Red-1.png', 36)
+        target = self.sessions.open_root(main.parent)
+        self.assertEqual(self.sessions.open_root(supplemental.parents[2])['product'], 'B2')
+        self.assertEqual(self.sessions.open_root(supplemental.parents[1])['product'], 'A1')
+        preview = self.drops.preview([str(supplemental)], target['session_id'])
+        self.assertEqual(preview['product_conflicts'], [])
+
+    def supplement_without_source_product(self):
+        main = self.write_image(self.root / 'A1 target' / 'Red-1.png', 25)
+        supplemental = self.write_image(self.root / 'Unclassified source' / 'Red-2.png', 75)
+        source = self.sessions.open_root(supplemental.parent)
+        target = self.sessions.open_root(main.parent)
+        drop = self.drops.preview([str(supplemental.parent)], target['session_id'])
+        self.assertEqual(drop['product_conflicts'], [])
+        state = self.drops.apply(drop['preview_id'])['session']
+        rows = [{**row, 'position': 2 if row.get('drop_origin') else 1} for row in state['files']]
+        state = self.sessions.update(state['session_id'], {'revision': state['revision'], 'layout': rows})
+        return state, source, main, supplemental
+
+    def test_later_verified_supplement_source_stops_open_and_new_previews(self):
+        target, source, main, supplemental = self.supplement_without_source_product()
+        previous_slot = self.slot_plan(target, 'PT01')
+        previous_whole = self.pipeline.prepare(target['session_id'], 'package', output_root=self.output)
+        self.sessions.confirm_product(source['session_id'], 'B2')
+
+        for plan in (previous_slot, previous_whole):
+            with self.assertRaisesRegex(InputError, '补图来源已经确认其他款号'):
+                self.start(plan)
+        with self.assertRaisesRegex(InputError, '补图来源已经确认其他款号'):
+            self.slot_plan(target, 'PT01')
+        rebuilt = self.sessions.present_product(self.sessions.open_root(main.parent))
+        self.assertIn('补图来源已经确认其他款号', rebuilt['product_warning'])
+        self.assertFalse(list(self.output.iterdir()))
+
+        accepted = self.sessions.confirm_product(target['session_id'], 'A1')
+        self.assert_zip(self.start(self.slot_plan(accepted, 'PT01')), {'B012345671.PT01.png': supplemental})
+
+    def test_later_verified_supplement_source_changes_only_affected_slot_retry(self):
+        target, source, main, _ = self.supplement_without_source_product()
+        with patch('image_zip.write_archives', side_effect=OSError('synthetic ZIP failure')):
+            original = self.start(self.slot_plan(target, 'MAIN'))
+            affected = self.start(self.slot_plan(target, 'PT01'))
+        self.assertEqual(original['status'], 'package-failed')
+        self.assertEqual(affected['status'], 'package-failed')
+        self.sessions.confirm_product(source['session_id'], 'B2')
+        self.assert_zip(self.pipeline.retry_package(original['task_id'], background=False),
+                        {'B012345671.MAIN.png': main})
+        with self.assertRaisesRegex(InputError, '补图来源已经确认其他款号'):
+            self.pipeline.retry_package(affected['task_id'], background=False)
+
+    def test_ordinary_output_rechecks_supplement_source_after_zip_build(self):
+        target, source, _, _ = self.supplement_without_source_product()
+        plan = self.pipeline.prepare(target['session_id'], 'package', output_root=self.output)
+        write = archive_stage.write_batch
+
+        def confirm_source(*args, **kwargs):
+            result = write(*args, **kwargs)
+            self.sessions.confirm_product(source['session_id'], 'B2')
+            return result
+
+        with patch('archive_stage.write_batch', confirm_source):
+            task = self.start(plan)
+        self.assertEqual(task['status'], 'package-failed')
+        self.assertIn('补图来源已经确认其他款号', task['error'])
+        self.assertFalse(Path(plan['delivery_root']).exists())
+        with self.assertRaisesRegex(InputError, '补图来源已经确认其他款号'):
+            self.pipeline.retry_package(task['task_id'], background=False)
 
     def test_saved_selection_and_both_saved_previews_recheck_whole_merger(self):
         state, _ = self.merged()
@@ -205,8 +402,8 @@ class MergeProvenanceTests(unittest.TestCase):
             self.assertIn('其他草稿选择不同款号', state['product_warning'])
             with self.assertRaisesRegex(InputError, '其他草稿选择不同款号'):
                 self.slot_plan(old)
-        self.assert_zip(self.pipeline.retry_package(approved['task_id'], background=False),
-                        {'B012345672.MAIN.png': main})
+        with self.assertRaisesRegex(InputError, '其他草稿选择不同款号'):
+            self.pipeline.retry_package(approved['task_id'], background=False)
 
         added = self.write_image(root / 'Red-3.png', 108)
         corrected = self.drops.apply(self.drops.preview([str(root)], correction['session_id'])['preview_id'])
@@ -218,6 +415,31 @@ class MergeProvenanceTests(unittest.TestCase):
         # A task-specific explicit selection stays bound to its selected image.
         explicit = self.sessions.confirm_product(old_selection['session_id'], 'B2')
         self.assert_zip(self.start(self.slot_plan(explicit)), {'B012345672.MAIN.png': main})
+
+    def test_ordinary_retry_rejects_a_newer_verified_conflicting_whole_folder_choice(self):
+        auto, _ = self.merged()
+        plan = self.pipeline.prepare(auto['session_id'], 'package', output_root=self.output)
+        with patch('archive_stage.write_batch', side_effect=OSError('synthetic ZIP failure')):
+            failed = self.start(plan)
+        self.assertEqual(failed['status'], 'package-failed')
+        corrected = self.sessions.open_root(auto['root'])
+        self.sessions.confirm_product(corrected['session_id'], 'A1')
+        with self.assertRaisesRegex(InputError, '其他草稿选择不同款号'):
+            self.pipeline.retry_package(failed['task_id'], background=False)
+        self.assertFalse(Path(plan['delivery_root']).exists())
+
+    def test_fixed_retry_preserves_an_unrelated_added_color_and_ignores_a_subset_choice(self):
+        auto, _ = self.merged()
+        root = Path(auto['root'])
+        with patch('image_zip.write_archives', side_effect=OSError('synthetic ZIP failure')):
+            failed = self.start(self.slot_plan(auto))
+        self.assertEqual(failed['status'], 'package-failed')
+        subset = self.drops.apply(self.drops.preview([str(root / 'Red-1.png')])['preview_id'])['session']
+        self.sessions.confirm_product(subset['session_id'], 'A1')
+        extra = self.write_image(root / 'Blue-1.png', 99)
+        self.drops.apply(self.drops.preview([str(extra)], auto['session_id'])['preview_id'])
+        self.assert_zip(self.pipeline.retry_package(failed['task_id'], background=False),
+                        {'B012345672.MAIN.png': root / 'Red-1.png'})
 
     def test_new_source_confirmation_invalidates_an_already_open_merge_preview(self):
         original, _ = self.merged()

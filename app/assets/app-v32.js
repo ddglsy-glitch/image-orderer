@@ -10,6 +10,7 @@ function notice(text,error=false){$('notice').textContent=text;$('notice').class
 function busy(value,text='正在处理…'){ $('busy').hidden=!value;$('busy-text').textContent=text; }
 async function api(path,data){const response=await fetch(path,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:data===undefined?undefined:JSON.stringify(data),credentials:'same-origin'});const value=await response.json();if(!response.ok)throw Error(value.error||`请求失败 ${response.status}`);M.registerColorKeys(value?.color_keys??value?.session?.color_keys);return value;}
 function titleOf(f){return f.source_path.split(/[\\/]/).pop();}
+function outputVersion(job) { return job.zip_output?.split(/[\\/]/).pop(); }
 function paint(color){let h=0;for(const c of color||'')h=(31*h+c.codePointAt(0))>>>0;return `hsl(${h%360} 43% 38%)`;}
 function productColors(){return Object.keys(S.catalog.products[S.session?.product]?.colors||{});}
 function distinctColorLabels(labels){
@@ -48,6 +49,18 @@ function showTrackedBatch(session, job, syncing) {
   if (S.working !== wasWorking || hadSyncError) render();
   renderResult();
 }
+function showBatchSyncError(session, error) {
+  if (error.message === session.batch_sync_error) return;
+  session.batch_sync_error = error.message;
+  render();
+  renderResult();
+}
+function draftPredatesBatch(state, job) {
+  return job?.session_id === state.session_id && (
+    (Number.isInteger(job.revision_after) && job.revision_after > state.revision) ||
+    ((job.status === 'undone' || job.naming_undo_status === 'undone') && state.history?.includes(job.task_id))
+  );
+}
 function refreshRetryStatus(session, deferred = false) {
   const request = ++retryStatusEpoch, epoch = S.dirty, revision = session.revision;
   const current = () => request === retryStatusEpoch && S.session === session && S.dirty === epoch &&
@@ -76,7 +89,7 @@ function refreshRetryStatus(session, deferred = false) {
         const job = jobId ? await api('/api/task/'+jobId) : null;
         if (!current()) return;
         if (!idle()) return again(500);
-        if (job && job.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
+        if (job && (job.task_id !== jobId || job.session_id !== session.session_id)) throw Error('本机批次不属于当前草稿');
         const running = batchRunning(job);
         showTrackedBatch(session, job, Boolean(job) && !running);
         if (running) return again(500);
@@ -91,14 +104,24 @@ function refreshRetryStatus(session, deferred = false) {
           const next = await api('/api/task/'+visibleId);
           if (!current()) return;
           if (!idle()) return again(500);
-          if (next.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
+          if (next.task_id !== visibleId || next.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
           const running = batchRunning(next);
           showTrackedBatch(session, next, !running);
           if (running) return again(500);
-          if (['task_id','status','started_at','pack_preview_id','revision_after'].some(key => next[key] !== previous?.[key]))
+          if (['task_id','status','started_at','pack_preview_id','revision_after','naming_undo_status','recovery_status']
+            .some(key => next[key] !== previous?.[key]))
             return again(0);
         }
-        if (latest.revision !== session.revision) setSession(latest);
+        if (draftPredatesBatch(latest, S.job)) throw Error('草稿版本落后于已完成的批次，请重新同步');
+        if (latest.revision !== session.revision) {
+          if (latest.catalog_version !== session.catalog_version) {
+            const catalog = await catalogForVersion(latest.catalog_version);
+            if (!current()) return;
+            if (!idle()) return again(500);
+            showCatalog(catalog);
+          }
+          setSession(latest);
+        }
         showTrackedBatch(S.session, S.job, false);
       }
       if (latest.retry_status_unavailable) {
@@ -108,12 +131,8 @@ function refreshRetryStatus(session, deferred = false) {
         presentRetryStatus(S.session, latest);
       }
     } catch (error) {
-      if (current() && idle() && (session.batch_sync_pending || batchRunning(S.job))
-          && error.message !== session.batch_sync_error) {
-        session.batch_sync_error = error.message;
-        render();
-        renderResult();
-      }
+      if (current() && idle() && (session.batch_sync_pending || batchRunning(S.job)))
+        showBatchSyncError(session, error);
       again();
     }
   }
@@ -133,9 +152,8 @@ function presentRetryStatus(session, latest) {
   session.retry_status_unavailable = false;
   renderResult();
 }
-async function finishBatchView(task) {
-  const session = S.session;
-  if (session?.session_id !== task.session_id) return;
+async function finishBatchView(task, session) {
+  if (S.session !== session || session.session_id !== task.session_id) return;
   if (S.saved !== S.dirty) {
     S.job = task;
     renderResult();
@@ -168,15 +186,35 @@ async function flush(confirmedProduct = null) {
       }
       choice = null;
       session.content_revision = saved.content_revision;
+      if (Object.hasOwn(saved, 'catalog_version')) session.catalog_version = saved.catalog_version;
       S.saved = epoch;
       if (Object.hasOwn(saved, 'retry_job') || saved.retry_status_unavailable) applyRetryStatus(session, saved);
       $('save-state').textContent = S.saved === S.dirty ? '草稿已保存到本机' : '仍有修改等待保存';
+    }
+    const version = session?.catalog_version;
+    if (S.session === session && version && S.catalog.version !== version) {
+      try {
+        const catalog = await catalogForVersion(version);
+        if (S.session !== session || session.catalog_version !== version) return;
+        showCatalog(catalog);
+        render();
+      } catch (error) {
+        if (S.session === session) notice('草稿已保存，报告暂时无法显示：'+error.message,true);
+      }
     }
   });
   return saveQueue;
 }
 async function recent(){const values=await api('/api/recent');$('recent').innerHTML=values.map(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`).join('')||'<small>尚无任务，先选择目录。</small>';}
-async function syncCatalog(state){S.catalog=await api('/api/catalog'+(state.catalog_version?'?version='+state.catalog_version:''));$('products').innerHTML=Object.keys(S.catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');}
+async function catalogForVersion(version) {
+  if (version && S.latestCatalog?.version === version) return S.latestCatalog;
+  return api('/api/catalog'+(version ? '?version='+encodeURIComponent(version) : ''));
+}
+function showCatalog(catalog) {
+  S.catalog = catalog;
+  $('products').innerHTML = Object.keys(catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');
+}
+async function syncCatalog(state){showCatalog(await catalogForVersion(state.catalog_version));}
 function setSession(state){
   if (S.session?.session_id !== state.session_id) {
     S.job = null;
@@ -196,11 +234,14 @@ async function installSession(state){
     try { job = await api('/api/task/'+jobId); }
     catch (error) { jobError = error.message; }
   }
+  if (job?.session_id !== state.session_id) job = null;
+  const staleLayout = draftPredatesBatch(state, job);
+  if (staleLayout) state.batch_sync_pending = true;
   await syncCatalog(state);
   setSession(state);
-  S.job = job?.session_id === state.session_id ? job : null;
+  S.job = job;
   renderResult();
-  if ((jobError || batchRunning(S.job)) && !state.retry_status_unavailable) refreshRetryStatus(state, true);
+  if ((jobError || staleLayout || batchRunning(job)) && !state.retry_status_unavailable) refreshRetryStatus(state, true);
   if (jobError) notice('已打开草稿，批次记录暂时无法读取：'+jobError,true);
 }
 async function loadSession(id){
@@ -213,7 +254,12 @@ async function loadSession(id){
   } finally { busy(false); }
 }
 async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();await recent();notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
-function card(f){const checked=S.checked.has(f.id),n=f.position,label=n===null?'额外':S.display==='numbers'?n:M.slot(n);return `<article class="card ${n!==null?'marked':''} ${checked?'checked':''}" draggable="true" data-file="${esc(f.id)}" style="--paint:${paint(f.color)}"><input class="card-check" type="checkbox" data-check="${esc(f.id)}" aria-label="勾选 ${esc(titleOf(f))}" ${checked?'checked':''}><span class="badge">${esc(label)}</span>${f.supported&&!S.failed.has(f.id)?`<img src="/api/image/${S.session.session_id}/${f.id}?v=${encodeURIComponent(f.sha256||f.id)}" loading="lazy" draggable="false" alt="${esc(titleOf(f))}">`:`<div class="invalid">${esc(f.preview_error||'格式不支持或无法预览')}<br>只能保留原名归档</div>`}<div class="name">${esc(titleOf(f))}</div><div class="meta">${esc(f.color||'待指定颜色')} ${n===null?'· 不改名':`· ${M.slot(n)}`}</div><button class="zoom" data-zoom="${f.id}">放大</button><div style="clear:both"></div></article>`;}
+function cardMeta(f) {
+  const candidates = Array.isArray(f.color_candidates) ? f.color_candidates : [];
+  const color = f.color || (candidates.length ? `待确认颜色：${candidates.join(' / ')}` : '待指定颜色');
+  return color + (f.position === null ? ' · 不改名' : ' · ' + M.slot(f.position));
+}
+function card(f){const checked=S.checked.has(f.id),n=f.position,label=n===null?'额外':S.display==='numbers'?n:M.slot(n);return `<article class="card ${n!==null?'marked':''} ${checked?'checked':''}" draggable="true" data-file="${esc(f.id)}" style="--paint:${paint(f.color)}"><input class="card-check" type="checkbox" data-check="${esc(f.id)}" aria-label="勾选 ${esc(titleOf(f))}" ${checked?'checked':''}><span class="badge">${esc(label)}</span>${f.supported&&!S.failed.has(f.id)?`<img src="/api/image/${S.session.session_id}/${f.id}?v=${encodeURIComponent(f.sha256||f.id)}" loading="lazy" draggable="false" alt="${esc(titleOf(f))}">`:`<div class="invalid">${esc(f.preview_error||'格式不支持或无法预览')}<br>只能保留原名归档</div>`}<div class="name">${esc(titleOf(f))}</div><div class="meta">${esc(cardMeta(f))}</div><button class="zoom" data-zoom="${f.id}">放大</button><div style="clear:both"></div></article>`;}
 
 const cardCache=new Map(),boardCache=new Map();let cacheSession=null;
 function reconcile(parent,nodes){
@@ -230,7 +276,7 @@ function imageCard(f){
   node.querySelector('.card-check').checked=S.checked.has(f.id);
   node.querySelector('.badge').textContent=f.position===null?'额外':S.display==='numbers'?f.position:M.slot(f.position);
   node.querySelector('.name').textContent=titleOf(f);
-  node.querySelector('.meta').textContent=(f.color||'待指定颜色')+(f.position===null?' · 不改名':' · '+M.slot(f.position));
+  node.querySelector('.meta').textContent=cardMeta(f);
   return node;
 }
 function colorBoard(color){
@@ -298,14 +344,58 @@ function renderResult(){
 
 async function preview(action,advanced=false){if(S.scope.mode==='colors'&&!S.scope.colors.length)throw Error('请至少选择一个处理颜色');if(action!=='organize'&&!S.output_root){if(!await chooseOutput())return;}if(!advanced&&S.files.some(f=>M.allows(S.scope,f.color)&&f.position!==null&&S.failed.has(f.id)))throw Error('有入槽图片无法预览，请移到额外区或检查原文件');await flush();const body={session_id:S.session.session_id,action,scope:S.scope};if(advanced){const ids=[...S.checked];if(!ids.length)throw Error('请先勾选图片');const find=$('find-text').value;if(!find)throw Error('查找内容不能为空');const isRegex=$('replace-mode').value==='regex',source=isRegex?find:find.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),regex=new RegExp(source,'g'+($('ignore-case').checked?'i':''));const replacement=$('replace-text').value;body.operation='rename-only';body.targets=S.files.filter(f=>ids.includes(f.id)).map(f=>{const name=titleOf(f),dot=name.lastIndexOf('.'),stem=name.slice(0,dot),ext=name.slice(dot);return {id:f.id,name:stem.replace(regex,isRegex?replacement:()=>replacement)+ext};});}busy(true,'正在预检文件名、位置和 ASIN…');try{S.preview=await api('/api/preview',body);$('preview-title').textContent=advanced?'检查高级改名':action==='package'?'检查整理与 ASIN 图包':action==='images'?'检查整理与 ASIN 图片':'检查本次整理';if (window.drawOrganizePreview34) window.drawOrganizePreview34(S.preview, action); else {$('preview-root').textContent=S.preview.root+(S.preview.delivery_root?'\n输出：'+S.preview.delivery_root:'');const selected=S.preview.summary.filter(r=>!r.extra).length,extras=S.preview.summary.filter(r=>r.extra).length;$('preview-summary').textContent=`处理颜色：${S.preview.handled_colors.map(c=>c||'待指定颜色').join('、')}；保持不动：${S.preview.untouched_colors.map(c=>c||'待指定颜色').join('、')||'无'}。\n${selected} 张处理，${extras} 张保留原名归档。${action!=='organize'?`预计 ${S.preview.asin_count} 个 ASIN、${S.preview.output_count} 张上传图片。`:'本次不生成 ZIP。'}`;$('preview-rows').innerHTML=S.preview.summary.map(r=>`<tr><td>${esc(r.old)}</td><td>${esc(r.new)}</td><td>${esc(r.color||'未指定')} ${r.extra?'额外 / 不改名':esc(r.slot||'文字替换')}</td></tr>`).join('');}$('execute').textContent=action==='package'?'确认整理并生成 ZIP':action==='images'?'确认整理并生成 ASIN 图片':'确认执行整理';$('preview-dialog').showModal();}finally{busy(false);}}
 
-async function pollJob(id){
- S.working=true;render();let task;
- try{do{task=await api('/api/task/'+id);S.job=task;renderResult();if(!batchRunning(task))break;await new Promise(r=>setTimeout(r,400));}while(true);
- await finishBatchView(task);await recent();if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
- }finally{S.working=false;render();renderResult();}
+async function pollJob(task, session = S.session) {
+  if (!session || S.session !== session || task.session_id !== session.session_id) return;
+  const id = task.task_id;
+  session.retry_status_unavailable = true;
+  showTrackedBatch(session, task, !batchRunning(task));
+  while (batchRunning(task)) {
+    if (S.session !== session) return;
+    try {
+      const next = await api('/api/task/'+id);
+      if (S.session !== session) return;
+      if (next.task_id !== id || next.session_id !== session.session_id) throw Error('批次状态与提交的草稿不一致');
+      task = next;
+      showTrackedBatch(session, task, !batchRunning(task));
+    } catch (error) {
+      if (S.session !== session) return;
+      showBatchSyncError(session, error);
+      refreshRetryStatus(session, true);
+      return;
+    }
+    if (batchRunning(task)) await new Promise(resolve => setTimeout(resolve,400));
+  }
+  await finishBatchView(task, session);
+  await recent();
+  if (S.session?.session_id === task.session_id && task.status.endsWith('failed'))
+    notice(task.error || '执行失败',true);
 }
 
-async function execute(){if(S.working)return;if(!S.preview)throw Error('请重新预览');const previewId=S.preview.preview_id;S.working=true;render();try{const task=await api('/api/run',{preview_id:previewId});$('preview-dialog').close();await pollJob(task.task_id);}finally{S.working=false;render();}}
+async function submitBatch(request, onAccepted) {
+  const session = S.session;
+  if (!session || S.working) return;
+  S.working = true;
+  render();
+  try {
+    await flush();
+    if (S.session !== session) return;
+    const task = await request();
+    if (S.session !== session) return;
+    if (task.session_id !== session.session_id) throw Error('提交的批次不属于当前草稿');
+    onAccepted?.();
+    await pollJob(task, session);
+  } finally {
+    S.working = false;
+    render();
+    renderResult();
+  }
+}
+async function execute(){
+  if(S.working)return;
+  if(!S.preview)throw Error('请重新预览');
+  const previewId=S.preview.preview_id;
+  return submitBatch(() => api('/api/run',{preview_id:previewId}), () => $('preview-dialog').close());
+}
 async function downloadOrder(confirmed){await flush();const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({session_id:S.session.session_id,kind:confirmed?'confirmed':'draft',preview_id:confirmed?S.preview?.preview_id:undefined})});if(!response.ok){const value=await response.json();throw Error(value.error||'导出失败');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=S.session.root.split(/[\\/]/).pop()+(confirmed?'-确认清单.json':'-草稿.json');document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出，包含完整原图路径和任务 ID。');}
 function library(){const text=$('color-search').value.trim().toLowerCase(),names=[...new Set([...S.catalog.basic_colors.map(r=>r[0]),...S.catalog.all_colors])];$('color-library').innerHTML=names.filter(c=>c.toLowerCase().includes(text)||(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'').includes(text)).slice(0,150).map(c=>`<button data-color="${esc(c)}">${esc(c)} <small>${esc(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'')}</small></button>`).join('')||'<small>没有匹配项，可直接使用输入的新名称。</small>';}
 async function useColor(color){
@@ -415,20 +505,16 @@ $('result').onclick=guarded(async e=>{
   const jobId = action === 'retry-output' ? S.session.retry_job : job.task_id;
   if (!jobId) return;
   if (opensOutput) {
-    await api('/api/open-output',{job_id:jobId,...(action === 'images' ? {which:'images'} : {})});
+    await api('/api/open-output',{job_id:jobId,...(action === 'images' ? {which:'images'} : {version:outputVersion(job)})});
   } else if (action === 'pack') {
     busy(true,'正在检查成品…');
     try { await inspectOutput(); } finally { busy(false); }
   } else if (action === 'retry' || action === 'retry-output') {
-    S.working = true;
-    render();
-    try {
-      await flush();
+    await submitBatch(() => {
       if (S.session.retry_status_unavailable) throw Error('正在核对输出重试条件，请稍候。');
       if (S.session.retry_job !== jobId) throw Error('本批原图片、位置或映射已变化，请重新预览。');
-      const task = await api('/api/retry',{job_id:jobId});
-      await pollJob(task.task_id);
-    } finally { S.working = false; render(); }
+      return api('/api/retry',{job_id:jobId});
+    });
   } else if (action === 'undo') {
     busy(true,'正在恢复本批文件名…');
     try {
@@ -504,13 +590,7 @@ async function inspectOutput(){packPreview=await api('/api/output/preview',{job_
 $('pack-apply').onclick=guarded(async()=>{
   if(S.working||!packPreview)return;
   const preview=packPreview;
-  S.working=true;render();
-  try {
-    await flush();
-    const task=await api('/api/output/package',{preview_id:preview.preview_id});
-    $('pack-dialog').close();
-    await pollJob(task.task_id);
-  } finally {S.working=false;render();}
+  return submitBatch(() => api('/api/output/package',{preview_id:preview.preview_id}), () => $('pack-dialog').close());
 });
 
 function renderScope(){

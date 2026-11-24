@@ -5,6 +5,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -14,6 +15,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from drops_v34 import Drops
 from image_zip import InputError, load_json, sha256
+from pipeline_v32 import copy_verified
 from rename_files import durable_json
 from session_v34 import Sessions
 
@@ -120,6 +122,138 @@ drops_v34.copy_verified = stop_copy
         self.assertEqual(sha256(unexpected), self.source_hash)
         self.assertTrue(previous.is_dir())
         self.assertTrue(self.journal.is_file())
+
+    def test_unowned_partial_with_an_expected_filename_is_preserved(self):
+        self.interrupt("""
+def stop_copy(*args, **kwargs):
+    os._exit(72)
+drops_v34.copy_verified = stop_copy
+""")
+        self.assertIsNotNone(load_json(self.journal)['stage_file_id'])
+        unrelated = self.stage / (self.source.name + '.partial')
+        unrelated.write_bytes(b'independent temp bytes')
+        reopened = self.sessions.load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertIn(str(unrelated), reopened['drop_recovery_warning'])
+        with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+            self.drops.apply(self.token)
+        self.assertEqual(unrelated.read_bytes(), b'independent temp bytes')
+        self.assertTrue(self.journal.is_file())
+
+    def test_exit_after_exclusive_partial_creation_reopens_last_saved_draft(self):
+        self.interrupt("""
+open_path = Path.open
+def stop_after_exclusive_open(path, mode='r', *args, **kwargs):
+    stream = open_path(path, mode, *args, **kwargs)
+    if mode == 'xb' and path.name.endswith('.partial'):
+        os._exit(72)
+    return stream
+Path.open = stop_after_exclusive_open
+""")
+        partial = self.stage / (self.source.name + '.partial')
+        self.assertTrue(partial.is_file())
+        self.assertNotIn(self.source.name, load_json(self.journal)['copy_file_ids'])
+        reopened = Sessions(self.workspace).load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertEqual(reopened['revision'], self.state['revision'])
+        self.assertIn(str(partial), reopened['drop_recovery_warning'])
+        self.sessions.persist(reopened)
+        self.assertNotIn('drop_recovery_warning', load_json(self.sessions.file(self.sid)))
+
+        resume = self.drops.preview([str(self.root)])
+        restored = self.drops.apply(resume['preview_id'], 'resume')['session']
+        self.assertEqual(restored['session_id'], self.sid)
+        self.assertEqual(restored['files'], self.state['files'])
+        self.assertIn(str(partial), restored['drop_recovery_warning'])
+        journal_before = self.journal.read_bytes()
+        with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+            self.drops.apply(self.token)
+        with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+            self.drops.preview([str(self.external)], self.sid)
+        self.assertEqual(self.journal.read_bytes(), journal_before)
+        self.assertTrue(partial.is_file())
+        self.assertFalse(self.final.exists())
+
+        kept = self.stage.parent / 'held-by-user.partial'
+        partial.rename(kept)
+        self.assert_reopen_and_reapply()
+        self.assertEqual(kept.read_bytes(), b'')
+
+    def test_interrupted_partial_is_removed_only_after_recording_its_identity(self):
+        self.interrupt("""
+from pipeline_v32 import copy_verified
+def stop_copy(*args, record_temporary, **kwargs):
+    def stop_after_record(temporary, file_id):
+        record_temporary(temporary, file_id)
+        os._exit(72)
+    copy_verified(*args, record_temporary=stop_after_record, **kwargs)
+drops_v34.copy_verified = stop_copy
+""")
+        partial = self.stage / (self.source.name + '.partial')
+        self.assertTrue(partial.is_file())
+        self.assertIn(self.source.name, load_json(self.journal)['copy_file_ids'])
+        self.assert_reopen_and_reapply()
+
+    def test_legacy_directory_owner_does_not_establish_partial_file_ownership(self):
+        self.stage.mkdir()
+        (self.stage / '.glassbox-drop').write_text(self.token)
+        durable_json(self.journal, {'preview_id': self.token})
+        unrelated = self.stage / (self.source.name + '.partial')
+        unrelated.write_bytes(b'independent temp bytes')
+        with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+            self.sessions.load(self.sid)
+        self.assertEqual(unrelated.read_bytes(), b'independent temp bytes')
+        self.assertTrue(self.journal.is_file())
+
+    def test_upgrade_recovers_draft_with_stage_identity_but_no_copy_identities(self):
+        self.interrupt("""
+def stop_copy(*args, **kwargs):
+    os._exit(72)
+drops_v34.copy_verified = stop_copy
+""")
+        journal = load_json(self.journal)
+        self.assertIsNotNone(journal['stage_file_id'])
+        journal.pop('copy_file_ids')
+        durable_json(self.journal, journal)
+        partial = self.stage / (self.source.name + '.partial')
+        partial.write_bytes(b'incomplete bytes from an older copy')
+
+        reopened = Sessions(self.workspace).load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertEqual(reopened['revision'], self.state['revision'])
+        self.assertIn(str(partial), reopened['drop_recovery_warning'])
+        with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+            self.drops.apply(self.token)
+        self.assertEqual(load_json(self.journal), journal)
+        self.assertFalse(self.final.exists())
+
+        kept = self.stage.parent / 'held-upgrade.partial'
+        partial.rename(kept)
+        self.assert_reopen_and_reapply()
+        self.assertEqual(kept.read_bytes(), b'incomplete bytes from an older copy')
+
+    def test_publish_rejects_an_unapproved_picture_without_changing_the_draft(self):
+        unrelated = self.stage / 'unapproved.png'
+
+        def insert_foreign_picture(*args, **kwargs):
+            copy_verified(*args, **kwargs)
+            Image.new('RGB', (4, 4), 'green').save(unrelated)
+
+        with patch('drops_v34.copy_verified', side_effect=insert_foreign_picture):
+            with self.assertRaisesRegex(InputError, 'unapproved.png'):
+                self.drops.apply(self.token)
+        self.assertTrue(self.journal.is_file())
+        self.assertFalse(self.final.exists())
+        self.assertTrue(unrelated.is_file())
+        with Image.open(unrelated) as image:
+            self.assertEqual(image.getpixel((0, 0)), (0, 128, 0))
+        saved = load_json(self.sessions.file(self.sid))
+        self.assertEqual(saved['files'], self.state['files'])
+        self.assertEqual(saved['revision'], self.state['revision'])
+        self.assertNotIn(self.token, saved.get('drop_receipts', []))
+
+        unrelated.unlink()
+        self.assert_reopen_and_reapply()
 
     def test_exit_after_publish_before_session_write_rolls_back(self):
         self.interrupt("""

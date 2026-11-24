@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 import catalog_data
@@ -115,6 +116,8 @@ def transition(record, record_path, destination, *, fault_after=None):
 
 
 class Pipeline:
+    retry_mapping_guard = None
+
     def __init__(self, sessions):
         self.sessions: Sessions = sessions
         self.workspace = sessions.workspace
@@ -206,6 +209,7 @@ class Pipeline:
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, "任务正在执行")
             state = self.sessions.load(session_id)
+            self.sessions.require_recovered_sources(self.sessions.allowed(state))
             self.sessions.verify(state)
             root = Path(state["root"])
             require(len({tuple(f["file_id"]) for f in state["files"]}) == len(state["files"]), "多张图片指向同一文件，无法安全整理")
@@ -310,6 +314,7 @@ class Pipeline:
             state = self.sessions.load(plan["session_id"])
             require(state["revision"] == plan["revision"], "预览之后布局已变更，请重新预览")
             require(plan["session_id"] not in self.sessions.busy and path_key(plan["root"]) not in self.running_roots, "这个图片目录已有任务正在执行")
+            self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
             self.sessions.verify(state)
             if plan.get("catalog_file"):
                 require(sha256(plan["catalog_file"]) == plan["mapping_sha256"], "映射文件在预览后已变化，请重新预览")
@@ -345,9 +350,32 @@ class Pipeline:
             # Image streaming uses this same lock, so our own previews cannot hold
             # Windows file handles open while the transaction renames a picture.
             with self.sessions.lock:
-                return self._execute_locked(plan, fault_after=fault_after)
+                return self._execute_transaction(plan, fault_after=fault_after)
         finally:
             self._release(plan)
+
+    def _execute_transaction(self, plan, **kwargs):
+        journal = self.task_path(plan['job_id']) / 'task.json'
+        with ExitStack() as leases:
+            try:
+                for root in dict.fromkeys([plan['root'], *plan['allowed_roots']]):
+                    leases.enter_context(self.sessions.lock_root(root))
+                self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
+                current = self.sessions.load(plan['session_id'])
+                require(current['revision'] == plan['revision'], '预览之后布局已变更，请重新预览')
+                if plan.get('catalog_file'):
+                    require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '映射文件在预览后已变化，请重新预览')
+            except (OSError, ValueError) as exc:
+                task = load_json(journal)
+                failed = dict(task, status='organize-failed', error=str(exc), recovery_status='prepared')
+                task_journal.compare_and_write(journal, task, failed, durable_json)
+                return
+            return self._execute_locked(plan, **kwargs)
+
+    def _export_confirmed_order(self, state, plan):
+        if 'scope' in plan:
+            state = {**state, 'scope': plan['scope']}
+        return self.sessions.export(state, confirmed=True)
 
     def _execute_locked(self, plan, *, fault_after=None):
         job = self.task_path(plan["job_id"])
@@ -374,7 +402,7 @@ class Pipeline:
                 state["history"].append(plan["job_id"])
                 state.update(revision=state["revision"] + 1, last_job=plan["job_id"])
                 self.sessions.verify(state)
-                durable_json(job / "order-after-organize-v3.json", self.sessions.export(state, confirmed=True))
+                durable_json(job / "order-after-organize-v3.json", self._export_confirmed_order(state, plan))
                 with (job / "file-changes.csv").open("w", encoding="utf-8-sig", newline="") as stream:
                     writer = csv.DictWriter(stream, fieldnames=["old", "new", "sha256", "size"], extrasaction="ignore")
                     writer.writeheader()
@@ -453,7 +481,12 @@ class Pipeline:
             self.running_roots.add(path_key(state["root"]))
             def run():
                 try:
-                    self._package(plan, state, task)
+                    with self.sessions.lock, self.sessions.lock_session(state['session_id']):
+                        current = self.sessions.load(state['session_id'])
+                        require(current['last_job'] == job_id and current['revision'] == task['revision_after'],
+                                '整理后任务已有变化，不能用过期批次重试')
+                        self._check_retry_product(current, plan, task)
+                        self._package(plan, current, task)
                 except Exception as exc:
                     latest = self.task(job_id)
                     latest.update(status="package-failed", error=str(exc))
@@ -465,6 +498,14 @@ class Pipeline:
             else:
                 run()
             return self.task(job_id)
+
+    def _check_retry_product(self, state, plan, task):
+        check = getattr(self.sessions, 'check_retry_product', None)
+        if check:
+            selected = {row['id'] for row in plan['summary'] if row.get('slot')} if 'summary' in plan else None
+            check(state, plan.get('created_at') or task.get('created_at'), selected_ids=selected)
+        if self.retry_mapping_guard:
+            self.retry_mapping_guard(plan, state)
 
     def _claim_undo_work(self, task):
         require(not undo_work_running(task), '本批正在恢复命名')
@@ -482,18 +523,23 @@ class Pipeline:
             durable_json(journal, latest)
 
     def undo(self, job_id):
-        with self.guard, self.sessions.lock:
+        with self.guard, self.sessions.lock, ExitStack() as leases:
             task = self.task(job_id)
             require(not batch_is_running(task), '本批正在执行')
             session_id = task["session_id"]
+            leases.enter_context(self.sessions.lock_session(session_id))
+            task = self.task(job_id)
             require(session_id not in self.sessions.busy, "任务正在执行")
             state = self.sessions.load(session_id)
             require(path_key(state["root"]) not in self.running_roots, "同一图片目录有其他批次正在执行")
             record_path = self.task_path(job_id) / "organize-record.json"
             record = load_json(record_path)
+            for root in record['allowed_roots']:
+                leases.enter_context(self.sessions.lock_root(root))
             require(record["status"] in {"applied", "moving", "needs-recovery"}, "该批次尚未执行或已经撤销")
             require(state["last_job"] == job_id or record["status"] in {"moving", "needs-recovery"}, "请先撤销较新的整理批次")
             if record["status"] == "applied":
+                self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
                 self.sessions.verify(state)
             journal = self._claim_undo_work(task)
             changes = {}

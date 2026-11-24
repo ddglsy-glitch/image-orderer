@@ -14,6 +14,8 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 import local_app_v3 as legacy
+import archive_stage
+import image_zip
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v32 import Pipeline
@@ -46,6 +48,59 @@ class LocalServer(legacy.LocalServer):
 
 
 class Handler(legacy.Handler):
+    def zip_delivery(self, task, version):
+        job = self.server.pipeline.task_path(task["task_id"]).resolve()
+        parent = Path(task.get("delivery_root") or job).resolve()
+        current = Path(task.get("zip_output") or parent)
+        version = version or current.name
+
+        # Reviewed ZIPs publish in distinct folders. The matching saved
+        # confirmation belongs to this job and survives later packaging.
+        match = re.fullmatch(r"ZIP-([0-9a-f]{12})", version)
+        if not match:
+            require(version == current.name, "成果版本已变化，请刷新批次")
+            return current.resolve(), None
+        prefix = match[1]
+        receipts = [file for file in job.glob(f'pack-{prefix}*.json')
+                    if re.fullmatch(r'pack-[0-9a-f]{32}', file.stem)]
+        require(len(receipts) == 1, "找不到该版本的成果记录，请刷新批次")
+        preview_id = receipts[0].stem.removeprefix('pack-')
+        receipt = load_json(receipts[0])
+        require(receipt.get('preview_id') == preview_id and receipt.get('task_id') == task['task_id'],
+                "成果版本与当前批次不匹配")
+        folder = parent / version
+        require(folder.is_dir() and folder.resolve() == folder, "该版本的 ZIP 目录不存在")
+        return folder, receipt
+
+    @staticmethod
+    def zip_package(task, folder, receipt, index):
+        if receipt is None:
+            files = task.get('zip_files', [])
+            require(0 <= index < len(files), "本批没有该 ZIP")
+            path = Path(files[index])
+            packages = task.get('packages', [])
+            matched = next((item for item in packages if item['name'] == path.name), None)
+            # Some older versions kept the staging names in delivery order.
+            if matched is None and len(packages) == len(files):
+                matched = packages[index]
+            require(matched is not None, '找不到该 ZIP 的交付校验记录')
+            return path, matched
+        packages = receipt.get('packages')
+        if packages is None:
+            # Older reviewed receipts saved the approved image inventory only.
+            entries = list(receipt['files'].values())
+            for split in (archive_stage.split_entries, image_zip.split_entries):
+                batches = split(entries)
+                names = archive_stage.archive_names(task['product'], len(batches))
+                try:
+                    packages = archive_stage.verified_delivery(folder, dict(zip(names, batches)))
+                    break
+                except (OSError, ValueError):
+                    continue
+            require(packages is not None, '该版本的 ZIP 与原交付图片清单不同')
+        require(0 <= index < len(packages), "本批没有该 ZIP")
+        return folder / packages[index]['name'], packages[index]
+
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path not in {"/", "/api/health", "/api/settings", "/assets/app-v32.js", "/assets/order-model-v32.js"} and not url.path.startswith("/api/download/"):
@@ -73,13 +128,14 @@ class Handler(legacy.Handler):
                 require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
                 task = self.server.pipeline.task(parts[3])
                 index = int(parts[4])
-                require(0 <= index < len(task.get("zip_files", [])), "本批没有该 ZIP")
-                path = Path(task["zip_files"][index]).resolve()
+                folder, receipt = self.zip_delivery(task, parse_qs(url.query).get('version', [None])[0])
+                path, expected = self.zip_package(task, folder, receipt, index)
+                require(path.resolve() == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
                 roots = [self.server.pipeline.task_path(task["task_id"]).resolve()]
                 if task.get("delivery_root"):
                     roots.append(Path(task["delivery_root"]).resolve())
                 require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")
-                self.send_file(path, download=True)
+                self.send_file(path, download=True, expected=expected)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
@@ -150,7 +206,10 @@ class Handler(legacy.Handler):
             else:
                 task = self.server.pipeline.task(data["job_id"])
                 job = self.server.pipeline.task_path(task["task_id"]).resolve()
-                destination = Path(task.get("images_dir") if data.get("which") == "images" else task.get("zip_output") or task.get("delivery_root") or job).resolve()
+                if data.get("which") == "images":
+                    destination = Path(task.get("images_dir")).resolve()
+                else:
+                    destination, _ = self.zip_delivery(task, data.get('version'))
                 allowed = [job] + ([Path(task["delivery_root"]).resolve()] if task.get("delivery_root") else [])
                 require(destination.is_dir() and any(destination.is_relative_to(p) for p in allowed), "输出目录不存在或超出本批范围")
                 if os.name == "nt":

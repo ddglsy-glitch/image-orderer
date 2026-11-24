@@ -150,7 +150,7 @@ def sku_color(sku, spu):
     return "-".join(segments)
 
 
-def read_mapping(path, spu=None, sheet=None):
+def read_mapping(path, spu=None, sheet=None, *, exact_product=False):
     path = Path(path)
     if path.suffix.lower() == ".json":
         value = load_json(path)
@@ -172,18 +172,24 @@ def read_mapping(path, spu=None, sheet=None):
         for key in ("asin", "sku", "msku"):
             require(headers.count(key) <= 1, f"重复表头：{key}")
         require("asin" in headers and ("sku" in headers or "msku" in headers), "Excel 需要 ASIN 和 SKU/MSKU 表头")
-        output = {}
+        matches, spellings = [], set()
         for n, row in enumerate(rows, 2):
             def cell(name):
                 return str(row[headers.index(name)] or "").strip() if name in headers else ""
             sku, msku = cell("sku"), cell("msku")
-            relevant = any(sku_color(s, spu) is not None for s in (sku, msku) if s)
-            if not relevant:
+            prefixes = {s[:len(spu)] for s in (sku, msku) if s and sku_color(s, spu) is not None}
+            if not prefixes:
+                continue
+            spellings.update(prefixes)
+            matches.append((n, sku, msku, cell("asin"), prefixes))
+        exact_product = exact_product or len(spellings) > 1
+        output = {}
+        for n, sku, msku, asin, prefixes in matches:
+            if exact_product and spu not in prefixes:
                 continue
             require(not (sku and msku and sku != msku), f"第 {n} 行 SKU 与 MSKU 冲突")
             label = sku_color(sku or msku, spu)
             require(label, f"第 {n} 行无法从 SKU 提取颜色")
-            asin = cell("asin")
             require(asin, f"第 {n} 行 ASIN 为空")
             output.setdefault(label, []).append(asin)
         require(output, f"未找到款号 {spu} 的映射")

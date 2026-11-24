@@ -196,8 +196,8 @@ class ColorTests(unittest.TestCase):
         sid = state['session_id']
         with self.assertRaisesRegex(InputError, '颜色.*冲突'):
             self.pipeline.prepare(sid, 'package', output_root=self.output)
-        with self.assertRaisesRegex(InputError, '找不到唯一'):
-            self.pipeline.exports.prepare(sid, 'package', output_root=self.output)
+        with self.assertRaisesRegex(InputError, '颜色.*冲突'):
+            self.pipeline.exports.prepare(sid, 'package', colors=['Grey-purple'], slots=['PT06'], output_root=self.output)
         loaded = self.sessions.load(sid)
         self.assertEqual(loaded['files'], state['files'])
         state = loaded

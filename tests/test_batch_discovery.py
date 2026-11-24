@@ -129,6 +129,53 @@ class BatchDiscoveryTests(unittest.TestCase):
                 self.assertEqual(archive.read(archive.namelist()[0]), self.original.read_bytes())
         self.assertEqual(sha256(self.original), self.digest)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows transient directory rename errors')
+    def test_interrupted_slot_retry_tolerates_transient_delivery_rename_failure(self):
+        job_id = self.interrupt()
+        pipeline = self.initial.pipeline
+        task = pipeline.task(job_id)
+        self.assertEqual(task['status'], 'package-failed')
+        final = Path(task['delivery_root'])
+        original_rename = Path.rename
+        attempts = []
+
+        def rename(path, target):
+            if path.name == 'delivery' and target == final:
+                attempts.append(path)
+                if len(attempts) == 1:
+                    raise PermissionError(13, 'synthetic temporary access denied', str(path), 5)
+            return original_rename(path, target)
+
+        with patch.object(Path, 'rename', rename):
+            result = pipeline.retry_package(job_id, background=False)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(result['status'], 'packaged', result.get('error'))
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.read('SYNTH00001.MAIN.png'), self.original.read_bytes())
+        self.assertEqual(list(self.output.iterdir()), [final])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows transient directory rename errors')
+    def test_delivery_retry_preserves_a_competing_directory(self):
+        pipeline = self.initial.pipeline
+        plan = pipeline.exports.prepare(self.sid, 'images', output_root=self.output)
+        final = Path(plan['delivery_root'])
+        foreign = final / 'existing.txt'
+        original_rename = Path.rename
+
+        def rename(path, target):
+            if path.name == 'delivery' and target == final:
+                final.mkdir()
+                foreign.write_text('preserve me', encoding='utf-8')
+                raise PermissionError(13, 'synthetic sharing violation', str(path), 32)
+            return original_rename(path, target)
+
+        with patch.object(Path, 'rename', rename):
+            result = pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(result['status'], 'package-failed')
+        self.assertIn('不能覆盖', result['error'])
+        self.assertEqual(foreign.read_text(encoding='utf-8'), 'preserve me')
+        self.assertEqual(list(final.iterdir()), [foreign])
+
     def test_reconciling_older_failure_does_not_hide_newer_output(self):
         stale_id = self.interrupt()
         pipeline = self.initial.pipeline

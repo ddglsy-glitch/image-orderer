@@ -10,21 +10,30 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from image_zip import InputError, color_key, load_json, require, sha256, sku_color, write_json
+from image_zip import InputError, color_key, load_json, require, sha256, sku_color
+from rename_files import durable_json
+from task_journal import transaction
+
+CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
+CLEANER_SCHEMA = 4
 
 
 def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def report_rows(source):
+def sheet_rows(sheet):
+    for number, values in enumerate(sheet.iter_rows(values_only=True), 1):
+        yield number, [str(value).strip() if value is not None else "" for value in values]
+
+
+def numbered_report_rows(source):
     source = Path(source)
     if source.suffix.lower() == ".xlsx":
         import openpyxl
         book = openpyxl.load_workbook(source, read_only=True, data_only=True)
         try:
-            for values in book.worksheets[0].iter_rows(values_only=True):
-                yield [str(v).strip() if v is not None else "" for v in values]
+            yield from sheet_rows(book.worksheets[0])
         finally:
             book.close()
         return
@@ -32,20 +41,37 @@ def report_rows(source):
         prefix = probe.read(4)
     encoding = "utf-16" if prefix.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     with source.open(encoding=encoding, newline="") as stream:
-        first = stream.readline()
+        first = next((line for line in stream if line.replace(",", "").strip()), "")
         stream.seek(0)
-        yield from csv.reader(stream, delimiter="\t" if "\t" in first else ",")
+        reader = csv.reader(stream, delimiter="\t" if "\t" in first else ",")
+        number = 1
+        for cells in reader:
+            yield number, cells
+            number = reader.line_num + 1
+
+
+def report_rows(source):
+    for _, cells in numbered_report_rows(source):
+        yield cells
+
+
+def report_header(rows):
+    return next((cells for _, cells in rows if any(cell.strip() for cell in cells)), [])
 
 
 def clean_report(source):
-    iterator = iter(report_rows(source))
-    headers = [h.strip().casefold() for h in next(iterator, [])]
+    rows = numbered_report_rows(source)
+    return clean_rows(report_header(rows), rows)
+
+
+def clean_rows(headers, rows):
+    headers = [h.strip().casefold() for h in headers]
     sku_columns = [i for i, h in enumerate(headers) if h in {"seller-sku", "sellsku", "seller_sku", "sku", "msku"}]
     asin_columns = [i for i, h in enumerate(headers) if h in {"asin1", "asin"}]
     require(sku_columns and asin_columns, "报告需要 seller-sku / SKU / MSKU 与 asin1 / ASIN 列")
     records, issues = [], []
     sku_asins = defaultdict(set)
-    for number, cells in enumerate(iterator, 2):
+    for number, cells in rows:
         if not any(cells):
             continue
         def values(columns):
@@ -137,8 +163,15 @@ def current_catalog(workspace):
 def update_catalog(source, workspace, *, incremental=False):
     source, workspace = Path(source).resolve(), Path(workspace).resolve()
     require(source.is_file(), f"商品报告不存在：{source}")
-    records, issues = clean_report(source)
     source_hash = sha256(source)
+    records, issues = clean_report(source)
+    require(sha256(source) == source_hash, '报告读取期间发生变化，请重试')
+    workspace.mkdir(parents=True, exist_ok=True)
+    with transaction(workspace / 'catalog-current.json'):
+        return activate_catalog(source, workspace, source_hash, records, issues, incremental=incremental)
+
+
+def activate_catalog(source, workspace, source_hash, records, issues, *, incremental):
     for record in records:
         record.update(source_sha256=source_hash, source_path=str(source))
     old = {}
@@ -152,25 +185,26 @@ def update_catalog(source, workspace, *, incremental=False):
         records = list(combined.values())
         index = build_index(records)
     # Cleaner schema participates in the version: upgrading normalization never mutates an old snapshot.
-    identity = hashlib.sha256((source_hash + "|cleaner:2|" + (old.get("version", "") if incremental else "") + str(incremental)).encode()).hexdigest()[:16]
+    previous = old.get("version", "") if incremental else ""
+    identity = hashlib.sha256(f"{source_hash}|cleaner:{CLEANER_SCHEMA}|{previous}{incremental}".encode()).hexdigest()[:16]
     directory = workspace / "catalogs" / identity
     directory.mkdir(parents=True, exist_ok=True)
-    data = {"format": "glassbox-product-catalog", "format_version": 1, "cleaner_schema": 2, "version": identity,
+    data = {"format": "glassbox-product-catalog", "format_version": 1, "cleaner_schema": CLEANER_SCHEMA, "version": identity,
             "source": {"path": str(source), "name": source.name, "sha256": source_hash,
                        "imported_at": now(), "mode": "incremental" if incremental else "full"},
             "records": records, "issues": issues, **index}
     if not (directory / "catalog.json").exists():
-        write_json(directory / "catalog.json", data)
-        write_json(directory / "changes.json", diff_catalog(old, index))
-        write_json(directory / "issues.json", issues)
-        write_json(directory / "mapping-conflicts.json", {s: p["blocked"] for s, p in index["products"].items() if p["blocked"]})
+        durable_json(directory / "changes.json", diff_catalog(old, index))
+        durable_json(directory / "issues.json", issues)
+        durable_json(directory / "mapping-conflicts.json", {s: p["blocked"] for s, p in index["products"].items() if p["blocked"]})
         with (directory / "sku-asin.csv").open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=["seller_sku", "asin", "spu", "color", "source_row", "usable"], extrasaction="ignore")
             writer.writeheader()
             writer.writerows(records)
+        durable_json(directory / "catalog.json", data)
     else:
         data = load_json(directory / "catalog.json")
-    write_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(directory / "catalog.json"), "activated_at": now()})
+    durable_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(directory / "catalog.json"), "activated_at": now()})
     return data, directory
 
 

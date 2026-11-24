@@ -9,6 +9,7 @@ import shutil
 import threading
 import uuid
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 
 import image_zip
@@ -176,7 +177,12 @@ class Pipeline(LegacyPipeline):
             self.running_roots.add(path_key(state["root"]))
             def run():
                 try:
-                    self._package(plan, state, task)
+                    with self.sessions.lock, self.sessions.lock_session(state['session_id']):
+                        current = self.sessions.load(state['session_id'])
+                        require(content_signature(current) == task['export_signature'],
+                                '图片位置、命名或映射已变化，请重新预览')
+                        self._check_retry_product(current, plan, task)
+                        self._package(plan, current, task)
                 except Exception as exc:
                     task.update(status="package-failed", error=str(exc))
                     durable_json(self.task_path(job_id) / "task.json", task)
@@ -287,18 +293,23 @@ class Pipeline(LegacyPipeline):
 
     def undo(self, job_id):
         """Best-effort filename undo; never move archives or remove outputs."""
-        with self.guard, self.sessions.lock:
+        with self.guard, self.sessions.lock, ExitStack() as leases:
             task = self.task(job_id)
             if task.get("version") != "3.1.0":
                 return super().undo(job_id)
+            leases.enter_context(self.sessions.lock_session(task['session_id']))
+            task = self.task(job_id)
             require(task["status"] not in {"running", "queued"}, "本批正在执行")
             state = self.sessions.load(task["session_id"])
             require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "目录正在执行")
             record = load_json(self.task_path(job_id) / "organize-record.json")
+            for root in self.sessions.allowed(state):
+                leases.enter_context(self.sessions.lock_root(root))
             if record["status"] in {"moving", "needs-recovery"}:
                 return super().undo(job_id)
             require(record["status"] == "applied" and task.get("naming_undo_status") != "undone", "本批命名未执行或已撤销")
             require(state["last_job"] == job_id, "请先处理较新的命名批次")
+            self.sessions.require_recovered_sources(self.sessions.allowed(state), excluding=job_id)
             self.sessions.verify(state)
             by_id = {row["id"]: row for row in state["files"]}
             entries = []

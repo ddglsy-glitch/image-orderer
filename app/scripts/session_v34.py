@@ -9,7 +9,7 @@ from pipeline_v3 import batch_blocks_edits
 from session_v3 import path_key
 from session_v33 import Sessions as PreviousSessions
 
-VERSION = '3.4.8'
+VERSION = '3.4.9'
 
 
 def _groups(labels):
@@ -82,17 +82,23 @@ class Sessions(PreviousSessions):
     def load(self, session_id):
         with self.lock:
             state = super().load(session_id)
-            from drops_v34 import recover_pending
-            recover_pending(self, state)
-            names = self._mixed_color_names(state)
-            if names and self._can_normalize(session_id):
-                changed_layout = any(_label(row['color'], names) != row['color'] for row in state['files'])
-                original_scope = state.get('scope')
-                self._apply_color_names(state, names)
-                if changed_layout or state.get('scope') != original_scope:
-                    state['revision'] += 1
-                super().persist(state)
-            return state
+            with self.lock_root(state['root'], required=False) as owned:
+                if not owned:
+                    return state  # Status readers can still read during a file transaction.
+                state = super().load(session_id)
+                from drops_v34 import recover_pending
+                drop_warning = recover_pending(self, state, reopen_draft=True)
+                names = self._mixed_color_names(state)
+                if names and self._can_normalize(session_id):
+                    changed_layout = any(_label(row['color'], names) != row['color'] for row in state['files'])
+                    original_scope = state.get('scope')
+                    self._apply_color_names(state, names)
+                    if changed_layout or state.get('scope') != original_scope:
+                        state['revision'] += 1
+                    super().persist(state)
+                if drop_warning:
+                    state['drop_recovery_warning'] = drop_warning
+                return state
 
     def has_unfinished_batch(self, session_id):
         # Keep an unfinished batch's recorded layout usable for recovery.
@@ -138,7 +144,12 @@ class Sessions(PreviousSessions):
         names = self._mixed_color_names(state)
         if names and self._can_normalize(state['session_id']):
             self._apply_color_names(state, names)
-        super().persist(state)
+        warning = state.pop('drop_recovery_warning', None)
+        try:
+            super().persist(state)
+        finally:
+            if warning:
+                state['drop_recovery_warning'] = warning
 
     def _incoming_color_names(self, state, labels):
         previous = _groups(_labels(state))
@@ -176,7 +187,7 @@ class Sessions(PreviousSessions):
             value.update(format_version=6, input_mode='selected-files')
         return value
 
-    def import_order(self, session_id, data):
+    def import_order(self, session_id, data, *, preserve_scope=False):
         if data.get('format_version') == 6:
             sid = data.get('task_id')
             require(isinstance(sid, str) and sid.startswith('sel-') and self.file(sid).is_file()
@@ -185,5 +196,5 @@ class Sessions(PreviousSessions):
             require(selected.get('input_mode') == 'selected-files' and
                     path_key(selected['root']) == path_key(self.load(session_id)['root']), '选图任务或目录不匹配')
             data = dict(data, format_version=4 if data.get('scope', {}).get('mode') == 'colors' else 3)
-            return super().import_order(sid, data)
-        return super().import_order(session_id, data)
+            return super().import_order(sid, data, preserve_scope=preserve_scope)
+        return super().import_order(session_id, data, preserve_scope=preserve_scope)
