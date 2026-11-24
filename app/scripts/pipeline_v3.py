@@ -128,6 +128,7 @@ class Pipeline:
         require(path.is_file(), "找不到该执行批次")
         task = load_json(path)
         if batch_is_running(task) and not process_alive(task.get("worker_pid")):
+            interrupted = task.copy()
             record_path = path.parent / "organize-record.json"
             record = load_json(record_path) if record_path.exists() else {"status": "prepared"}
             state = self.sessions.load(task["session_id"])
@@ -137,7 +138,11 @@ class Pipeline:
             else:
                 task.update(status="organize-failed", recovery_status="needs-recovery" if record["status"] in {"moving", "needs-recovery", "applied"} else record["status"])
             task["error"] = "上次执行意外中断；请按本批记录恢复，或在整理成功后只重试 ZIP"
-            durable_json(path, task)
+            with image_zip.JSON_IO_LOCK:
+                latest = load_json(path)
+                if latest != interrupted:
+                    return latest
+                durable_json(path, task)
         return task
 
     def session_batches(self, session_id):

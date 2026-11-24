@@ -305,8 +305,9 @@ $('result').onclick=guarded(async e=>{
       await scopeQueue.catch(()=>{});
       await flush();
       const state = await api('/api/undo',{job_id:jobId});
-      const task = await api('/api/task/'+jobId);
       setSession(state);
+      const [task, latest] = await Promise.all([api('/api/task/'+jobId),api('/api/session/'+state.session_id)]);
+      S.session.retry_job = latest.retry_job;
       S.job = task;
       renderResult();
       await recent();

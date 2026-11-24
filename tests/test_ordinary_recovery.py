@@ -3,9 +3,11 @@
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -16,7 +18,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', PROJECT / 'app/scripts')).resolve()
 sys.path.insert(0, str(SCRIPTS))
 
-from archive_stage import ArchiveStage, DESCRIPTOR_BYTES, OWNER, PAYLOAD, split_entries
+from archive_stage import ArchiveStage, DESCRIPTOR_BYTES, OWNER, PAYLOAD, cleanup_claim, split_entries
 from catalog_v31 import Reports
 import image_zip
 from image_zip import load_json, sha256
@@ -69,6 +71,10 @@ def exit_after_undo_state(path, value):
         os._exit(73)
     return durable(path, value)
 
+def exit_after_success(task, stage=None):
+    assert task['status'] == 'packaged'
+    os._exit(73)
+
 if boundary == 'ordinary-write':
     with patch.object(AppendOnly, 'write', exit_during_zip_write):
         pipeline.start(token, background=False)
@@ -78,6 +84,18 @@ elif boundary == 'reviewed-write':
 elif boundary == 'cleanup-retired':
     with patch.object(Path, 'rename', exit_at_rename):
         pipeline.retry_package(token, background=False)
+elif boundary == 'after-ordinary-journal':
+    with patch.object(pipeline, '_resume_zip_cleanup', exit_after_success):
+        pipeline.start(token, background=False)
+elif boundary == 'after-adoption-journal':
+    with patch.object(pipeline, '_resume_zip_cleanup', exit_after_success):
+        pipeline.retry_package(token, background=False)
+elif boundary == 'after-reviewed-journal':
+    with patch.object(pipeline, '_resume_zip_cleanup', exit_after_success):
+        pipeline.pack_output(token, background=False)
+elif boundary == 'after-reviewed-claim':
+    with patch.object(pipeline, '_cleanup_published_zip', exit_after_success):
+        pipeline.pack_output(token, background=False)
 elif boundary.endswith('reviewed-publication'):
     with patch.object(Path, 'rename', exit_at_rename):
         pipeline.pack_output(token, background=False)
@@ -331,6 +349,61 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
         self.assert_cleanup_keeps_result(plan['job_id'], lambda: self.pipeline.retry_package(plan['job_id'], background=False))
 
+    def test_completed_ordinary_cleanup_recovers_full_duplicate_after_child_exit(self):
+        plan = self.plan()
+        job_id = plan['job_id']
+        delivery = Path(plan['delivery_root'])
+        self.stop_child(plan['preview_id'], 'before-ordinary-publication', delivery)
+        stage = self.output / ('.building-zip-' + job_id)
+        shutil.copytree(stage / PAYLOAD, delivery)  # A verified prior publication left a full staged duplicate.
+        self.stop_child(job_id, 'after-adoption-journal', delivery)
+        journal = self.pipeline.task_path(job_id) / 'task.json'
+        self.assert_zip(load_json(journal))
+        self.assertTrue(list((stage / PAYLOAD).glob('*.zip')))
+        recovered = self.pipeline.task(job_id)
+        self.assert_zip(recovered)
+        self.assertFalse(stage.exists())
+        self.assertFalse(any('cleanup' in key for key in recovered))
+
+    def test_completed_cleanup_adopts_historical_owner_marker_without_a_checkpoint(self):
+        plan = self.plan()
+        job_id = plan['job_id']
+        self.stop_child(plan['preview_id'], 'after-ordinary-journal', plan['delivery_root'])
+        sidecar, = self.pipeline.task_path(job_id).glob('zip-cleanup-*.json')
+        sidecar.unlink()
+        stale = self.output / ('.building-zip-' + job_id)
+        self.assertTrue((stale / OWNER).is_file())
+        self.assert_zip(self.pipeline.task(job_id))
+        self.assertFalse(stale.exists())
+
+    def test_completed_cleanup_preserves_foreign_stage_without_rescanning_on_polls(self):
+        plan = self.plan()
+        job_id = plan['job_id']
+        self.stop_child(plan['preview_id'], 'after-ordinary-journal', plan['delivery_root'])
+        stray = self.output / ('.building-zip-' + job_id) / 'unknown.txt'
+        stray.write_bytes(b'keep')
+        first = self.pipeline.task(job_id)
+        self.assert_zip(first)
+        self.assertIn('暂存清理未完成', first['warning'])
+        with patch.object(ArchiveStage, '_inspect', side_effect=AssertionError('poll inspected preserved stage again')):
+            self.assert_zip(self.pipeline.task(job_id))
+        self.assertEqual(stray.read_bytes(), b'keep')
+
+    def test_completed_cleanup_preserves_verified_duplicate_if_public_zip_disappeared(self):
+        plan = self.plan()
+        job_id = plan['job_id']
+        delivery = Path(plan['delivery_root'])
+        self.stop_child(plan['preview_id'], 'before-ordinary-publication', delivery)
+        stage = self.output / ('.building-zip-' + job_id)
+        shutil.copytree(stage / PAYLOAD, delivery)
+        self.stop_child(job_id, 'after-adoption-journal', delivery)
+        published, = delivery.glob('*.zip')
+        published.unlink()
+        recovered = self.pipeline.task(job_id)
+        self.assertEqual(recovered['status'], 'packaged')
+        self.assertEqual(recovered['zip_files'], [str(published)])
+        self.assertTrue((stage / PAYLOAD / published.name).is_file())
+
     def test_ordinary_retry_adopts_legacy_zip_between_seekable_and_append_only_limits(self):
         plan = self.plan()
         with patch.object(self.pipeline, '_package', side_effect=OSError('interrupted legacy publication')):
@@ -409,6 +482,92 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
         self.stop_child(preview['preview_id'], 'after-reviewed-publication', folder)
         self.assert_cleanup_keeps_result(task['task_id'], lambda: self.pipeline.task(task['task_id']))
+
+    def test_completed_reviewed_slot_cleanup_reopens_after_child_exit(self):
+        plan = self.pipeline.exports.prepare(self.sid, 'images', colors=['Red'], slots=['MAIN'])
+        task = self.pipeline.start(plan['preview_id'], background=False)
+        job_id = task['task_id']
+        preview = self.pipeline.preview_output(job_id)
+        folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        self.stop_child(preview['preview_id'], 'after-reviewed-claim', folder)
+        stage = self.output / ('.building-zip-reviewed-' + preview['preview_id'])
+        journal = self.pipeline.task_path(job_id) / 'task.json'
+        self.assert_zip(load_json(journal))
+        self.assertTrue((stage / OWNER).is_file())
+        recovered = self.pipeline.task(job_id)
+        self.assert_zip(recovered)
+        self.assertFalse(stage.exists())
+
+    def test_newer_review_keeps_old_cleanup_discoverable_while_claim_is_busy(self):
+        task = self.run_plan('images')
+        job_id = task['task_id']
+        preview = self.pipeline.preview_output(job_id)
+        destination = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        self.stop_child(preview['preview_id'], 'after-reviewed-journal', destination)
+        stale = self.output / ('.building-zip-reviewed-' + preview['preview_id'])
+        sidecar, = self.pipeline.task_path(job_id).glob('zip-cleanup-reviewed-*.json')
+        with cleanup_claim(sidecar.with_suffix('.lock')) as claimed:
+            self.assertTrue(claimed)
+            newer = self.pipeline.preview_output(job_id)
+            packaged = self.pipeline.pack_output(newer['preview_id'], background=False)
+            self.assert_zip(packaged)
+            self.assertTrue((stale / OWNER).is_file())
+        reopened = self.pipeline.task(job_id)
+        self.assert_zip(reopened)
+        self.assertEqual(reopened['zip_files'], packaged['zip_files'])
+        self.assertTrue(list(destination.glob('*.zip')))
+        self.assertFalse(stale.exists())
+
+    def test_completed_cleanup_retries_transient_marker_lock_and_clears_only_its_warning(self):
+        plan = self.plan()
+        job_id = plan['job_id']
+        task = self.assert_cleanup_keeps_result(job_id, lambda: self.pipeline.start(plan['preview_id'], background=False))
+        self.pipeline._record_output_warning(task, '保留另一条提醒')
+        with patch('pipeline_v32.time.monotonic', return_value=time.monotonic() + 60):
+            recovered = self.pipeline.task(job_id)
+        self.assert_zip(recovered)
+        self.assertEqual(recovered['warning'], '保留另一条提醒')
+        self.assertFalse(list(self.output.glob('.building-zip-*')))
+
+    def test_reviewed_recovery_keeps_undo_finished_during_cleanup(self):
+        task = self.run_plan('images')
+        job_id = task['task_id']
+        preview = self.pipeline.preview_output(job_id)
+        folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        self.stop_child(preview['preview_id'], 'after-reviewed-publication', folder)
+        cleanup = self.pipeline._cleanup_published_zip
+
+        def finish_undo(recovered, stage):
+            self.pipeline.undo(job_id)
+            return cleanup(recovered, stage)
+
+        with patch.object(self.pipeline, '_cleanup_published_zip', side_effect=finish_undo):
+            recovered = self.pipeline.task(job_id)
+        self.assert_zip(recovered)
+        self.assertEqual(recovered['naming_undo_status'], 'undone')
+        self.assertIsNone(self.pipeline.session_batch_links(self.sid)['pending_job'])
+        self.assertEqual(sha256(self.red), self.red_hash)
+
+    def test_stale_reviewed_recovery_cannot_overwrite_another_readers_undo(self):
+        task = self.run_plan('images')
+        job_id = task['task_id']
+        preview = self.pipeline.preview_output(job_id)
+        folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        self.stop_child(preview['preview_id'], 'after-reviewed-publication', folder)
+        recover = self.pipeline._recover_reviewed_output
+
+        def let_another_reader_finish(candidate):
+            stage = recover(candidate)
+            with patch.object(self.pipeline, '_recover_reviewed_output', wraps=recover):
+                self.assert_zip(self.pipeline.task(job_id))
+            self.pipeline.undo(job_id)
+            return stage
+
+        with patch.object(self.pipeline, '_recover_reviewed_output', side_effect=let_another_reader_finish):
+            recovered = self.pipeline.task(job_id)
+        self.assert_zip(recovered)
+        self.assertEqual(recovered['naming_undo_status'], 'undone')
+        self.assertIsNone(self.pipeline.session_batch_links(self.sid)['pending_job'])
 
     def test_cleanup_warning_preserves_a_newer_review_journal(self):
         task = self.run_plan('images')

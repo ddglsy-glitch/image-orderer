@@ -117,12 +117,15 @@ class SlotExport:
     def retry_state(self, state, plan):
         return state
 
+    def validate_selection(self, state, plan, *, retry=False):
+        candidate = self.retry_state(state, plan) if retry else state
+        require(self.signature(candidate, plan['colors'], plan['slots']) == plan['signature'], '所选图片、位置或数据版本已变化，请重新预览')
+
     def validate(self, plan, *, retry=False):
         state = self.sessions.load(plan['session_id'])
         if not retry:
             self.sessions.check_product(state)
-        candidate = self.retry_state(state, plan) if retry else state
-        require(self.signature(candidate, plan['colors'], plan['slots']) == plan['signature'], '所选图片、位置或数据版本已变化，请重新预览')
+        self.validate_selection(state, plan, retry=retry)
         for row in plan['source_files']:
             check_file(row, self.sessions.allowed(state))
         require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '固定映射发生变化，请提供原版本或重新预览')

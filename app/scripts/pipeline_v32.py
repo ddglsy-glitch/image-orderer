@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -114,19 +115,36 @@ class Pipeline(LegacyPipeline):
         if path.is_file():
             task = load_json(path)
             if task.get("stage") == "reviewed-packaging" and task["status"] in {"queued", "running"} and not process_alive(task.get("worker_pid")):
-                stage = self._recover_reviewed_output(task)
-                durable_json(path, task)
+                recovered = dict(task)
+                stage = self._recover_reviewed_output(recovered)
+                with image_zip.JSON_IO_LOCK:
+                    if load_json(path) == task:
+                        if stage is not None:
+                            self._schedule_zip_cleanup(recovered, stage)
+                        durable_json(path, recovered)
+                    else:
+                        stage = None
                 if stage is not None:
-                    self._cleanup_published_zip(task, stage)
-            if task.get('version') in self.supported_versions and task.get('operation') != 'export-only':
-                self._discover_naming_undo(task, path)
-                if task.get('naming_undo_status') in {'moving', 'needs-recovery'}:
+                    self._resume_zip_cleanup(recovered, stage)
+            elif task.get('status') == 'packaged':
+                self._resume_zip_cleanup(task)
+            if task.get('pack_preview_id') and task.get('status') in {'packaged', 'review-pack-failed'}:
+                self._resume_prior_review_cleanup(task)
+            with image_zip.JSON_IO_LOCK:
+                # Validation and cleanup can outlive another reader's recovery
+                # or a completed naming undo. Discover from the current journal.
+                task = load_json(path)
+                if task.get('stage') == 'reviewed-packaging':
                     return task
-                if task.get('recovery_status') == 'needs-recovery':
-                    record = path.with_name('organize-record.json')
-                    if record.is_file() and load_json(record)['status'] == 'undone':
-                        task.update(status='undone', stage='undone', recovery_status='undone')
-                        durable_json(path, task)
+                if task.get('version') in self.supported_versions and task.get('operation') != 'export-only':
+                    self._discover_naming_undo(task, path)
+                    if task.get('naming_undo_status') in {'moving', 'needs-recovery'}:
+                        return task
+                    if task.get('recovery_status') == 'needs-recovery':
+                        record = path.with_name('organize-record.json')
+                        if record.is_file() and load_json(record)['status'] == 'undone':
+                            task.update(status='undone', stage='undone', recovery_status='undone')
+                            durable_json(path, task)
         return super().task(job_id)
 
     def prepare(self, session_id, action="package", **kwargs):
@@ -257,9 +275,11 @@ class Pipeline(LegacyPipeline):
             task.update(status="packaged", stage="done", zip_output=str(delivery), zip_files=paths,
                         packages=packages, image_count=common['image_count'])
         task.pop("error", None)
+        if stage is not None:
+            self._schedule_zip_cleanup(task, stage)
         durable_json(job / "task.json", task)
         if stage is not None:
-            self._cleanup_published_zip(task, stage)
+            self._resume_zip_cleanup(task, stage)
         try:
             latest = self.sessions.load(state["session_id"])
             latest["last_output_job"] = task["task_id"]
@@ -267,7 +287,7 @@ class Pipeline(LegacyPipeline):
         except (OSError, ValueError) as exc:
             self._record_output_warning(task, "成品已完成，保存最近成果入口失败：" + str(exc) + "；可按本批输出路径或批次 ID 查看")
 
-    def _record_output_warning(self, task, message):
+    def _record_output_warning(self, task, message, *, replacing=None):
         path = self.task_path(task['task_id']) / 'task.json'
         try:
             with image_zip.JSON_IO_LOCK:
@@ -275,18 +295,154 @@ class Pipeline(LegacyPipeline):
                 keys = ('status', 'zip_files', 'images_dir', 'pack_preview_id')
                 if any(recorded.get(key) != task.get(key) for key in keys):
                     return  # A later reviewed attempt may already own the task journal.
-                previous = recorded.get('warning')
-                recorded['warning'] = f'{previous}；{message}' if previous else message
+                previous = recorded.get('warning', '')
+                if replacing:
+                    previous = ('；' + previous + '；').replace('；' + replacing + '；', '；', 1).strip('；')
+                warning = '；'.join(item for item in (previous, message) if item)
+                if warning:
+                    recorded['warning'] = warning
+                else:
+                    recorded.pop('warning', None)
                 durable_json(path, recorded)
         except (OSError, ValueError):
             # The published paths and completed status are already durable.
             pass
 
-    def _cleanup_published_zip(self, task, stage):
+    def _zip_cleanup_path(self, task, token):
+        return self.task_path(task['task_id']) / f'zip-cleanup-{token}.json'
+
+    def _schedule_zip_cleanup(self, task, stage):
+        path = self._zip_cleanup_path(task, stage.token)
+        if not path.is_file():
+            try:
+                durable_json(path, self._zip_cleanup_record(task, 'pending'))
+            except OSError:
+                # A reader can discover the verified stage from the completed task.
+                pass
+
+    @staticmethod
+    def _zip_cleanup_record(task, state, **details):
+        record = {'state': state, 'zip_output': task['zip_output'], **details}
+        if state in {'pending', 'retry'} and task.get('pack_preview_id'):
+            keys = ('task_id', 'status', 'pack_preview_id', 'product', 'output_root', 'delivery_root',
+                    'images_dir', 'zip_output', 'zip_files')
+            record['result'] = {key: task[key] for key in keys}
+        return record
+
+    def _resume_prior_review_cleanup(self, task):
+        preview_id = task['pack_preview_id']
+        if not isinstance(preview_id, str) or not re.fullmatch(r'[0-9a-f]{32}', preview_id):
+            return
+        job = self.task_path(task['task_id'])
+        current = self._zip_cleanup_path(task, 'reviewed-' + preview_id)
+        for path in job.glob('zip-cleanup-reviewed-*.json'):
+            if path == current:
+                continue
+            try:
+                record = load_json(path)
+                result = record.get('result') if isinstance(record, dict) else None
+                if (isinstance(result, dict) and result.get('task_id') == task['task_id'] and result.get('status') == 'packaged'
+                        and isinstance(result.get('pack_preview_id'), str) and re.fullmatch(r'[0-9a-f]{32}', result['pack_preview_id'])
+                        and path == self._zip_cleanup_path(result, 'reviewed-' + result['pack_preview_id'])):
+                    self._resume_zip_cleanup(result)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+
+    def _completed_zip_stage(self, task):
+        delivery = batch_delivery(task)
+        if task.get('pack_preview_id'):
+            preview_id = task['pack_preview_id']
+            _, stage = self._reviewed_stage(task, preview_id)
+            folder = self._reviewed_destination(task, preview_id)
+        else:
+            job = self.task_path(task['task_id'])
+            common = load_json(job / 'asin-output-plan.json')
+            stage = archive_stage.ArchiveStage(task['output_root'], task['task_id'], task['product'], common['entries'],
+                                               lambda row: image_zip.safe_source(Path(common['root']), row['source']))
+            folder = Path(task['zip_output'])
+            require(folder in {delivery, delivery / 'ZIP-恢复'}, '已发布目录与本批不一致')
+        require(folder == Path(task['zip_output']), '已发布目录与本批不一致')
+        return stage, folder
+
+    @staticmethod
+    def _verified_published_zip(folder, stage):
         try:
-            stage.discard()
-        except (OSError, ValueError) as exc:
-            self._record_output_warning(task, 'ZIP 已发布，暂存清理未完成，已保留：' + str(exc))
+            return archive_stage.verified_delivery(folder, stage.expected)
+        except (OSError, ValueError):
+            batches = image_zip.split_entries(stage.entries)
+            names = archive_stage.archive_names(stage.product, len(batches))
+            return archive_stage.verified_delivery(folder, dict(zip(names, batches)))
+
+    def _resume_zip_cleanup(self, task, stage=None):
+        preview_id = task.get('pack_preview_id')
+        if preview_id:
+            if not isinstance(preview_id, str) or not re.fullmatch(r'[0-9a-f]{32}', preview_id):
+                return
+            token = 'reviewed-' + preview_id
+        elif task.get('operation') != 'export-only' and task.get('output_mode') == 'zip':
+            token = task['task_id']
+        else:
+            return
+        if not task.get('output_root') or not task.get('zip_output') or not task.get('zip_files'):
+            return
+        path = self._zip_cleanup_path(task, token)
+        try:
+            if not path.is_file() and not archive_stage.cleanup_candidates(task['output_root'], token):
+                return
+            record = load_json(path) if path.is_file() else {}
+            if not self._zip_cleanup_due(record, task):
+                return
+            with archive_stage.cleanup_claim(path.with_suffix('.lock')) as claimed:
+                if claimed:
+                    self._continue_zip_cleanup(task, stage, path, token)
+        except (OSError, ValueError, KeyError, TypeError):
+            # Clean-up bookkeeping is advisory once the output is published.
+            pass
+
+    @staticmethod
+    def _zip_cleanup_due(record, task):
+        require(isinstance(record, dict), '暂存清理记录无效')
+        if record and record.get('zip_output') != task['zip_output']:
+            return False
+        if record.get('state') in {'done', 'preserved'}:
+            return False
+        if record.get('pid') != os.getpid():
+            return True
+        return record.get('retry_after', 0) <= time.monotonic()
+
+    def _continue_zip_cleanup(self, task, stage, path, token):
+        record = load_json(path) if path.is_file() else {}
+        if not self._zip_cleanup_due(record, task):
+            return
+        task_path = self.task_path(task['task_id']) / 'task.json'
+        with image_zip.JSON_IO_LOCK:
+            latest = load_json(task_path)
+            keys = ('status', 'zip_output', 'zip_files', 'pack_preview_id')
+            if any(latest.get(key) != task.get(key) for key in keys):
+                # Reviewed tokens are unique to one publication. Validate its
+                # delivery afresh if another attempt has since taken over.
+                stage = None
+        state, warning = 'done', None
+        try:
+            if stage is None:
+                stage, folder = self._completed_zip_stage(task)
+            else:
+                folder = Path(task['zip_output'])
+            candidates = archive_stage.cleanup_candidates(task['output_root'], token)
+            if any((candidate / archive_stage.PAYLOAD).is_dir() for candidate in candidates):
+                self._verified_published_zip(folder, stage)
+            self._cleanup_published_zip(task, stage)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # Invalid or missing proof stays visible but is not reread on every poll.
+            state = 'retry' if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError) else 'preserved'
+            warning = 'ZIP 已发布，暂存清理未完成，已保留：' + str(exc)
+        if warning != record.get('warning'):
+            self._record_output_warning(task, warning, replacing=record.get('warning'))
+        durable_json(path, self._zip_cleanup_record(task, state, warning=warning,
+                                                    pid=os.getpid(), retry_after=time.monotonic() + 2))
+
+    def _cleanup_published_zip(self, task, stage):
+        stage.discard()
 
     def retry_inputs(self, state, plan, task):
         return state, task.get("export_signature")
@@ -378,12 +534,7 @@ class Pipeline(LegacyPipeline):
         try:
             folder = self._reviewed_destination(task, preview_id)
             preview, stage = self._reviewed_stage(task, preview_id)
-            try:
-                packages = archive_stage.verified_delivery(folder, stage.expected)
-            except (OSError, ValueError):
-                batches = image_zip.split_entries(list(preview['files'].values()))
-                names = archive_stage.archive_names(task['product'], len(batches))
-                packages = archive_stage.verified_delivery(folder, dict(zip(names, batches)))
+            packages = self._verified_published_zip(folder, stage)
         except (OSError, ValueError, KeyError, TypeError):
             task.update(status='review-pack-failed', stage='done', error='上次成品打包中断，请重新检查本批图片后打包；原图和旧成果保留')
             return
@@ -427,11 +578,14 @@ class Pipeline(LegacyPipeline):
             require(str(images) == preview['images_dir'] and current == preview['files'], '成品在预览后发生变化，请重新检查并确认')
             folder = self._reviewed_destination(task, preview_id)
             previous = task.get('pack_preview_id')
-            if previous and previous != preview_id:
+            if previous and previous != preview_id and task.get('status') != 'packaged':
                 # Keep the old preview discoverable until its verified stage is reclaimed.
                 try:
                     _, old_stage = self._reviewed_stage(task, previous)
-                    old_stage.discard()
+                    old_lock = self._zip_cleanup_path(task, old_stage.token).with_suffix('.lock')
+                    with archive_stage.cleanup_claim(old_lock) as claimed:
+                        if claimed:
+                            old_stage.discard()
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     task['warning'] = '此前打包暂存未能核验，已保留：' + str(exc)
             _, stage = self._reviewed_stage(task, preview_id)
@@ -448,12 +602,13 @@ class Pipeline(LegacyPipeline):
                     durable_json(self.task_path(task['task_id']) / ('pack-' + preview_id + '.json'), preview)
                     stage.publish(folder)
                     self._finish_reviewed_output(task, preview, folder, [package['name'] for package in packages])
+                    self._schedule_zip_cleanup(task, stage)
                 except Exception as exc:
                     task.update(status="review-pack-failed", stage="done", error=str(exc))
                 finally:
                     durable_json(self.task_path(task["task_id"]) / "task.json", task)
                 if task['status'] == 'packaged':
-                    self._cleanup_published_zip(task, stage)
+                    self._resume_zip_cleanup(task, stage)
             if background:
                 threading.Thread(target=run, daemon=True).start()
             else:

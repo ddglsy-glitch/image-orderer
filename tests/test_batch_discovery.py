@@ -22,6 +22,7 @@ sys.path.insert(0, str(SCRIPTS))
 from catalog_data import update_catalog
 from image_zip import load_json, sha256
 from local_app_v34 import LocalServer
+from pipeline_v3 import process_alive
 from rename_files import durable_json
 
 
@@ -185,6 +186,69 @@ class BatchDiscoveryTests(unittest.TestCase):
         self.assertEqual(new_failure['status'], 'package-failed')
         self.assertLess(newer['started_at'], new_failure['started_at'])
         self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], old_failure['task_id'])
+
+    def test_ordinary_failed_output_is_hidden_after_renaming_an_input(self):
+        pipeline = self.initial.pipeline
+        output = pipeline.prepare(self.sid, 'package', output_root=self.output)
+        with patch('archive_stage.write_batch', side_effect=OSError('Synthetic write failure')):
+            failed = pipeline.start(output['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed')
+        self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], failed['task_id'])
+
+        renamed = self.original.with_name('custom.png')
+        state = self.initial.sessions.load(self.sid)
+        layout = pipeline.prepare(self.sid, 'organize', operation='rename-only',
+                                  targets=[{'id': state['files'][0]['id'], 'name': renamed.name}])
+        organized = pipeline.start(layout['preview_id'], background=False)
+        self.assertEqual(organized['status'], 'organized')
+        self.assertFalse(self.original.exists())
+        self.assertEqual(sha256(renamed), self.digest)
+        self.assertIsNone(pipeline.session_batch_links(self.sid)['retry_job'])
+        with self.assertRaisesRegex(ValueError, '请重新预览'):
+            pipeline.retry_package(failed['task_id'], background=False)
+        pipeline.undo(organized['task_id'])
+        self.assertEqual(sha256(self.original), self.digest)
+        self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], failed['task_id'])
+
+    def test_late_ordinary_status_read_cannot_overwrite_completed_retry(self):
+        pipeline = self.initial.pipeline
+        output = pipeline.prepare(self.sid, 'package', output_root=self.output)
+        with patch('archive_stage.write_batch', side_effect=OSError('Synthetic write failure')):
+            task = pipeline.start(output['preview_id'], background=False)
+        self.assertEqual(task['status'], 'package-failed')
+        job_id = task['task_id']
+        task_path = pipeline.task_path(job_id) / 'task.json'
+        task.update(status='running', worker_pid=0)
+        durable_json(task_path, task)
+        original_load = self.initial.sessions.load
+        restarted = False
+
+        def load_after_retry(session_id):
+            nonlocal restarted
+            if not restarted:
+                restarted = True
+                self.assertEqual(pipeline.retry_package(job_id, background=False)['status'], 'packaged')
+            return original_load(session_id)
+
+        with patch.object(self.initial.sessions, 'load', side_effect=load_after_retry):
+            self.assertEqual(pipeline.task(job_id)['status'], 'packaged')
+        self.assertEqual(load_json(task_path)['status'], 'packaged')
+
+    def test_late_slot_status_read_cannot_overwrite_completed_retry(self):
+        pipeline = self.initial.pipeline
+        job_id = self.interrupt()
+        restarted = False
+
+        def worker_after_retry(pid):
+            nonlocal restarted
+            if not restarted:
+                restarted = True
+                self.assertEqual(pipeline.retry_package(job_id, background=False)['status'], 'packaged')
+            return process_alive(pid)
+
+        with patch('pipeline_v33.process_alive', side_effect=worker_after_retry):
+            self.assertEqual(pipeline.task(job_id)['status'], 'packaged')
+        self.assertEqual(load_json(pipeline.task_path(job_id) / 'task.json')['status'], 'packaged')
 
     def test_file_recovery_takes_priority_over_an_output_retry(self):
         failed_id = self.interrupt()

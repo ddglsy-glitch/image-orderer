@@ -3,6 +3,7 @@ from export_v33 import SlotExport
 from image_zip import load_json, require
 from pipeline_v33 import Pipeline as PreviousPipeline
 from scope_v32 import includes, signature
+from session_v31 import content_signature as legacy_signature
 from session_v34 import VERSION
 
 
@@ -29,6 +30,39 @@ class Pipeline(PreviousPipeline):
         '3.4.2', '3.4.3', '3.4.4', '3.4.5', '3.4.6', '3.4.7', VERSION,
     }
     slot_export_type = CompatibleSlotExport
+
+    def session_batch_links(self, session_id):
+        links = super().session_batch_links(session_id)
+        job_id = links['retry_job']
+        if job_id:
+            task = self.task(job_id)
+            state = self.sessions.load(session_id)
+            if not self._retry_matches_layout(task, state):
+                links['retry_job'] = None
+        return links
+
+    def _retry_matches_layout(self, task, state):
+        """Check the saved selection cheaply. Execution still verifies file bytes."""
+        if task['status'] != 'package-failed':
+            return False
+        job = self.task_path(task['task_id'])
+        try:
+            if task.get('operation') == 'export-only':
+                plan = load_json(job / 'plan-v33.json')
+                require(plan['operation'] == 'export-only' and plan['job_id'] == task['task_id']
+                        and plan['session_id'] == task['session_id'], '本批按位置输出记录不匹配')
+                self.exports.validate_selection(state, plan, retry=True)
+                return True
+            plan = load_json(job / 'plan-v3.json')
+            if task.get('version') in self.supported_versions:
+                candidate, expected = self.retry_inputs(state, plan, task)
+                if expected:
+                    return signature(candidate, plan['scope']) == expected
+            elif task.get('export_signature'):
+                return legacy_signature(state) == task['export_signature']
+            return state['last_job'] == task['task_id'] and state['revision'] == task['revision_after']
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
     def start(self, preview_id, *, background=True):
         with self.guard, self.sessions.lock:

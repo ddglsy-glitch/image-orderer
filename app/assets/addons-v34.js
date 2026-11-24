@@ -226,10 +226,11 @@ renderResult = function() {
   else if (retry) message = (job.operation === 'export-only' ? '成品输出失败' : '已整理原图，成品输出失败') + ' · ' + job.error;
   else if (reviewed) message = '检查后打包失败 · ' + job.error;
   else message = '本批未完成 · ' + (job.error || status);
+  if (retry && S.session?.retry_job !== job.task_id) message += ' · 请重新预览生成';
   if (job.naming_undo_status === 'undone') message += ' · 本批命名已撤销';
   const button = (action,label) => `<button data-job-action="${action}">${label}</button>`;
   const primary = [];
-  if (retry) primary.push(button('retry','只重试输出'));
+  if (retry && S.session?.retry_job === job.task_id) primary.push(button('retry','只重试输出'));
   if (reviewed) primary.push(button('pack','重新检查并打包'));
   if (status === 'packaged') primary.push(button('open','打开输出目录'));
   if (status === 'images-ready') primary.push(button('images','打开 ASIN 图片'),button('pack','检查后生成 ZIP'));

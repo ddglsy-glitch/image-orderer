@@ -1,9 +1,11 @@
 """Verified ZIP publication and restartable cleanup on the output volume."""
 
+from contextlib import contextmanager
+from errno import EACCES, EAGAIN, EDEADLK
 import hashlib
 import json
 from functools import cached_property
-from os import fsync
+from os import fsync, name as os_name
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import uuid
@@ -17,6 +19,32 @@ from rename_files import durable_json
 OWNER = '.stage-owner.json'
 PAYLOAD = 'payload'
 DESCRIPTOR_BYTES = 16  # ZIP32 signature, CRC and compressed/uncompressed sizes.
+
+
+@contextmanager
+def cleanup_claim(path):
+    """A second process can read the finished task without running its cleanup."""
+    with path.open('a+b') as stream:
+        try:
+            if os_name == 'nt':
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in {EACCES, EAGAIN, EDEADLK}:
+                raise
+            yield False
+            return
+        yield True  # Closing the handle releases the claim, including on process death.
+
+
+def cleanup_candidates(output_root, token):
+    stage = Path(output_root) / ('.building-zip-' + token)
+    candidates = [stage] if stage.exists() or stage.is_symlink() else []
+    return candidates + [path for path in stage.parent.glob(stage.name + '-retired-*') if (path / OWNER).is_file()]
 
 
 def archive_names(product, count):
