@@ -1,8 +1,8 @@
 'use strict';
 const M=LayoutModel,$=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const S={scope:{mode:"all",colors:[]},session:null,files:[],catalog:{products:{},sku_lookup:{},all_colors:[],basic_colors:[]},extra:[],active:null,mode:'drag',display:'numbers',history:[],checked:new Set(),preview:null,job:null,foregroundWorking:false,dirty:0,saved:0,failed:new Set(),
-  get working() { return this.foregroundWorking || Boolean(this.session?.retry_status_unavailable &&
-    this.job?.session_id === this.session.session_id && batchRunning(this.job)); },
+  get working() { return this.foregroundWorking || Boolean(this.session?.batch_sync_pending ||
+    (this.session?.retry_status_unavailable && this.job?.session_id === this.session.session_id && batchRunning(this.job))); },
   set working(value) { this.foregroundWorking = value; },
 };
 let saveTimer,noticeTimer,saveQueue=Promise.resolve(),dragId=null;
@@ -36,6 +36,13 @@ let retryStatusEpoch = 0;
 function batchRunning(job) {
   return ['queued','running'].includes(job?.status) || (job?.status === 'organized' && job.action === 'package');
 }
+function showTrackedBatch(session, job, syncing) {
+  const wasWorking = S.working;
+  S.job = job;
+  session.batch_sync_pending = syncing;
+  if (S.working !== wasWorking) render();
+  renderResult();
+}
 function refreshRetryStatus(session, deferred = false) {
   const request = ++retryStatusEpoch, epoch = S.dirty, revision = session.revision;
   const current = () => request === retryStatusEpoch && S.session === session && S.dirty === epoch &&
@@ -52,41 +59,46 @@ function refreshRetryStatus(session, deferred = false) {
     if (!current()) return;
     if (!idle()) return again(500);
     try {
-      const wasWorking = S.working;
-      let latest, job = S.job;
-      const refreshJob = !job || batchRunning(job);
-      if (refreshJob) {
-        let jobId = job?.task_id;
+      let latest;
+      if (!S.job || batchRunning(S.job)) {
+        let jobId = S.job?.task_id;
         if (!jobId) {
           latest = await api('/api/session/'+session.session_id);
           if (!current()) return;
           if (!idle()) return again(500);
           jobId = visibleSessionJob(latest);
         }
-        job = jobId ? await api('/api/task/'+jobId) : null;
+        const job = jobId ? await api('/api/task/'+jobId) : null;
         if (!current()) return;
         if (!idle()) return again(500);
         if (job && job.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
-        if (batchRunning(job)) {
-          S.job = job;
-          if (S.working !== wasWorking) render();
-          renderResult();
-          return again(500);
-        }
+        const running = batchRunning(job);
+        showTrackedBatch(session, job, Boolean(job) && !running);
+        if (running) return again(500);
       }
-      const refreshPaths = refreshJob && job && job.operation !== 'export-only';
-      if (!latest || refreshPaths) latest = await api('/api/session/'+session.session_id);
+      if (!latest || session.batch_sync_pending) latest = await api('/api/session/'+session.session_id);
       if (!current()) return;
       if (!idle()) return again(500);
-      if (refreshPaths && latest.revision !== session.revision) setSession(latest);
-      S.job = job;
+      if (session.batch_sync_pending) {
+        const visibleId = visibleSessionJob(latest);
+        if (visibleId && visibleId !== S.job?.task_id) {
+          const next = await api('/api/task/'+visibleId);
+          if (!current()) return;
+          if (!idle()) return again(500);
+          if (next.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
+          const running = batchRunning(next);
+          showTrackedBatch(session, next, !running);
+          return again(running ? 500 : 0);
+        }
+        if (latest.revision !== session.revision) setSession(latest);
+        showTrackedBatch(S.session, S.job, false);
+      }
       if (latest.retry_status_unavailable) {
         renderResult();
         again();
       } else {
         presentRetryStatus(S.session, latest);
       }
-      if (S.working !== wasWorking) render();
     } catch {
       again();
     }
@@ -95,7 +107,7 @@ function refreshRetryStatus(session, deferred = false) {
   else return read(500, true);
 }
 function applyRetryStatus(session, latest) {
-  if (latest.retry_status_unavailable || (!S.job && latest.retry_job)
+  if (session.batch_sync_pending || latest.retry_status_unavailable || (!S.job && latest.retry_job)
       || (session.retry_status_unavailable && (!S.job || batchRunning(S.job)))) {
     refreshRetryStatus(session, true);
   } else {
@@ -106,6 +118,12 @@ function presentRetryStatus(session, latest) {
   session.retry_job = latest.retry_job;
   session.retry_status_unavailable = false;
   renderResult();
+}
+function finishBatchView(task) {
+  const session = S.session;
+  if (session?.session_id !== task.session_id) return;
+  showTrackedBatch(session, task, true);
+  return refreshRetryStatus(session);
 }
 async function flush(confirmedProduct = null) {
   clearTimeout(saveTimer);
@@ -263,7 +281,7 @@ async function preview(action,advanced=false){if(S.scope.mode==='colors'&&!S.sco
 async function pollJob(id){
  S.working=true;render();let task;
  try{do{task=await api('/api/task/'+id);S.job=task;renderResult();if(!batchRunning(task))break;await new Promise(r=>setTimeout(r,400));}while(true);
- const state=await api('/api/session/'+task.session_id);setSession(state);S.job=task;renderResult();await recent();if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
+ await finishBatchView(task);await recent();if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
  }finally{S.working=false;render();}
 }
 

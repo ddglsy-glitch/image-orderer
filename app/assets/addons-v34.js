@@ -211,7 +211,7 @@ renderResult = function() {
   const running = batchRunning(job), status = job.status, failed = status.endsWith('failed');
   const imageCount = job.image_count ?? 0, zips = job.zip_files || [];
   const reviewed = status === 'review-pack-failed', retry = status === 'package-failed';
-  const retryKnown = !S.session?.retry_status_unavailable && S.saved === S.dirty;
+  const retryKnown = !S.session?.retry_status_unavailable && !S.session?.batch_sync_pending && S.saved === S.dirty;
   const scope = job.operation === 'export-only'
     ? `仅生成 ${job.slots.join('、')} · ${job.colors.join('、')}`
     : job.scope?.mode === 'colors' ? '处理颜色 ' + job.scope.colors.join('、') : '本批处理全部颜色';
@@ -227,7 +227,8 @@ renderResult = function() {
   else if (reviewed) message = '检查后打包失败 · ' + job.error;
   else message = '本批未完成 · ' + (job.error || status);
   if (retry && retryKnown && S.session?.retry_job !== job.task_id) message += ' · 请重新预览生成';
-  if (S.session?.retry_status_unavailable) message += ' · 正在核对输出重试条件…';
+  if (S.session?.batch_sync_pending) message += ' · 正在同步草稿…';
+  else if (S.session?.retry_status_unavailable) message += ' · 正在核对输出重试条件…';
   if (job.naming_undo_status === 'undone') message += ' · 本批命名已撤销';
   const button = (action,label) => `<button data-job-action="${action}">${label}</button>`;
   const primary = [];
