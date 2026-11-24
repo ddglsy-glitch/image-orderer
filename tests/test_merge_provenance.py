@@ -280,6 +280,29 @@ class MergeProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, '请先明确款号'):
             self.slot_plan(mixed)
 
+    def test_renaming_legacy_shared_photo_does_not_erase_its_sku_warning(self):
+        for action in ('organize', 'rename-only'):
+            with self.subTest(action=action):
+                root = self.root / action
+                source = self.write_image(root / 'Red.png', 50)
+                initial = self.sessions.open_root(root)
+                shared = initial['files'][0]
+                hints = self.sessions.hints()
+                hints[self.sessions.hint_key(source.name, shared['sha256'])] = {'colors': ['Red'], 'products': ['B2']}
+                durable_json(self.sessions.hints_file, hints)
+                durable_json(self.sessions.file(initial['session_id']), {**initial, 'product': 'B2'})
+                with self.assertRaisesRegex(InputError, '请先明确款号'):
+                    self.slot_plan(initial)
+
+                targets = [{'id': shared['id'], 'name': 'Red-custom.png'}] if action == 'rename-only' else None
+                job = self.start(self.pipeline.prepare(initial['session_id'], 'organize', operation=action, targets=targets))
+                self.assertEqual(job['status'], 'organized', job)
+                renamed = self.sessions.load(initial['session_id'])['files'][0]
+                self.assertNotEqual(Path(renamed['source_path']).name, source.name)
+                self.assertEqual(renamed['origin_relative'], source.name)
+                with self.assertRaisesRegex(InputError, '请先明确款号'):
+                    self.slot_plan(initial)
+
     def test_already_confirmed_slot_retry_keeps_frozen_product(self):
         state, _ = self.merged()
         root = Path(state['root'])

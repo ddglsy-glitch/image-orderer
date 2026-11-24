@@ -19,6 +19,10 @@ from session_v33 import Sessions
 
 def context(sessions, args):
     order = load_json(args.order) if args.order else None
+    operation = (order or {}).get("operation", "organize")
+    default_action = "organize" if operation == "rename-only" else "package"
+    action = "organize" if args.only_organize else args.action or (order or {}).get("action", default_action)
+    require(operation != "rename-only" or action == "organize", "高级替换仅负责改名")
     targets = None
     if order:
         versions = {3, 4, 6} if getattr(sessions, "selected_file_orders", False) else {3, 4}
@@ -30,23 +34,21 @@ def context(sessions, args):
             state = sessions.load(sid)
             require(path_key(state["root"]) == path_key(order["source_root"]), "清单与任务目录不一致")
             require(state["revision"] == order["revision"], "导出之后任务已有变化，请重新确认")
-        elif alternate:
+        else:
             require(order["format_version"] in {3, 4}, "找不到确认单指定的选图任务，请重新拖入所选文件")
+            require(alternate, "找不到清单原任务，请打开同一目录并运行 confirm-product，再用 --session 指定已确认的本地草稿")
             state = sessions.load(alternate)
             require(state.get("input_mode") != "selected-files"
                     and path_key(state["root"]) == path_key(order["source_root"]), "补用草稿与清单原图目录或选图范围不一致")
-        else:
-            require(order["format_version"] != 6, "找不到确认单指定的选图任务，请重新拖入所选文件")
-            state = sessions.open_root(order["source_root"])
+            sessions.require_replacement_product(state, order.get("product"))
         old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
-        state = sessions.import_order(state["session_id"], order)
+        state = sessions.import_order(state["session_id"], {**order, "action": action})
         ids = {path_key(row["source_path"]): row["id"] for row in state["files"]}
         targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
     else:
         require(args.session, "需要 --session 或 --order")
         state = sessions.load(args.session)
-    action = "organize" if args.only_organize else args.action or (order or {}).get("action", "package")
-    return state, action, (order or {}).get("operation", "organize"), targets, (order or {}).get("output_root")
+    return state, action, operation, targets, (order or {}).get("output_root")
 
 
 def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
@@ -98,9 +100,11 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                     "预览操作类型不匹配，请选择 run 或 slot-run")
             result = pipeline.start(args.preview_id, background=False)
         elif args.command in {"slot-preview", "slot-run"} or args.command in {"preview", "run"} and args.order and load_json(args.order).get("format_version") == 5:
+            require(not args.only_organize, "按位置输出不支持 --only-organize")
             if args.order:
                 require(not args.session, "按位置清单必须使用原任务")
-                require(not args.color and not args.slot, "确认清单执行使用已确认范围；更改范围请重新预览")
+                require(not (args.action or args.mapping or args.sku or args.color or args.all_colors or args.slot),
+                        "按位置清单使用原确认的输出方式、映射、颜色和槽位，请重新预览以修改这些设置")
                 plan = pipeline.exports.from_manifest(load_json(args.order), output_root=args.output_root)
             else:
                 mapping = image_zip.read_mapping(args.mapping, args.sku or sessions.load(args.session)["product"]) if args.mapping else None
@@ -133,6 +137,9 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
         elif args.command == "switch-apply":
             result = sessions.present_product(sessions.switch_catalog(args.session, args.version, args.revision))
         elif args.command in {"run", "preview"}:
+            require(not args.slot, "--slot 只用于 slot-preview 或 slot-run")
+            require(not args.order or not (args.color or args.all_colors),
+                    "确认清单使用原处理颜色，请重新预览以更改颜色范围")
             state, action, operation, targets, output_root = context(sessions, args)
             mapping = image_zip.read_mapping(args.mapping, args.sku or state["product"]) if args.mapping else None
             plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,

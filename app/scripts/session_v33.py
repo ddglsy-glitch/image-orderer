@@ -248,8 +248,10 @@ class Sessions(BaseSessions):
         if product and product != infer_product(self.catalog(state['catalog_version']), Path(state['root']).name):
             hints = self.hints()
             for row in state['files']:
-                hint = self.color_hint(row['source_path'], row['sha256'], hints)
-                if hint and any(product.casefold() == name.casefold() for name in hint['products']):
+                basenames = {Path(row['source_path']).name, Path(row.get('origin_relative') or '').name}
+                legacy_products = [name for basename in basenames
+                                   for name in hints.get(self.hint_key(basename, row['sha256']), {}).get('products', [])]
+                if any(product.casefold() == name.casefold() for name in legacy_products):
                     return {'kind': 'hint', 'product': '', 'files': [], 'full_root': False}
         return None
 
@@ -273,6 +275,14 @@ class Sessions(BaseSessions):
         warning = self._product_warning(state, self._product_proof(state))
         require(state['product'] and not warning, warning or '请先明确款号或 seller SKU')
         return state['product']
+
+    def require_replacement_product(self, state, claimed):
+        """Require a current, explicitly confirmed whole-folder SKU for a replacement draft."""
+        proof = state.get('product_proof')
+        require(proof and proof['kind'] == 'manual' and proof['full_root']
+                and state.get('input_mode') != 'selected-files' and self._verified_product(state, proof),
+                '补用草稿请先明确款号，运行 confirm-product --session <任务ID> --sku <款号>')
+        require(not claimed or claimed == state['product'], '补用草稿的已确认款号与清单不同')
 
     def present_product(self, state):
         warning = self._product_warning(state, self._product_proof(state))
@@ -325,7 +335,8 @@ class Sessions(BaseSessions):
 
     def import_product(self, state, data):
         claimed = data.get('product')
-        if data.get('kind') == 'confirmed' and claimed:
+        organize_only = data.get('action') == 'organize' or data.get('operation') == 'rename-only'
+        if data.get('kind') == 'confirmed' and claimed and not organize_only:
             require(claimed == self.check_product(state), '清单款号与已确认款号不同，请按当前款号重新预览')
         return state['product']
 

@@ -114,8 +114,10 @@ class Pipeline(LegacyPipeline):
         if path.is_file():
             task = load_json(path)
             if task.get("stage") == "reviewed-packaging" and task["status"] in {"queued", "running"} and not process_alive(task.get("worker_pid")):
-                self._recover_reviewed_output(task)
+                stage = self._recover_reviewed_output(task)
                 durable_json(path, task)
+                if stage is not None:
+                    self._cleanup_published_zip(task, stage)
             if task.get('version') in self.supported_versions and task.get('operation') != 'export-only':
                 self._discover_naming_undo(task, path)
                 if task.get('naming_undo_status') in {'moving', 'needs-recovery'}:
@@ -192,6 +194,7 @@ class Pipeline(LegacyPipeline):
         common = image_zip.make_plan(state["root"], order, plan["mapping"], selected_files=selected_files)
         durable_json(job / "asin-output-plan.json", common)
         delivery = batch_delivery(plan)
+        stage = None
         if task["output_mode"] == "images":
             if not delivery.exists():
                 delivery.mkdir()
@@ -248,23 +251,42 @@ class Pipeline(LegacyPipeline):
                         stage.publish(delivery)
                     else:
                         packages = newer
-                        stage.discard()
                 else:
                     stage.publish(delivery)
-            else:
-                stage.discard()
             paths = [str(delivery / package['name']) for package in packages]
             task.update(status="packaged", stage="done", zip_output=str(delivery), zip_files=paths,
                         packages=packages, image_count=common['image_count'])
         task.pop("error", None)
         durable_json(job / "task.json", task)
-        latest = self.sessions.load(state["session_id"])
-        latest["last_output_job"] = task["task_id"]
+        if stage is not None:
+            self._cleanup_published_zip(task, stage)
         try:
+            latest = self.sessions.load(state["session_id"])
+            latest["last_output_job"] = task["task_id"]
             self.sessions.persist(latest)
-        except OSError as exc:
-            task["warning"] = "成品已完成，保存最近成果入口失败：" + str(exc) + "；可按本批输出路径或批次 ID 查看"
-            durable_json(job / "task.json", task)
+        except (OSError, ValueError) as exc:
+            self._record_output_warning(task, "成品已完成，保存最近成果入口失败：" + str(exc) + "；可按本批输出路径或批次 ID 查看")
+
+    def _record_output_warning(self, task, message):
+        path = self.task_path(task['task_id']) / 'task.json'
+        try:
+            with image_zip.JSON_IO_LOCK:
+                recorded = load_json(path)
+                keys = ('status', 'zip_files', 'images_dir', 'pack_preview_id')
+                if any(recorded.get(key) != task.get(key) for key in keys):
+                    return  # A later reviewed attempt may already own the task journal.
+                previous = recorded.get('warning')
+                recorded['warning'] = f'{previous}；{message}' if previous else message
+                durable_json(path, recorded)
+        except (OSError, ValueError):
+            # The published paths and completed status are already durable.
+            pass
+
+    def _cleanup_published_zip(self, task, stage):
+        try:
+            stage.discard()
+        except (OSError, ValueError) as exc:
+            self._record_output_warning(task, 'ZIP 已发布，暂存清理未完成，已保留：' + str(exc))
 
     def retry_inputs(self, state, plan, task):
         return state, task.get("export_signature")
@@ -368,11 +390,8 @@ class Pipeline(LegacyPipeline):
         receipt = self.task_path(task['task_id']) / ('pack-' + preview_id + '.json')
         if not receipt.is_file():
             durable_json(receipt, preview)
-        try:
-            stage.discard()
-        except (OSError, ValueError) as exc:
-            task['warning'] = '已有 ZIP 已核验，旧暂存已保留：' + str(exc)
         self._finish_reviewed_output(task, preview, folder, [package['name'] for package in packages])
+        return stage
 
     def _reviewed_stage(self, task, preview_id):
         require(isinstance(preview_id, str) and re.fullmatch(r'[0-9a-f]{32}', preview_id), '成品预览标识无效')
@@ -433,6 +452,8 @@ class Pipeline(LegacyPipeline):
                     task.update(status="review-pack-failed", stage="done", error=str(exc))
                 finally:
                     durable_json(self.task_path(task["task_id"]) / "task.json", task)
+                if task['status'] == 'packaged':
+                    self._cleanup_published_zip(task, stage)
             if background:
                 threading.Thread(target=run, daemon=True).start()
             else:

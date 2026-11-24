@@ -124,6 +124,16 @@ class OrdinaryRecoveryTests(unittest.TestCase):
     def plan(self, action='package'):
         return self.pipeline.prepare(self.sid, action, scope={'mode': 'colors', 'colors': ['Red']})
 
+    def test_archive_sync_failure_leaves_public_path_clear_for_retry(self):
+        plan = self.plan()
+        with patch('archive_stage.fsync', side_effect=OSError('synthetic ZIP sync failure')) as sync:
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        sync.assert_called_once()
+        self.assertEqual(failed['status'], 'package-failed')
+        self.assertIn('synthetic ZIP sync failure', failed['error'])
+        self.assertFalse(Path(plan['delivery_root']).exists())
+        self.assert_zip(self.pipeline.retry_package(failed['task_id'], background=False))
+
     def run_plan(self, action='package'):
         return self.pipeline.start(self.plan(action)['preview_id'], background=False)
 
@@ -133,6 +143,32 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         with ZipFile(task['zip_files'][0]) as archive:
             self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
             self.assertEqual(hashlib.sha256(archive.read('SYNTH00001.MAIN.png')).hexdigest(), self.red_hash)
+
+    def assert_cleanup_keeps_result(self, job_id, execute):
+        remove = ArchiveStage._remove_retired
+        observed = []
+        journal = self.pipeline.task_path(job_id) / 'task.json'
+
+        def deny_cleanup(stage, retired, contents):
+            marker = retired / OWNER
+            observed.append((load_json(journal), marker))
+            if os.name != 'nt':
+                raise PermissionError('simulated marker sharing violation')
+            # A real Windows read handle denies deletion of the owner marker.
+            with marker.open('rb'):
+                return remove(stage, retired, contents)
+
+        with patch.object(ArchiveStage, '_remove_retired', deny_cleanup):
+            task = execute()
+        self.assert_zip(task)
+        self.assertEqual(len(observed), 1)
+        before_cleanup, marker = observed[0]
+        self.assertEqual(before_cleanup['status'], 'packaged')
+        self.assertEqual(before_cleanup['zip_files'], task['zip_files'])
+        self.assertTrue(marker.is_file())
+        self.assertIn('ZIP 已发布，暂存清理未完成', task['warning'])
+        self.assertEqual(load_json(journal)['zip_files'], task['zip_files'])
+        return task
 
     def legacy_zip_at_limit(self, delivery, source):
         delivery.mkdir()
@@ -285,6 +321,16 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assertEqual(archive.stat().st_ino, original.st_ino)
         self.assertEqual(archive.stat().st_mtime_ns, original.st_mtime_ns)
 
+    def test_ordinary_publication_survives_locked_owner_marker(self):
+        plan = self.plan()
+        self.assert_cleanup_keeps_result(plan['job_id'], lambda: self.pipeline.start(plan['preview_id'], background=False))
+
+    def test_ordinary_adoption_survives_locked_owner_marker(self):
+        plan = self.plan()
+        delivery = Path(plan['delivery_root'])
+        self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
+        self.assert_cleanup_keeps_result(plan['job_id'], lambda: self.pipeline.retry_package(plan['job_id'], background=False))
+
     def test_ordinary_retry_adopts_legacy_zip_between_seekable_and_append_only_limits(self):
         plan = self.plan()
         with patch.object(self.pipeline, '_package', side_effect=OSError('interrupted legacy publication')):
@@ -345,6 +391,43 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.stop_child(preview['preview_id'], 'after-reviewed-publication', folder)
         self.assert_zip(self.pipeline.task(task['task_id']))
         self.assertEqual(sha256(self.red), self.red_hash)
+
+    def test_reviewed_publication_survives_locked_owner_marker(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+
+        def publish():
+            return self.pipeline.pack_output(preview['preview_id'], background=False)
+
+        packaged = self.assert_cleanup_keeps_result(task['task_id'], publish)
+        self.assertEqual(publish()['zip_files'], packaged['zip_files'])
+        self.assertEqual(list(Path(task['delivery_root']).glob('ZIP-*')), [Path(packaged['zip_output'])])
+
+    def test_reviewed_adoption_survives_locked_owner_marker(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+        folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        self.stop_child(preview['preview_id'], 'after-reviewed-publication', folder)
+        self.assert_cleanup_keeps_result(task['task_id'], lambda: self.pipeline.task(task['task_id']))
+
+    def test_cleanup_warning_preserves_a_newer_review_journal(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+        newer = self.pipeline.preview_output(task['task_id'])
+        journal = self.pipeline.task_path(task['task_id']) / 'task.json'
+
+        def delay_cleanup(stage, retired, contents):
+            accepted = load_json(journal)
+            self.assertEqual(accepted['status'], 'packaged')
+            accepted.update(status='running', stage='reviewed-packaging', pack_preview_id=newer['preview_id'])
+            durable_json(journal, accepted)
+            raise PermissionError('marker still in use')
+
+        with patch.object(ArchiveStage, '_remove_retired', delay_cleanup):
+            self.pipeline.pack_output(preview['preview_id'], background=False)
+        recorded = load_json(journal)
+        self.assertEqual(recorded['status'], 'running')
+        self.assertEqual(recorded['pack_preview_id'], newer['preview_id'])
 
     def test_reviewed_recovery_adopts_legacy_zip_between_seekable_and_append_only_limits(self):
         task = self.run_plan('images')

@@ -235,6 +235,8 @@ renderResult = function() {
   if (status === 'images-ready') primary.push(button('images','打开 ASIN 图片'),button('pack','检查后生成 ZIP'));
   if (job.recovery_status === 'needs-recovery' && job.operation !== 'export-only')
     primary.push(button('undo',job.naming_undo_status === 'needs-recovery' ? '继续撤销本批命名' : '恢复中断操作'));
+  if (!running && job.recovery_status !== 'needs-recovery' && S.session?.retry_job && S.session.retry_job !== job.task_id)
+    primary.push(button('retry-output','重试上一次失败输出'));
   const links = zips.map((p,i) => `<a href="/api/download/${esc(job.task_id)}/${i}">${esc(fileName(p))}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
   if (job.operation !== 'export-only' && ['organized','packaged','images-ready','package-failed'].includes(status)

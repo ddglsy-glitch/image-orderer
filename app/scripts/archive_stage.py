@@ -3,6 +3,7 @@
 import hashlib
 import json
 from functools import cached_property
+from os import fsync
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import uuid
@@ -222,6 +223,8 @@ class ArchiveStage:
             partial = final.with_suffix('.zip.partial')
             with partial.open('xb') as output:
                 write_batch(AppendOnly(output), entries, self.resolve_source)
+                output.flush()
+                fsync(output.fileno())
             verify_zip(partial, entries)
             partial.rename(final)
         return archive_report(self.payload, self.expected)
@@ -230,4 +233,3 @@ class ArchiveStage:
         require(self._inspect(self.stage).keys() == self.expected.keys(), '临时 ZIP 清单与本批不同，已保留')
         require(folder.resolve() == folder and not folder.exists(), '本批输出目录已存在，不能覆盖')
         self.payload.rename(folder)
-        self.discard()

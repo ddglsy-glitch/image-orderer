@@ -14,6 +14,9 @@ DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
 SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
 sys.path.insert(0, str(SCRIPTS))
 
+from drops_v34 import Drops
+from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
 from session_v34 import Sessions
 
 
@@ -44,6 +47,9 @@ class ConfirmedPreviewTests(unittest.TestCase):
 
     def test_organize_preserves_the_approved_color_and_does_not_make_a_second_plan(self):
         original_blue = self.blue.read_bytes()
+        ignored_slot = self.command('run', '--session', self.session, '--action', 'organize',
+                                    '--slot', 'MAIN', expect=2)
+        self.assertIn('slot-run', ignored_slot['error'])
         approved = self.command('preview', '--session', self.session, '--action', 'organize', '--color', 'Red')
 
         error = self.command('run', '--preview-id', approved['preview_id'], '--all-colors', expect=2)
@@ -110,6 +116,98 @@ class ConfirmedPreviewTests(unittest.TestCase):
         with ZipFile(packaged['zip_files'][0]) as archive:
             self.assertEqual(archive.namelist(), ['B012345671.MAIN.png'])
             self.assertEqual(archive.read('B012345671.MAIN.png'), expected)
+
+    def test_named_replacement_requires_explicit_sku_and_keeps_saved_v4_scope(self):
+        sessions = Sessions(self.workspace)
+        original = sessions.load(self.session)
+        scoped = sessions.update(self.session, {'revision': original['revision'], 'layout': original['files'],
+                                                'scope': {'mode': 'colors', 'colors': ['Red']}})
+        manifest = self.root.parent / 'confirmed-v4.json'
+        approved = sessions.export(scoped, confirmed=True)
+        self.assertEqual(approved['format_version'], 4)
+        manifest.write_text(json.dumps(approved), encoding='utf8')
+        sessions.file(self.session).unlink()
+        replacement = self.command('open', '--root', self.root)
+        self.assertEqual(replacement['product'], 'ME1')
+
+        args = ('--order', manifest, '--output-root', self.output)
+        self.assertIn('--session', self.command('run', *args, expect=2)['error'])
+        error = self.command('run', *args, '--session', replacement['session_id'], expect=2)
+        self.assertIn('confirm-product', error['error'])
+        error = self.command('run', *args, '--session', replacement['session_id'], '--only-organize', expect=2)
+        self.assertIn('confirm-product', error['error'])
+        red, blue = self.red.read_bytes(), self.blue.read_bytes()
+        self.assertFalse(list(self.output.iterdir()))
+
+        self.command('confirm-product', '--session', replacement['session_id'], '--sku', 'ME1')
+        for flags in (('--all-colors',), ('--color', 'Blue')):
+            changed_scope = self.command('run', *args, '--session', replacement['session_id'], *flags, expect=2)
+            self.assertIn('原处理颜色', changed_scope['error'])
+            self.assertEqual(self.blue.read_bytes(), blue)
+            self.assertFalse(list(self.output.iterdir()))
+        execution = self.command('run', *args, '--session', replacement['session_id'])
+        self.assertEqual(execution['handled_colors'], ['Red'])
+        self.assertEqual(self.blue.read_bytes(), blue)
+        with ZipFile(execution['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B012345671.MAIN.jpg'])
+            self.assertEqual(package.read('B012345671.MAIN.jpg'), red)
+
+    def test_same_existing_selected_manifest_can_organize_with_stale_sku(self):
+        sessions = Sessions(self.workspace)
+        pipeline = Pipeline(sessions)
+        preparation = Preparation(sessions, pipeline)
+        drops = Drops(sessions)
+        other = self.root.parent / 'More photos'
+        other.mkdir()
+        Image.new('RGB', (7, 5), 'red').save(other / 'Red-7.jpg')
+        for action, flags in (('organize', ()), ('package', ('--only-organize',))):
+            with self.subTest(action=action):
+                plan = preparation.prepare('merge', sources=[str(self.root), str(other)], output_root=str(self.output))
+                task = preparation.start(plan['preview_id'], background=False)
+                merged = Path(task['destination'])
+                selected = drops.apply(drops.preview([str(merged / 'Red.jpg')])['preview_id'])['session']
+                self.assertEqual(selected['product'], 'ME1')
+                manifest = self.root.parent / (action + '-v6.json')
+                approved = {**sessions.export(selected, confirmed=True), 'action': action}
+                self.assertEqual(approved['format_version'], 6)
+                manifest.write_text(json.dumps(approved), encoding='utf8')
+                unselected = merged / 'Red-7.jpg'
+                Image.new('RGB', (7, 5), 'green').save(unselected)
+                expected = unselected.read_bytes()
+
+                refused = self.command('run', '--order', manifest, '--action', 'package', '--output-root', self.output, expect=2)
+                self.assertIn('请先明确款号', refused['error'])
+                self.assertEqual(sessions.load(selected['session_id'])['revision'], selected['revision'])
+                organize = self.command('run', '--order', manifest, *flags)
+                self.assertEqual(organize['status'], 'organized', organize)
+                self.assertEqual(organize['zip_files'], [])
+                self.assertTrue((merged / 'Red-1.jpg').is_file())
+                self.assertEqual(unselected.read_bytes(), expected)
+                self.assertEqual(self.command('slot-preview', '--session', selected['session_id'],
+                                              '--output-root', self.output, expect=2)['status'], 'failed')
+
+    def test_v5_order_rejects_ignored_overrides_and_does_not_output(self):
+        sessions = Sessions(self.workspace)
+        pipeline = Pipeline(sessions)
+        plan = pipeline.exports.prepare(self.session, 'package', colors=['Red'], output_root=self.output)
+        manifest = self.root.parent / 'slot-v5.json'
+        manifest.write_text(json.dumps(pipeline.exports.manifest(plan)), encoding='utf8')
+        for command, options in (
+            ('run', ('--only-organize',)), ('slot-run', ('--all-colors',)),
+            ('slot-run', ('--slot', 'PT01')), ('slot-run', ('--color', 'Blue')),
+            ('slot-run', ('--action', 'images')), ('slot-run', ('--mapping', 'fake.json')),
+            ('slot-run', ('--sku', 'ME1-Blue-S')),
+        ):
+            with self.subTest(command=command, options=options):
+                self.command(command, '--order', manifest, *options, expect=2)
+                self.assertFalse(list(self.output.iterdir()))
+        self.command('slot-preview', '--session', self.session, '--output-root', self.output, '--only-organize', expect=2)
+        relocated = self.root.parent / 'planned output'
+        relocated.mkdir()
+        result = self.command('slot-run', '--order', manifest, '--output-root', relocated)
+        with ZipFile(result['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B012345671.MAIN.jpg'])
+        self.assertEqual(Path(result['zip_files'][0]).parent.parent, relocated)
 
 
 if __name__ == '__main__':

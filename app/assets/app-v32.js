@@ -284,13 +284,14 @@ $('result').onclick=guarded(async e=>{
   const action = e.target.closest('[data-job-action]')?.dataset.jobAction;
   const job = S.job;
   if (!action || !job || job.session_id !== S.session?.session_id || S.working || !$('busy').hidden) return;
-  const jobId = job.task_id;
+  const jobId = action === 'retry-output' ? S.session.retry_job : job.task_id;
+  if (!jobId) return;
   if (action === 'open' || action === 'images') {
     await api('/api/open-output',{job_id:jobId,...(action === 'images' ? {which:'images'} : {})});
   } else if (action === 'pack') {
     busy(true,'正在检查成品…');
     try { await inspectOutput(); } finally { busy(false); }
-  } else if (action === 'retry') {
+  } else if (action === 'retry' || action === 'retry-output') {
     S.working = true;
     render();
     try {
