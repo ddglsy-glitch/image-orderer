@@ -285,7 +285,7 @@ document.addEventListener('drop', event => {
   if (!mayReceiveDrop()) return;
   try {
     const bridge = window.chrome?.webview;
-    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.6 启动入口直接拖入，或点击“选择图片目录”。');
+    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.7 启动入口直接拖入，或点击“选择图片目录”。');
     const files = [...event.dataTransfer.files];
     if (!files.length) throw Error('没有读到可用的本地文件或文件夹，请从资源管理器重新拖入。');
     bridge.postMessageWithAdditionalObjects({kind:'glassbox-drop'},files);

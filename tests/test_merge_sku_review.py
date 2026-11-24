@@ -209,6 +209,37 @@ class MergeSkuReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, '请先明确款号'):
             self.output_plan(subset)
 
+    def test_merge_again_does_not_inherit_from_a_stale_full_or_subset_draft(self):
+        _, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        subset = self.sessions.open_root(root, paths=[root / 'Red-1.png'], session_id='sel-' + '3' * 32)
+        self.assertEqual(subset['product'], 'B2')
+        self.write_image(root / 'Red-1-2.png', 99)
+        other = self.source('Another folder', 64)
+
+        plan = self.preview(root, other, session=subset['session_id'])
+        self.assertEqual(plan['merge_product_candidates'], [])
+        self.assertEqual(plan['merge_product'], '')
+        _, reopened = self.merge(plan)
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.output_plan(reopened)
+
+        confirmed = self.choose(self.sessions.open_root(root), 'A1')
+        plan = self.preview(root, other, session=confirmed['session_id'])
+        self.assertEqual(plan['merge_product_candidates'], ['A1'])
+        self.assertEqual(plan['merge_product'], 'A1')
+
+    def test_merge_again_can_reuse_provenance_of_unchanged_source_with_subset(self):
+        _, state = self.merge_confirmed_b2()
+        root = Path(state['root'])
+        subset = self.sessions.open_root(root, paths=[root / 'Red-1.png'], session_id='sel-' + '4' * 32)
+        self.sessions.file(state['session_id']).unlink()
+        other = self.source('Another folder', 64)
+
+        plan = self.preview(root, other, session=subset['session_id'])
+        self.assertEqual(plan['merge_product_candidates'], ['B2'])
+        self.assertEqual(plan['merge_product'], 'B2')
+
 
 if __name__ == '__main__':
     unittest.main()

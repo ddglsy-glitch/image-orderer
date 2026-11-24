@@ -15,7 +15,7 @@ from image_zip import InputError, load_json, require, sha256
 from pipeline_v3 import transition, process_alive
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
-from session_v3 import BASIC_COLORS, identity, infer_color, infer_product, natural, now, path_key
+from session_v3 import BASIC_COLORS, identity, infer_color, infer_product, natural, now, path_key, photo_inventory
 from session_v33 import merge_product_candidates, resolve_merge_product
 
 
@@ -100,17 +100,19 @@ class Preparation:
         for root, rows, _, states in scans:
             if not rows:
                 continue
-            sources = {path_key(row['source']): (row['file_id'], row['sha256']) for row in rows}
-            selected = next((state for state in states if state['session_id'] == active_session), None)
-            selected_paths = set()
-            root_products = set()
-            for state in ([selected] if selected else []) + [state for state in states if state is not selected]:
-                paths = {path_key(row['source_path']) for row in state['files']
-                         if sources.get(path_key(row['source_path'])) == (row['file_id'], row['sha256'])}
-                if state['product'] and paths - selected_paths:
-                    root_products.add(state['product'])
-                if state is selected:
-                    selected_paths = paths
+            sources = photo_inventory(rows, 'source')
+            verified = []
+            for state in states:
+                # A selected-file SKU speaks only for the selection, even if
+                # all its rows still match the folder being merged.
+                if state.get('input_mode') == 'selected-files':
+                    continue
+                source_files = [row for row in state['files'] if Path(row['source_path']).is_relative_to(root)]
+                if len(rows) == len(source_files) and photo_inventory(source_files) == sources:
+                    verified.append(state)
+            selected = next((state for state in verified if state['session_id'] == active_session), None)
+            considered = [selected] if selected else verified
+            root_products = {state['product'] for state in considered if state['product']}
             if root_products:
                 candidates.update((product.casefold(), product) for product in sorted(root_products))
             else:
