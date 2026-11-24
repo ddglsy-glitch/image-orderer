@@ -41,7 +41,18 @@ function refreshRetryStatus(session, deferred = false) {
       const latest = await api('/api/session/'+session.session_id);
       if (!current()) return;
       if (!latest.retry_status_unavailable) {
-        applyRetryStatus(session, latest);
+        let recoveredJob = null;
+        const jobId = !S.job && visibleSessionJob(latest);
+        if (jobId) {
+          const job = await api('/api/task/'+jobId);
+          if (!current()) return;
+          if (job.session_id !== session.session_id) throw Error('本机批次不属于当前草稿');
+          if (!S.job) S.job = recoveredJob = job;
+        }
+        presentRetryStatus(session, latest);
+        if (recoveredJob && !S.working && ['queued','running'].includes(recoveredJob.status)) {
+          pollJob(recoveredJob.task_id).catch(error => notice(error.message,true));
+        }
         return;
       }
     } catch {}
@@ -51,13 +62,16 @@ function refreshRetryStatus(session, deferred = false) {
   else return read();
 }
 function applyRetryStatus(session, latest) {
-  if (latest.retry_status_unavailable) {
+  if (latest.retry_status_unavailable || (!S.job && (session.retry_status_unavailable || latest.retry_job))) {
     refreshRetryStatus(session, true);
   } else {
-    session.retry_job = latest.retry_job;
-    session.retry_status_unavailable = false;
-    renderResult();
+    presentRetryStatus(session, latest);
   }
+}
+function presentRetryStatus(session, latest) {
+  session.retry_job = latest.retry_job;
+  session.retry_status_unavailable = false;
+  renderResult();
 }
 async function flush(confirmedProduct = null) {
   clearTimeout(saveTimer);
@@ -72,7 +86,7 @@ async function flush(confirmedProduct = null) {
         layout: S.files.map(({id,color,position}) => ({id,color,position})),
         extra_colors: S.extra, active_color: S.active, mode: S.mode, display: S.display,
         product: choice ?? session.product, confirm_product: choice !== null,
-        include_retry_job: S.job?.session_id === session.session_id
+        include_retry_job: S.job?.session_id === session.session_id || session.retry_status_unavailable === true
       });
       if (S.session !== session) return;
       session.revision = saved.revision;
@@ -114,7 +128,10 @@ async function installSession(state){
   setSession(state);
   S.job = job?.session_id === state.session_id ? job : null;
   renderResult();
-  if (jobError) notice('已打开草稿，批次记录无法读取：'+jobError,true);
+  if (jobError) {
+    if (!state.retry_status_unavailable) refreshRetryStatus(state, true);
+    notice('已打开草稿，批次记录暂时无法读取：'+jobError,true);
+  }
   if (['queued','running'].includes(S.job?.status)) await pollJob(jobId);
 }
 async function loadSession(id){
