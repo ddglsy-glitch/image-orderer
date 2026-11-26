@@ -5,7 +5,8 @@ const render32=render,renderResult32=renderResult,setSession32=setSession;
 render=function(){
  render32();$('prep-button').disabled=S.working;$('slot-button').disabled=S.working||!S.session;
  for(const control of $('prep-dialog').querySelectorAll('input,textarea,select,button')){
-  control.disabled=S.working||Boolean(T33.prepPending&&control.dataset.prepAction!=='resume');
+  const canLeave=T33.prepError&&control.hasAttribute('data-close');
+  control.disabled=S.working||Boolean(T33.prepPending&&!canLeave&&control.dataset.prepAction!=='resume');
  }
  $('prep-execute').disabled ||= !T33.prepPreview;
 };
@@ -25,8 +26,8 @@ function renderPrepTask(){
  if(!t&&!pending){el.hidden=true;return;}el.hidden=false;
  const running=t&&preparationRunning(t),failed=t?.status.endsWith('failed');
  el.className='result'+(failed||error?' error':'');
- const message=!t?'正在读取准备批次':running?`正在${t.mode==='merge'?'合并副本':'改名'} ${t.progress||0} / ${t.total}`:t.status==='merge-ready'?`合并完成，共 ${t.image_count} 张`:t.status==='renamed'?`改名完成，共 ${t.image_count} 张`:t.status==='undone'?'本批名称已撤销':'准备失败：'+(t.error||t.status);
- el.innerHTML=`<b>${esc(message)}</b>${running&&!error?'<div class="progress-bar"><i></i></div>':''}${error?`<p>暂时无法核对批次结果：${esc(error)}</p>`:''}<p class="path">${esc(t?.destination)}</p><div class="actions">${pending?(error?'<button data-prep-action="resume">继续核对本批</button>':''):'<button data-prep-action="open">打开目录</button>'}${!pending&&t?.mode==='suffix'&&(t.status==='renamed'||t.recovery_status==='needs-recovery')?'<button data-prep-action="undo">'+(t.recovery_status==='needs-recovery'?'恢复中断改名':'撤销本批后缀改名')+'</button>':''}</div>`;
+ const message=error?'暂时无法核对准备批次':!t?'正在读取准备批次':running?`正在${t.mode==='merge'?'合并副本':'改名'} ${t.progress||0} / ${t.total}`:t.status==='merge-ready'?`合并完成，共 ${t.image_count} 张`:t.status==='renamed'?`改名完成，共 ${t.image_count} 张`:t.status==='undone'?'本批名称已撤销':'准备失败：'+(t.error||t.status);
+ el.innerHTML=`<b>${esc(message)}</b>${running&&!error?'<div class="progress-bar"><i></i></div>':''}${error?`<p>${esc(pending.id)} · ${esc(error)}</p><p>可以关闭此窗口，再从「文件夹准备」继续核对本批。</p>`:''}<p class="path">${esc(t?.destination)}</p><div class="actions">${pending?(error?'<button data-prep-action="resume">继续核对本批</button>':''):'<button data-prep-action="open">打开目录</button>'}${!pending&&t?.mode==='suffix'&&(t.status==='renamed'||t.recovery_status==='needs-recovery')?'<button data-prep-action="undo">'+(t.recovery_status==='needs-recovery'?'恢复中断改名':'撤销本批后缀改名')+'</button>':''}</div>`;
 }
 async function refreshPaths(owner){
  if(!owner||S.session!==owner)return;
@@ -76,9 +77,8 @@ async function followPreparation(pending){
    if(task.status.endsWith('failed'))notice(task.error||'准备失败',true);
    break;
   }catch(error){
-   T33.prepError=error.message;renderPrepTask();render();
    if(++errors===3){
-    if(!pending.task){T33.prepPending=null;renderPrepTask();notice('暂时无法读取准备批次：'+error.message,true);}
+    T33.prepError=error.message;renderPrepTask();
     return;
    }
    await new Promise(resolve=>setTimeout(resolve,350));
@@ -87,8 +87,12 @@ async function followPreparation(pending){
  T33.prepPending=null;T33.prepError=null;renderPrepTask();
  await Promise.all([recent(),prepHistory()]);
 }
-$('prep-dialog').addEventListener('cancel',event=>{if(S.working||T33.prepPending)event.preventDefault();});
-$('prep-button').onclick=guarded(async()=>{await flush();$('prep-mode').value='merge';$('prep-root').value=S.session?.root||'';$('prep-suffix').value='-';prepMode();renderPrepTask();await prepHistory();$('prep-dialog').showModal();});
+function showPendingPreparation(){
+ if(!T33.prepPending)return false;
+ T33.prepTask=T33.prepPending.task;renderPrepTask();render();$('prep-dialog').showModal();return true;
+}
+$('prep-dialog').addEventListener('cancel',event=>{if(S.working||(T33.prepPending&&!T33.prepError))event.preventDefault();});
+$('prep-button').onclick=guarded(async()=>{if(showPendingPreparation())return;await flush();$('prep-mode').value='merge';$('prep-root').value=S.session?.root||'';$('prep-suffix').value='-';prepMode();renderPrepTask();await prepHistory();$('prep-dialog').showModal();});
 $('prep-mode').onchange=prepMode;
 for(const id of ['prep-sources','prep-output','prep-root','prep-suffix'])$(id).oninput=invalidatePrep;
 async function pickPrep(kind,target,append=false){const result=await api('/api/select',{kind});if(!result.path)return;$(target).value=append?[$(target).value.trim(),result.path].filter(Boolean).join('\n'):result.path;invalidatePrep();}
@@ -96,6 +100,7 @@ $('prep-add-source').onclick=guarded(()=>pickPrep('images','prep-sources',true))
 $('prep-choose-output').onclick=guarded(()=>pickPrep('output','prep-output'));
 $('prep-choose-root').onclick=guarded(()=>pickPrep('images','prep-root'));
 $('prep-preview').onclick=guarded(async()=>{
+ if(T33.prepPending)return;
  await flush();invalidatePrep();const epoch=T33.prepEpoch,mode=$('prep-mode').value,body={mode,session_id:S.session?.session_id};
  if(mode==='merge'){body.sources=$('prep-sources').value.split(/\r?\n/).map(p=>p.trim()).filter(Boolean);body.output_root=$('prep-output').value;}else{body.root=$('prep-root').value;body.suffix=$('prep-suffix').value;}
  busy(true,'正在核对目录、名称和图片哈希…');try{

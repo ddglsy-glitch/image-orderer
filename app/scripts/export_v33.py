@@ -31,6 +31,7 @@ STAGE_PAYLOAD = 'delivery'
 class SlotExport:
     def __init__(self, pipeline):
         self.pipeline, self.sessions = pipeline, pipeline.sessions
+        self.worker_startup = task_journal.WorkerStartup()
 
     def selection(self, state, colors=None, slots=None):
         known, exact = {}, {}
@@ -194,8 +195,13 @@ class SlotExport:
     def _start(self, plan, *, background, observed=None):
         retry = observed is not None
         job = self.pipeline.task_path(plan['job_id'])
-        if (job / 'task.json').exists() and not retry:
-            return self.pipeline.task(plan['job_id'])
+        journal = job / 'task.json'
+        if not retry:
+            recovered = self.reconcile_startup(journal)
+            if recovered is not None:
+                return recovered
+            if journal.exists():
+                return self.pipeline.task(plan['job_id'])
         require(plan['session_id'] not in self.sessions.busy and path_key(plan['root']) not in self.pipeline.running_roots,
                 '相关目录已有任务执行中')
         self.validate(plan, retry=retry)
@@ -205,7 +211,6 @@ class SlotExport:
                 'scope': {'mode': 'colors', 'colors': plan['colors']}, 'output_mode': plan['output_mode'], 'action': plan['action'],
                 'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
                 'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid(), 'started_at': now()}
-        journal = job / 'task.json'
         if retry:
             task_journal.claim_transition(journal, observed, task, durable_json)
         else:
@@ -219,27 +224,32 @@ class SlotExport:
         self.sessions.busy.add(plan['session_id'])
         self.pipeline.running_roots.add(path_key(plan['root']))
         if background:
-            threading.Thread(target=self._execute, args=(plan,), kwargs={'retry': retry}, daemon=True).start()
-        else:
-            self._execute(plan, retry=retry)
+            threading.Thread(target=self._execute, args=(plan, task), kwargs={'retry': retry}, daemon=True).start()
+            return task
+        self._execute(plan, task, retry=retry)
         return self.pipeline.task(plan['job_id'])
 
-    def _execute(self, plan, *, retry=False):
+    def reconcile_startup(self, journal):
+        return self.worker_startup.reconcile(journal, durable_json)
+
+    def _execute(self, plan, queued, *, retry=False):
         job = self.pipeline.task_path(plan['job_id'])
-        task = self.pipeline.task(plan['job_id'])
+        journal = job / 'task.json'
+        task = dict(queued, status='running', stage='exporting')
         parent, final = Path(plan['output_root']), Path(plan['delivery_root'])
         stage = parent / ('.building-' + plan['job_id'])
         payload = stage / STAGE_PAYLOAD
         owner = {'job_id': plan['job_id'], 'signature': plan['signature']}
         published, stage_created = False, False
         try:
-            with self.sessions.lock, self.sessions.lock_root(plan['root']), ExitStack() as leases:
+            with self.sessions.lock, ExitStack() as leases:
+                if not self.worker_startup.begin(journal, queued, task, 'package-failed', '可以按原范围重试。', durable_json):
+                    return
+                leases.enter_context(self.sessions.lock_root(plan['root']))
                 root = Path(plan['root'])
                 for folder in {Path(entry['source']).parent for entry in plan['entries']}:
                     if not folder.is_relative_to(root):
                         leases.enter_context(self.sessions.lock_root(folder))
-                task.update(status='running', stage='exporting')
-                durable_json(job / 'task.json', task)
                 self.validate(plan, retry=retry)
                 require(final.parent == parent and final.resolve() == final, '输出目录超出本批范围')
                 if final.exists():
@@ -286,7 +296,7 @@ class SlotExport:
                 except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile) as cleanup:
                     error += '；临时目录已保留：' + str(cleanup)
             task.update(status='package-failed', error=error, stage='exporting')
-            durable_json(job / 'task.json', task)
+            durable_json(journal, task)
         finally:
             with self.pipeline.guard:
                 self.sessions.busy.discard(plan['session_id'])

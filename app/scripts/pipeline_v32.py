@@ -182,14 +182,17 @@ class Pipeline(LegacyPipeline):
                 require(sha256(plan['catalog_file'])==plan['mapping_sha256'],'映射文件在预览后已变化，请重新预览')
             # Older previews embedded the approved batch scope in the draft.
             plan = {**plan, 'before': {**plan['before'], 'scope': state['scope']}}
+            if 'draft_before' in plan:
+                require(state['root'] == plan['root'], '预览之后原图目录已变更，请重新预览')
+                plan['draft_before'] = state
             confirmed = self._export_confirmed_order(plan['before'], plan)
             job.mkdir(exist_ok=True)
             processed = set(plan['processed_ids'])
             handled = [row for row in plan['before']['files'] if row['id'] in processed]
             selected = sum(row['position'] is not None for row in handled)
             task = {'task_id':plan['job_id'],'version':self.version,'session_id':state['session_id'],'root':state['root'],
-                    'created_at':now(),'status':'queued','stage':'organizing','action':plan['action'],'product':state['product'],
-                    'catalog_version':state['catalog_version'],'output':str(job),'record':str(job/'organize-record.json'),
+                    'created_at':now(),'status':'queued','stage':'organizing','action':plan['action'],'product':plan['before']['product'],
+                    'catalog_version':plan['before']['catalog_version'],'output':str(job),'record':str(job/'organize-record.json'),
                     'zip_files':[],'worker_pid':os.getpid(),'scope':plan['scope'],
                     'handled_colors':plan['handled_colors'],'untouched_colors':plan['untouched_colors'],
                     'selected_images':selected,'extra_images':len(handled) - selected}
@@ -781,16 +784,31 @@ class Pipeline(LegacyPipeline):
     def _recover_scoped(self, task, state, record):
         job = self.task_path(task['task_id'])
         plan = load_json(job/'plan-v3.json')
-        before = {r['id']:r for r in plan['before']['files']}
-        covered = set(plan['processed_ids'])
+        draft_before = plan.get('draft_before')
         journal = self._claim_undo_work(task)
         changes = {}
         try:
             try:
                 transition(record,job/'organize-record.json','old')
                 restored = copy.deepcopy(state)
-                restored['files'] = [copy.deepcopy(before[r['id']]) if r['id'] in covered else r for r in restored['files']]
-                restored['archive_roots'] = list(dict.fromkeys(restored['archive_roots']+plan['before']['archive_roots']))
+                if draft_before is None:
+                    before = {r['id']: r for r in plan['before']['files']}
+                    covered = set(plan['processed_ids'])
+                    restored['files'] = [copy.deepcopy(before[r['id']]) if r['id'] in covered else r for r in restored['files']]
+                    restored['archive_roots'] = list(dict.fromkeys(restored['archive_roots']+plan['before']['archive_roots']))
+                elif task['task_id'] in state['history']:
+                    # Before the draft commit there is no imported layout to undo.
+                    if state['revision'] == plan['revision'] + 1:
+                        restored = copy.deepcopy(draft_before)
+                        restored['revision'] = state['revision']
+                        if 'last_output_job' in state:
+                            restored['last_output_job'] = state['last_output_job']
+                    else:
+                        # A later edit owns the layout. Reconcile only the paths moved by this batch.
+                        old_paths = {row['id']: row['old'] for row in record['entries']}
+                        for row in restored['files']:
+                            if row['id'] in old_paths:
+                                row['source_path'] = old_paths[row['id']]
                 restored['history'] = [uid for uid in restored['history'] if uid!=task['task_id']]
                 restored['last_job'] = restored['history'][-1] if restored['history'] else None
                 restored['revision'] += 1

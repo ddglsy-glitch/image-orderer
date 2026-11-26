@@ -365,6 +365,19 @@ class Pipeline:
                 require(current['revision'] == plan['revision'], '预览之后布局已变更，请重新预览')
                 if plan.get('catalog_file'):
                     require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '映射文件在预览后已变化，请重新预览')
+                if 'draft_before' in plan:
+                    require(current['root'] == plan['root'], '预览之后原图目录已变更，请重新预览')
+                    if plan['action'] == 'package':
+                        output = Path(plan['output_root'])
+                        delivery = Path(plan['delivery_root'])
+                        require(output.is_dir() and output.resolve() == output, '输出目录已变化，请重新预览')
+                        require(delivery.parent == output and not delivery.is_symlink() and not delivery.exists()
+                                and delivery.resolve() == delivery,
+                                '本批输出目录已变化或被占用，请重新预览')
+                    before = dict(plan['before'])
+                    if 'last_output_job' in current:
+                        before['last_output_job'] = current['last_output_job']
+                    plan = {**plan, 'draft_before': current, 'before': before}
             except (OSError, ValueError) as exc:
                 task = load_json(journal)
                 failed = dict(task, status='organize-failed', error=str(exc), recovery_status='prepared')
@@ -384,6 +397,8 @@ class Pipeline:
         record = {"format": "glassbox-organize-record", "format_version": 3, "status": "prepared", "created_at": now(),
                   "session_id": plan["session_id"], "root": plan["root"], "allowed_roots": plan["allowed_roots"],
                   "entries": copy.deepcopy(plan["entries"])}
+        draft_before = plan.get('draft_before')
+        committed = False
         try:
             durable_json(record_path, record)
             task.update(status="running", stage="organizing")
@@ -407,7 +422,12 @@ class Pipeline:
                     writer = csv.DictWriter(stream, fieldnames=["old", "new", "sha256", "size"], extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(record["entries"])
+                if draft_before is not None and record['status'] == 'prepared':
+                    # Even without a rename, interruption before recording the draft commit needs a recovery path.
+                    record['status'] = 'moving'
+                    durable_json(record_path, record)
                 self.sessions.persist(state)
+                committed = True
                 record["status"] = "applied"
                 durable_json(record_path, record)
                 if 'selected_images' not in task:
@@ -422,8 +442,10 @@ class Pipeline:
                 record["error"] = str(exc)
                 try:
                     transition(record, record_path, "old")
-                    self.sessions.verify(plan["before"])
-                    self.sessions.persist(copy.deepcopy(plan["before"]))
+                    saved = draft_before if draft_before is not None else plan['before']
+                    self.sessions.verify(saved)
+                    if draft_before is None or committed:
+                        self.sessions.persist(copy.deepcopy(saved))
                     record["status"] = "rolled-back"
                 except Exception as rollback:
                     record.update(status="needs-recovery", recovery_error=str(rollback))

@@ -27,6 +27,7 @@ def context(sessions, args, order=None):
     action = "organize" if args.only_organize else args.action or (order or {}).get("action", default_action)
     require(operation != "rename-only" or action == "organize", "高级替换仅负责改名")
     targets = None
+    imported = False
     if order:
         versions = {3, 4, 6} if getattr(sessions, "selected_file_orders", False) else {3, 4}
         require(order.get("format") == "glassbox-image-order" and order.get("format_version") in versions
@@ -47,6 +48,7 @@ def context(sessions, args, order=None):
                 require(state.get("input_mode") != "selected-files"
                         and path_key(state["root"]) == path_key(order["source_root"]), "补用草稿与清单原图目录或选图范围不一致")
                 sessions.require_replacement_product(state, order.get("product"))
+            require_draft_sku(sessions, state, args)
             scope = normalize_scope(order.get("scope"))
             unchanged = existing and all(order.get(key) == state.get(key) for key in ("files", "product", "catalog_version"))
             if unchanged:
@@ -54,13 +56,27 @@ def context(sessions, args, order=None):
                 unchanged = all(order.get(key) == snapshot.get(key) for key in ("format_version", "input_mode"))
             old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
             if not unchanged:
-                state = sessions.import_order(state["session_id"], {**order, "action": action}, preserve_scope=True)
+                state = sessions.import_order(state["session_id"], {**order, "action": action}, preserve_scope=True, save=False)
+                imported = True
         ids = {path_key(row["source_path"]): row["id"] for row in state["files"]}
         targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
     else:
         require(args.session, "需要 --session 或 --order")
         state = sessions.load(args.session)
-    return state, action, operation, targets, (order or {}).get("output_root"), scope if order else None
+        require_draft_sku(sessions, state, args)
+    return state, action, operation, targets, (order or {}).get("output_root"), scope if order else None, imported
+
+
+def require_draft_sku(sessions, state, args):
+    requested = getattr(args, "sku", None)
+    if requested is None or getattr(args, "mapping", None):
+        return
+    require(requested.strip(), "请输入款号或 seller SKU")
+    require(state["catalog_version"], catalog_data.CATALOG_REQUIRED)
+    current = sessions.check_product(state)
+    catalog = sessions.catalog(state["catalog_version"])
+    require(catalog_data.resolve_product(catalog, requested.strip()) == catalog_data.resolve_product(catalog, current),
+            "指定款号与当前草稿不同，请核对 --sku 或先确认草稿款号")
 
 
 def temporary_mapping(sessions, state, path, requested):
@@ -140,7 +156,9 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                 plan = pipeline.exports.from_manifest(load_json(args.order), output_root=args.output_root)
             else:
                 with sessions.lock, sessions.lock_session(args.session):
-                    mapping, mapping_hash = temporary_mapping(sessions, sessions.load(args.session), args.mapping, args.sku)
+                    state = sessions.load(args.session)
+                    require_draft_sku(sessions, state, args)
+                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku)
                     plan = pipeline.exports.prepare(args.session, args.action or "package", colors=args.color, slots=args.slot,
                         output_root=args.output_root, mapping_override=mapping, mapping_path=args.mapping,
                         expected_mapping_sha256=mapping_hash)
@@ -179,7 +197,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             with sessions.lock:
                 lease = sessions.lock_root(order["source_root"]) if order else sessions.lock_session(args.session)
                 with lease:
-                    state, action, operation, targets, output_root, scope = context(sessions, args, order)
+                    state, action, operation, targets, output_root, scope, imported = context(sessions, args, order)
                     if args.color is not None:
                         scope = {"mode": "colors", "colors": args.color}
                     elif args.all_colors:
@@ -187,7 +205,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                     mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku)
                     plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
                         operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
-                        expected_mapping_sha256=mapping_hash, scope=scope)
+                        expected_mapping_sha256=mapping_hash, scope=scope, approved_state=state if imported else None)
             result = pipeline.start(plan["preview_id"], background=False) if args.command == "run" else plan
         elif args.command == "retry":
             result = pipeline.retry_package(args.task, background=False)

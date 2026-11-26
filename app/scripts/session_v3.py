@@ -324,7 +324,7 @@ class Sessions:
     def import_product(self, state, data):
         return data.get("product") or state["product"]
 
-    def import_order(self, session_id, data, *, preserve_scope=False):
+    def import_order(self, session_id, data, *, preserve_scope=False, save=True):
         with self.lock, self.lock_session(session_id):
             state = self.load(session_id)
             saved_id = data.get("task_id") if data.get("format_version") == 3 else None
@@ -382,6 +382,8 @@ class Sessions:
             payload = {**data.get("ui", {}), "revision": state["revision"], "layout": list(assignments.values()),
                        "catalog_version": version or state["catalog_version"], "product": self.import_product(state, data),
                        "confirm_product": False}
+            if not save:
+                return self.update(session_id, payload, preserve_scope=preserve_scope, save=False)
             updated = (self.update(session_id, payload, preserve_scope=True) if preserve_scope
                        else self.update(session_id, payload))
             if version:

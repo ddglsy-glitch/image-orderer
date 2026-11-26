@@ -22,13 +22,19 @@ def require_color_confirmation(row):
 
 
 def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
-            operation='organize', targets=None, mapping_override=None, mapping_path=None, expected_mapping_sha256=None):
+            operation='organize', targets=None, mapping_override=None, mapping_path=None, expected_mapping_sha256=None,
+            approved_state=None):
     require(action in {'organize','package','images'} and operation in {'organize','rename-only'},'未知执行方式')
     require(operation!='rename-only' or action=='organize','高级替换仅负责改名')
     sessions = pipeline.sessions
     with sessions.lock:
         require(session_id not in sessions.busy,'任务正在执行')
         state = sessions.load(session_id)
+        draft_before = None
+        if approved_state is not None:
+            require(all(approved_state[key] == state[key] for key in ('session_id', 'root', 'revision')),
+                    '导出之后任务已有变化，请重新确认')
+            draft_before, state = state, approved_state
         sessions.require_recovered_sources(sessions.allowed(state))
         sessions.verify(state)
         scope = scopes.normalize(scope if scope is not None else state['scope'],state,nonempty=True)
@@ -133,6 +139,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
               'untouched_ids':[r['id'] for r in state['files'] if not scopes.includes(scope,r['color'])],
               'handled_colors':list(dict.fromkeys(r['color'] for r in rows)),
               'untouched_colors':list(dict.fromkeys(r['color'] for r in state['files'] if not scopes.includes(scope,r['color'])))}
+        if draft_before is not None:
+            plan['draft_before'] = draft_before
         if output:
             delivery=output/(state['product']+'_'+job_id);valid_name(delivery.name)
             require(not delivery.exists(),'本批输出目录已存在，请重新预览')

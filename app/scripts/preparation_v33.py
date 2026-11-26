@@ -47,6 +47,7 @@ def verify_merge_directory(directory, directory_id, files):
 class Preparation:
     def __init__(self, sessions, pipeline):
         self.sessions, self.pipeline = sessions, pipeline
+        self.worker_startup = task_journal.WorkerStartup()
         self.plans = sessions.workspace / 'prep-previews-v33'
         self.tasks = sessions.workspace / 'prep-tasks-v33'
         self.plans.mkdir(parents=True, exist_ok=True)
@@ -58,6 +59,9 @@ class Preparation:
 
     def task(self, job_id):
         path = self.task_dir(job_id) / 'task.json'
+        recovered = self.worker_startup.reconcile(path, durable_json)
+        if recovered is not None:
+            return recovered
         require(path.is_file(), '找不到文件夹准备批次')
         task = load_json(path)
         if task['status'] in {'queued', 'running'} and not process_alive(task.get('worker_pid')):
@@ -298,7 +302,11 @@ class Preparation:
         with self.pipeline.guard, self.sessions.lock:
             plan = self.preview(preview_id)
             job = self.task_dir(plan['task_id'])
-            if (job / 'task.json').exists():
+            journal = job / 'task.json'
+            recovered = self.worker_startup.reconcile(journal, durable_json)
+            if recovered is not None:
+                return recovered
+            if journal.exists():
                 return self.task(plan['task_id'])
             require(not self.sessions.busy, '请等待当前任务完成')
             require(plan['mode'] != 'merge' or 'merge_unresolved_sources' in plan, '旧合并预览需重新核对款号，请重新预览')
@@ -309,7 +317,6 @@ class Preparation:
             task = {'task_id': plan['task_id'], 'mode': plan['mode'], 'version': self.pipeline.version, 'status': 'queued',
                     'output': str(job), 'destination': plan['destination'], 'worker_pid': os.getpid(),
                     'progress': 0, 'total': len(plan['rows']), 'created_at': now()}
-            journal = job / 'task.json'
             with task_journal.transaction(journal):
                 if journal.is_file():
                     return load_json(journal)
@@ -319,19 +326,20 @@ class Preparation:
             self.sessions.busy.update(plan['session_revisions'])
             self.pipeline.running_roots.update(path_key(p) for p in plan['sources'])
             if background:
-                threading.Thread(target=self._execute, args=(plan,), daemon=True).start()
-            else:
-                self._execute(plan)
+                threading.Thread(target=self._execute, args=(plan, task), daemon=True).start()
+                return task
+            self._execute(plan, task)
             return self.task(plan['task_id'])
 
-    def _execute(self, plan):
+    def _execute(self, plan, queued):
         job = self.task_dir(plan['task_id'])
-        task = self.task(plan['task_id'])
+        journal = job / 'task.json'
+        task = dict(queued, status='running')
         try:
             with self.sessions.lock, ExitStack() as leases:
+                if not self.worker_startup.begin(journal, queued, task, 'prepare-failed', '请重新预览后执行。', durable_json):
+                    return
                 self._lock_sources(plan, leases)
-                task['status'] = 'running'
-                durable_json(job / 'task.json', task)
                 self._verify(plan)
                 if plan['mode'] == 'merge':
                     self._merge(plan, task)
@@ -342,7 +350,7 @@ class Preparation:
             record = job / 'rename-record.json'
             if record.exists() and load_json(record)['status'] in {'moving', 'needs-recovery'}:
                 task['recovery_status'] = 'needs-recovery'
-            durable_json(job / 'task.json', task)
+            durable_json(journal, task)
         finally:
             with self.pipeline.guard:
                 self.sessions.busy.discard('prep:' + plan['task_id'])

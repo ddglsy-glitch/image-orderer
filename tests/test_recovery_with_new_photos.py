@@ -102,6 +102,37 @@ class RecoveryWithNewPhotosTests(unittest.TestCase):
         self.assertEqual(self.sessions.file(self.sid).read_bytes(), original_state)
         self.assertEqual(self.organize_record(job_id)['status'], 'needs-recovery')
 
+    def test_append_again_at_name_vacated_by_a_previous_supplement(self):
+        supplement = self.image('Blue (2).png', 88)
+        old_digest = sha256(supplement)
+        draft = self.drops.apply(self.drops.preview([str(supplement)], self.sid)['preview_id'])['session']
+        rows = [{**row, 'position': 2} if row['source_path'] == str(supplement) else row
+                for row in draft['files']]
+        self.sessions.update(self.sid, {'revision': draft['revision'], 'layout': rows})
+        preview = self.pipeline.prepare(self.sid, 'organize', scope={'mode': 'colors', 'colors': ['Blue']})
+        task = self.pipeline.start(preview['preview_id'], background=False)
+        self.assertEqual(task['status'], 'organized')
+        renamed = self.root / 'Blue-2.png'
+        self.assertFalse(supplement.exists())
+        self.assertEqual(sha256(renamed), old_digest)
+
+        new = self.image(supplement.name, 101)
+        new_digest = sha256(new)
+        preview = self.drops.preview([str(self.root)], self.sid)
+        self.assertEqual((preview['added_count'], preview['copy_count']), (1, 0))
+        result = self.drops.apply(preview['preview_id'])['session']
+        rows_by_path = {row['source_path']: row for row in result['files']}
+        self.assertEqual(rows_by_path[str(renamed)]['position'], 2)
+        self.assertEqual(rows_by_path[str(renamed)]['drop_origin']['source_path'], str(supplement))
+        self.assertIsNone(rows_by_path[str(new)]['position'])
+        self.assertEqual(sha256(new), new_digest)
+        self.assertEqual(self.drops.preview([str(self.root)], self.sid)['added_count'], 0)
+        self.sessions.verify(result)
+
+        self.image(new.name, 113)
+        with self.assertRaisesRegex(InputError, '图片缺失或已改动'):
+            self.drops.preview([str(new)], self.sid)
+
 
 if __name__ == '__main__':
     unittest.main()

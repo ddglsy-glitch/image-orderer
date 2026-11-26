@@ -8,7 +8,7 @@ import re
 import threading
 import time
 
-from image_zip import load_json, require
+from image_zip import InputError, load_json, require
 
 
 _held = threading.local()
@@ -79,6 +79,51 @@ def compare_and_write(path, observed, replacement, save):
 def claim_transition(path, observed, replacement, save):
     changed, _ = compare_and_write(path, observed, replacement, save)
     require(changed, '本批状态已变化，请刷新后重试')
+
+
+class WorkerStartup:
+    """Keep startup failures available until the original queued receipt can be checked."""
+
+    def __init__(self):
+        self._failures = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _check(path, task):
+        require(isinstance(task, dict) and task.get('task_id') == path.parent.name
+                and isinstance(task.get('status'), str), '任务日志与本批不符')
+
+    def begin(self, path, queued, running, failed_status, next_step, save):
+        try:
+            changed, current = compare_and_write(path, queued, running, save)
+            self._check(path, current)
+            return changed
+        except Exception as exc:
+            failed = dict(queued, status=failed_status, error=f'启动时无法读取或更新本批日志：{exc}。{next_step}')
+        with self._lock:
+            self._failures[path] = (queued, failed)
+        try:
+            self.reconcile(path, save)
+        except InputError:
+            # Status can still report the cause and reconcile when access returns.
+            pass
+        return False
+
+    def reconcile(self, path, save):
+        with self._lock:
+            failure = self._failures.get(path)
+        if failure is None:
+            return None
+        queued, failed = failure
+        try:
+            _, task = compare_and_write(path, queued, failed, save)
+            self._check(path, task)
+        except Exception as exc:
+            raise InputError(f"{failed['error']} 批次 {queued['task_id']} 的日志仍无法核对；恢复访问后请再查看本批。{exc}") from exc
+        with self._lock:
+            if self._failures.get(path) is failure:
+                del self._failures[path]
+        return task
 
 
 def require_recovered_sources(workspace, roots, *, excluding=None):

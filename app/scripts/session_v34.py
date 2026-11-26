@@ -187,7 +187,7 @@ class Sessions(PreviousSessions):
             value.update(format_version=6, input_mode='selected-files')
         return value
 
-    def import_order(self, session_id, data, *, preserve_scope=False):
+    def import_order(self, session_id, data, *, preserve_scope=False, save=True):
         if data.get('format_version') == 6:
             sid = data.get('task_id')
             require(isinstance(sid, str) and sid.startswith('sel-') and self.file(sid).is_file()
@@ -196,5 +196,5 @@ class Sessions(PreviousSessions):
             require(selected.get('input_mode') == 'selected-files' and
                     path_key(selected['root']) == path_key(self.load(session_id)['root']), '选图任务或目录不匹配')
             data = dict(data, format_version=4 if data.get('scope', {}).get('mode') == 'colors' else 3)
-            return super().import_order(sid, data, preserve_scope=preserve_scope)
-        return super().import_order(session_id, data, preserve_scope=preserve_scope)
+            return super().import_order(sid, data, preserve_scope=preserve_scope, save=save)
+        return super().import_order(session_id, data, preserve_scope=preserve_scope, save=save)

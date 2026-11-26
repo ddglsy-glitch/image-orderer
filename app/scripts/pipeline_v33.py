@@ -18,6 +18,9 @@ class Pipeline(BasePipeline):
 
     def task(self, job_id):
         path = self.task_path(job_id) / 'task.json'
+        recovered = self.exports.reconcile_startup(path)
+        if recovered is not None:
+            return recovered
         if path.exists():
             task = load_json(path)
             if task.get('stage') == 'reviewed-packaging' or task.get('pack_preview_id'):

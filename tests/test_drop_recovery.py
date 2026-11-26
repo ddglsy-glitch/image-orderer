@@ -90,6 +90,16 @@ Path.mkdir = mkdir
         self.assertEqual(list(self.stage.iterdir()), [])
         self.assert_reopen_and_reapply()
 
+    def test_already_copied_external_source_still_checks_for_replacement(self):
+        self.drops.apply(self.token)
+        duplicate = self.drops.preview([str(self.source)], self.sid)
+        self.assertEqual((duplicate['added_count'], duplicate['duplicates']), (0, 1))
+
+        Image.new('RGB', (4, 4), 'green').save(self.source)
+        with self.assertRaisesRegex(InputError, '原图片缺失或已被替换'):
+            self.drops.preview([str(self.source)], self.sid)
+        self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+
     def test_legacy_empty_stage_can_reopen(self):
         durable_json(self.journal, {'preview_id': self.token})
         self.stage.mkdir()

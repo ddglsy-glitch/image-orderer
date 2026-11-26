@@ -390,6 +390,7 @@ async function receivePaths(paths, append=true) {
     await flush();
     const plan = await api('/api/drop/preview',{paths,session_id:append ? S.session?.session_id : undefined});
     if (plan.kind === 'merge') {
+      if (showPendingPreparation()) return;
       $('prep-mode').value = 'merge';
       $('prep-sources').value = plan.paths.join('\n');
       $('prep-summary').textContent = '选择合并副本的保存位置，然后预览。';

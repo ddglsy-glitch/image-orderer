@@ -91,7 +91,8 @@ class Pipeline(PreviousPipeline):
                 require(plan.get('tool_version') == self.version,
                         '旧版本的输出预览尚未执行，请用当前版本重新预览并核对 ASIN')
                 if plan.get('operation') != 'export-only':
-                    self.sessions.check_product(self.sessions.load(plan['session_id']))
+                    state = plan['before'] if 'draft_before' in plan else self.sessions.load(plan['session_id'])
+                    self.sessions.check_product(state)
             return super().start(preview_id, background=background)
 
     def validate_previous_mapping(self, plan, state):

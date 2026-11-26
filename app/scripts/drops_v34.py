@@ -42,8 +42,19 @@ def _check_recorded(state, sessions):
         check_file(row, allowed)
 
 
+def _registered_sources(state):
+    root = Path(state['root'])
+    files = state['files']
+    # A copied external original still counts as a source. A local origin
+    # that has been renamed or archived is only provenance; its old name
+    # is available for a different image.
+    external = [origin for row in files if (origin := row.get('drop_origin'))
+                and not Path(origin['source_path']).is_relative_to(root)]
+    return external + files
+
+
 def _deferred_count(photos, state):
-    recorded = [source for row in state['files'] for source in (row, row.get('drop_origin')) if source]
+    recorded = _registered_sources(state)
     paths = {path_key(row['source_path']) for row in recorded}
     identities = {tuple(row['file_id']) for row in recorded}
     # Recovery may have moved a registered image without updating the draft path.
@@ -52,15 +63,12 @@ def _deferred_count(photos, state):
 
 def _additions(paths, state, sessions, copy_to, *, new_copies=False):
     root = Path(state['root'])
-    by_path, by_identity = {}, {}
+    recorded = _registered_sources(state)
+    by_path = {path_key(row['source_path']): row for row in recorded}
+    by_identity = {tuple(row['file_id']): row for row in recorded}
     reserved = {p.name.casefold() for p in root.iterdir()} if root.exists() else set()
     reserved.update(p.name.casefold() for p in paths if p.is_relative_to(root))
-    for row in state['files']:
-        for item in (row, row.get('drop_origin')):
-            if item:
-                by_path[path_key(item['source_path'])] = item
-                by_identity[tuple(item['file_id'])] = item
-        reserved.add(Path(row['source_path']).name.casefold())
+    reserved.update(Path(row['source_path']).name.casefold() for row in state['files'])
     data = sessions.catalog(state.get('catalog_version'))
     product_colors = list(data['products'].get(state.get('product', ''), {}).get('colors', {}))
     known = list(dict.fromkeys(product_colors + state.get('extra_colors', []) + [f['color'] for f in state['files'] if f['color']]

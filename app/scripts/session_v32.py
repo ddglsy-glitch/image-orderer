@@ -39,7 +39,7 @@ class Sessions(BaseSessions):
         state.setdefault('drag_behavior','insert')
         LegacySessions.persist(self,state)
 
-    def update(self, session_id, payload, *, preserve_scope=False):
+    def update(self, session_id, payload, *, preserve_scope=False, save=True):
         with self.lock, self.lock_session(session_id):
             require(session_id not in self.busy, '该任务正在执行，请稍候')
             state = self.load(session_id)
@@ -83,11 +83,13 @@ class Sessions(BaseSessions):
             require(behavior in {'insert','swap'},'未知拖动方式')
             state.update(files=[original[r['id']] for r in rows],
                          scope=scope, product=product,catalog_version=version,extra_colors=list(dict.fromkeys(extra)),
-                         revision=state['revision']+1,drag_behavior=behavior,
+                         drag_behavior=behavior,
                          mode='click' if payload.get('mode')=='click' else 'drag',
                          display='slots' if payload.get('display')=='slots' else 'numbers',
                          active_color=payload.get('active_color',state.get('active_color')))
-            self.persist(state)
+            if save:
+                state['revision'] += 1
+                self.persist(state)
             return state
 
     def export(self, state, *, confirmed=False):
@@ -99,7 +101,7 @@ class Sessions(BaseSessions):
         value['untouched_files'] = [r['id'] for r in state['files'] if not scope_rules.includes(scope,r['color'])]
         return value
 
-    def import_order(self, session_id, data, *, preserve_scope=False):
+    def import_order(self, session_id, data, *, preserve_scope=False, save=True):
         version = data.get('format_version')
         require(version in {1,2,3,4},'不支持的清单格式')
         scope = scope_rules.normalize(data.get('scope'))
@@ -110,4 +112,4 @@ class Sessions(BaseSessions):
         adapted['scope'] = scope
         adapted.setdefault('ui',{})['scope'] = scope
         if version==4:adapted['format_version']=3
-        return super().import_order(session_id,adapted,preserve_scope=preserve_scope)
+        return super().import_order(session_id,adapted,preserve_scope=preserve_scope,save=save)
