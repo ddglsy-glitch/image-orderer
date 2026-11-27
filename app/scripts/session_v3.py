@@ -33,6 +33,21 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+class DraftUnavailable(InputError):
+    pass
+
+
+def read_draft_record(path):
+    try:
+        state = load_json(path)
+        require(isinstance(state, dict) and state.get('session_id') == path.parent.name
+                and isinstance(state.get('root'), str) and state['root']
+                and isinstance(state.get('files'), list), '草稿记录不完整')
+    except (OSError, ValueError) as exc:
+        raise DraftUnavailable(f'暂时无法读取草稿 {path.parent.name}，请恢复草稿记录后重试') from exc
+    return state
+
+
 def natural(value):
     return [int(p) if p.isdigit() else p.casefold() for p in re.split(r"(\d+)", value)]
 
@@ -89,6 +104,33 @@ def path_key(path):
 
 def photo_inventory(rows, path_field="source_path"):
     return {path_key(row[path_field]): (row["file_id"], row["size"], row["sha256"]) for row in rows}
+
+
+def restore_v1_membership(data, actual, assignments):
+    """Restore the color of ranked, excluded and waiting images in a v1 layout."""
+    labels, membership = {}, {}
+
+    def assign(path, group_id):
+        require(isinstance(path, str) and path in actual and (group_id is None or group_id in labels),
+                "旧清单颜色分组无效")
+        require(membership.setdefault(path, group_id) == group_id, "旧清单图片分组冲突")
+
+    for group in data.get("groups", []):
+        group_id = group.get("id")
+        require(isinstance(group_id, str) and group_id and group_id not in labels, "旧清单颜色分组无效")
+        labels[group_id] = group["label"]
+        for path in [*group["order"], *group.get("excluded", [])]:
+            assign(path, group_id)
+    for path in data.get("unassigned", []):
+        assign(path, None)
+    if data.get("kind") == "draft" and "membership" in data:
+        saved = data["membership"]
+        require(isinstance(saved, dict), "旧草稿颜色分组无效")
+        for path, group_id in saved.items():
+            require(group_id is None or isinstance(group_id, str), "旧草稿颜色分组无效")
+            assign(path, group_id)
+    for path, group_id in membership.items():
+        assignments[actual[path]["id"]]["color"] = labels.get(group_id)
 
 
 def check_file(row, allowed):
@@ -199,10 +241,26 @@ class Sessions:
         data = self.catalog(version)
         return {k: data[k] for k in ("version", "source", "products", "sku_lookup", "all_colors")} | {"basic_colors": BASIC_COLORS}
 
-    def recent(self):
-        paths = sorted(self.session_paths(), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
-        return [{k: row.get(k) for k in ("session_id", "root", "product", "updated_at", "history", "last_job")}
-                for row in map(load_json, paths)]
+    def recent(self, *, warnings=None):
+        if warnings is None:
+            warnings = []
+        dated = []
+        for path in self.session_paths():
+            try:
+                dated.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                warnings.append(path.parent.name)
+        result = []
+        for _, path in sorted(dated, reverse=True):
+            try:
+                row = read_draft_record(path)
+            except DraftUnavailable:
+                warnings.append(path.parent.name)
+                continue
+            result.append({key: row.get(key) for key in ('session_id', 'root', 'product', 'updated_at', 'history', 'last_job')})
+            if len(result) == 20:
+                break
+        return result
 
     def session_paths(self):
         return self.directory.glob("*/session.json")
@@ -351,6 +409,8 @@ class Sessions:
                     found = by_path.get(path_key(row["source_path"]))
                     require(found and found["id"] not in seen and row.get("sha256") == found["sha256"]
                             and row.get("size") == found["size"], "图片缺失、重复或内容变化")
+                    require(row.get("file_id") == found["file_id"],
+                            f"确认清单中的原图身份已变化，请重新核对：{Path(found['source_path']).name}")
                     seen.add(found["id"])
                     n = row.get("position")
                     if n is not None:
@@ -374,12 +434,19 @@ class Sessions:
                         n = position(group.get("slots", {}).get(path, slot(i + 1)))
                         f = actual[path]
                         assignments[f["id"]] = {"id": f["id"], "color": group["label"], "position": n}
+                if data["format_version"] == 1:
+                    restore_v1_membership(data, actual, assignments)
             version = data.get("catalog_version")
             if version:
                 self.catalog(version)  # Verify before updating the stored session.
                 state["catalog_version"] = version
+            ui = dict(data.get("ui", {}))
+            if data["format_version"] == 2:
+                for old, current in (("extra", "extra_colors"), ("active", "active_color")):
+                    if old in ui:
+                        ui.setdefault(current, ui[old])
             # Update operates on the stored version; persist the catalog pin only after all layout checks succeed.
-            payload = {**data.get("ui", {}), "revision": state["revision"], "layout": list(assignments.values()),
+            payload = {**ui, "revision": state["revision"], "layout": list(assignments.values()),
                        "catalog_version": version or state["catalog_version"], "product": self.import_product(state, data),
                        "confirm_product": False}
             if not save:

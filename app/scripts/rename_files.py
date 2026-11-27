@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path, PurePosixPath
 
 from image_zip import PHOTO_EXT, JSON_IO_LOCK, InputError, color_key, load_json, require, safe_source, sha256, validate_order, write_json
@@ -160,7 +161,7 @@ def _transition(root, record, record_path, destination, *, fault_after=None):
                 f"无法恢复，目标名被其他文件占用：{desired}")
     moved = 0
     for i, (entry, current) in enumerate(zip(entries, locations)):
-        if current == entry[destination]:
+        if current in {entry[destination], entry.get('temporary')}:
             continue
         temporary = str(PurePosixPath(current).with_name(f".__glassbox_{uuid.uuid4().hex}_{i}.tmp"))
         entry["temporary"] = temporary
@@ -227,15 +228,54 @@ def _apply_plan(root, manifest, task, *, fault_after=None):
             record.update(status="needs-recovery", recovery_error=str(rollback))
         durable_json(record_path, record)
         raise
-    mapping = {r["old"]: r["new"] for r in entries}
-    updated = rebind_order(manifest, mapping)
+    return record_path, finish_applied_order(record_path, record)
+
+
+def finish_applied_order(record_path, record):
+    require(record["status"] == "applied", "改名尚未完成")
+    task = record_path.parent
+    entries = record["entries"]
+    original = load_json(task / "input-order.json")
+    updated = rebind_order(original, {row["old"]: row["new"] for row in entries})
     updated["rename_record"] = str(record_path)
-    write_json(task / "order-after-rename.json", updated)
-    with (task / "rename-map.csv").open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["old", "new", "sha256", "size"], extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(entries)
-    return record_path, updated
+    _write_order_if_needed(task / "order-after-rename.json", updated)
+    _write_rename_map(task / "rename-map.csv", entries)
+    return updated
+
+
+def _write_rename_map(path, entries):
+    content = StringIO(newline="")
+    writer = csv.DictWriter(content, fieldnames=["old", "new", "sha256", "size"], extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(entries)
+    expected = content.getvalue().encode("utf-8-sig")
+    require(not path.is_symlink(), "改名对照位置被占用，已保留现有文件")
+    previous = path.read_bytes() if path.exists() else None
+    if previous == expected:
+        return
+    require(previous is None or expected.startswith(previous), "现有改名对照与本批不符，已保留现有文件")
+    temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.writing")
+    created = False
+    try:
+        with temporary.open("xb") as stream:
+            created = True
+            stream.write(expected)
+            stream.flush()
+            os.fsync(stream.fileno())
+        require(not path.is_symlink() and (path.read_bytes() if path.exists() else None) == previous,
+                "改名对照在保存前发生变化，已保留现有文件")
+        temporary.replace(path)
+    finally:
+        if created:
+            temporary.unlink(missing_ok=True)
+
+
+def _write_order_if_needed(path, order):
+    require(not path.is_symlink(), "清单位置被占用，已保留现有文件")
+    if path.exists():
+        require(load_json(path) == order, "现有清单与本批不符，已保留现有文件")
+    else:
+        durable_json(path, order)
 
 
 def undo(record_path):
@@ -247,8 +287,9 @@ def undo(record_path):
 
 def _undo(root, record_path):
     record = load_json(record_path)
-    require(record.get("format") == "glassbox-rename-record" and record.get("status") in {"applied", "moving", "needs-recovery", "undoing"},
-            "该记录尚未执行、已撤销，或不是有效的改名记录")
+    require(record.get("format") == "glassbox-rename-record"
+            and record.get("status") in {"applied", "moving", "needs-recovery", "undoing", "undone"},
+            "该记录尚未执行或不是有效的改名记录")
     require(Path(record['root']).resolve() == root, '改名记录的原图目录已变化')
     if record['status'] == 'applied':
         workspace = record_path.parents[2] if record_path.parent.parent.name == 'tasks' else None
@@ -258,17 +299,19 @@ def _undo(root, record_path):
             if value:
                 require(not PurePosixPath(value).is_absolute() and ".." not in PurePosixPath(value).parts
                         and root.joinpath(value).resolve().is_relative_to(root), "记录含无效路径")
-    # Preflight happens inside transition before changing any name.
-    try:
-        _transition(root, record, record_path, "old")
-    except Exception as exc:
-        record["undo_error"] = str(exc)
-        if record["status"] == "moving":
-            record["status"] = "needs-recovery"
+    if record["status"] != "undone":
+        # Preflight happens inside transition before changing any name.
+        try:
+            _transition(root, record, record_path, "old")
+        except Exception as exc:
+            record["undo_error"] = str(exc)
+            if record["status"] == "moving":
+                record["status"] = "needs-recovery"
+            durable_json(record_path, record)
+            raise
+        record.update(status="undone", undone_at=datetime.now(timezone.utc).isoformat())
         durable_json(record_path, record)
-        raise
-    record.update(status="undone", undone_at=datetime.now(timezone.utc).isoformat())
-    durable_json(record_path, record)
     original = load_json(record_path.parent / "input-order.json")
-    write_json(record_path.parent / "order-restored.json", rebind_order(original, {}))
+    restored = rebind_order(original, {})
+    _write_order_if_needed(record_path.parent / "order-restored.json", restored)
     return record

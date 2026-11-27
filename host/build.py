@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from urllib.request import urlopen
+from uuid import uuid4
 import zipfile
 
 
@@ -30,6 +31,8 @@ def digest(path):
 
 
 def current_build(path, signature):
+    if path.resolve() != path:
+        raise ValueError(f"图序构建缓存需使用项目内的普通文件夹。请检查 {path}")
     try:
         saved = json.loads((path / "build.json").read_text("utf-8"))
         return saved["inputs"] == signature and all(
@@ -60,21 +63,24 @@ def prepare_sdk(sdk, work, fetch):
 
 def build(fetch=False):
     sdk = json.loads(SDK_MANIFEST.read_text("utf-8"))
-    dest = RUNTIME / "host"
-    for directory in (RUNTIME.parent, RUNTIME, dest, RUNTIME / "sdk"):
+    versions = RUNTIME / "host"
+    for directory in (RUNTIME.parent, RUNTIME, versions, RUNTIME / "sdk"):
         if directory.resolve() != directory:
             raise ValueError(f"图序构建缓存需使用项目内的普通文件夹。请检查 {directory}")
     source = HERE / "ImageOrderer.cs"
     signature = [digest(source), digest(Path(__file__)), digest(SDK_MANIFEST)]
-    if current_build(dest, signature):
-        return dest / EXECUTABLE
+    key = hashlib.sha256("".join(signature).encode("ascii")).hexdigest()[:24]
+    dest = versions / key
+    for candidate in (dest, *sorted(versions.glob(key + "-*"))):
+        if current_build(candidate, signature):
+            return candidate / EXECUTABLE
 
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     if not compiler.is_file():
         raise RuntimeError("缺少 Windows x64 的 .NET Framework C# 编译器，请先运行「安装图序.cmd」。")
-    dest.mkdir(parents=True, exist_ok=True)
+    versions.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(dir=RUNTIME) as temp:
+    with tempfile.TemporaryDirectory(dir=versions) as temp:
         work = Path(temp)
         package = prepare_sdk(sdk, work, fetch)
         with zipfile.ZipFile(package) as archive:
@@ -101,11 +107,17 @@ def build(fetch=False):
             raise RuntimeError(f"WebView2 桌面窗口编译失败。{detail}")
 
         outputs = {name: digest(work / name) for name in [*PARTS, EXECUTABLE]}
-        for name, checksum in outputs.items():
-            if not (dest / name).is_file() or digest(dest / name) != checksum:
-                os.replace(work / name, dest / name)
         (work / "build.json").write_text(json.dumps({"inputs": signature, "outputs": outputs}, indent=2), "utf-8")
-        os.replace(work / "build.json", dest / "build.json")
+        try:
+            work.rename(dest)
+        except OSError:
+            if not dest.exists():
+                raise
+            if current_build(dest, signature):
+                return dest / EXECUTABLE
+            # Windows may have an earlier executable or DLL mapped even in a damaged cache.
+            dest = versions / (key + "-" + uuid4().hex[:12])
+            work.rename(dest)
     return dest / EXECUTABLE
 
 

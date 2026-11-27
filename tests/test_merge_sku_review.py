@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from PIL import Image
@@ -12,11 +13,11 @@ DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
 sys.path.insert(0, str(Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()))
 
 import catalog_data
-from image_zip import InputError, load_json
+from image_zip import InputError, load_json, sha256
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
 from rename_files import durable_json
-from session_v3 import identity
+from session_v3 import identity, path_key
 from session_v34 import Sessions
 
 
@@ -25,6 +26,7 @@ class MergeSkuReviewTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-merge-review-')
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, {'IMAGE_ORDERER_TEST_STATE_ROOT': str(self.home / 'locks')}))
         self.workspace = self.home / 'workspace'
         self.output = self.home / 'out'
         self.output.mkdir()
@@ -104,6 +106,86 @@ class MergeSkuReviewTests(unittest.TestCase):
         self.assertEqual(job['status'], 'packaged', job)
         with ZipFile(job['zip_files'][0]) as package:
             self.assertEqual(package.namelist(), ['B012345672.MAIN.png'])
+
+    def test_incomplete_child_confirmation_still_applies_to_its_original_photos(self):
+        parent = self.home / 'A1 photographs'
+        parent.mkdir()
+        child = self.source('A1 photographs/nested', 25)
+        original = child / 'Red-1.png'
+        child_draft = self.sessions.confirm_product(self.sessions.open_root(child)['session_id'], 'B2')
+        added = child / 'Red-2.png'
+        self.write_image(added, 45)
+        self.assertEqual(self.sessions.merge_source_product(child_draft, child), '')
+        other = self.source('A1 alternate', 55)
+
+        plan = self.preview(parent, other)
+        self.assertEqual(plan['merge_product_candidates'], ['A1', 'B2'])
+        self.assertEqual(plan['merge_unresolved_sources'], [str(parent)])
+        self.assertEqual(plan['merge_product'], '')
+        claims = self.sessions.manual_source_claims(plan['rows'])
+        self.assertEqual(claims[path_key(original)], {'product': 'B2', 'root': str(child), 'full_root': True})
+        self.assertNotIn(path_key(added), claims)
+        _, merged = self.merge(plan)
+        with self.assertRaisesRegex(InputError, '请先明确款号'):
+            self.output_plan(merged)
+
+        # A later selection can update the original without assigning a product to the new photo.
+        selected = self.sessions.open_root(child, paths=[original], session_id='sel-' + '8' * 32)
+        self.sessions.confirm_product(selected['session_id'], 'A1')
+        updated = self.preview(parent, other)
+        self.assertEqual(updated['merge_product_candidates'], ['A1'])
+        self.assertFalse(updated['merge_unresolved_sources'])
+        self.assertEqual(updated['merge_product'], 'A1')
+
+    def test_complete_nested_folder_keeps_its_whole_folder_product(self):
+        parent = self.home / 'Unknown parent'
+        parent.mkdir()
+        child = self.source('Unknown parent/nested', 25)
+        self.sessions.confirm_product(self.sessions.open_root(child)['session_id'], 'B2')
+        other = self.source('Unknown alternate', 55)
+
+        plan = self.preview(parent, other)
+        self.assertEqual(plan['merge_product_candidates'], ['B2'])
+        self.assertFalse(plan['merge_unresolved_sources'])
+        self.assertEqual(plan['merge_product'], 'B2')
+        self.assertEqual(self.merge(plan)[1]['product'], 'B2')
+
+    def test_new_whole_confirmation_allows_older_inferred_draft_to_use_the_same_product(self):
+        parent = self.home / 'A1 photographs'
+        parent.mkdir()
+        child = self.source('A1 photographs/nested', 25)
+        original = child / 'Red-1.png'
+        older = self.sessions.open_root(parent)
+        self.assertNotIn('product_proof', older)
+        self.sessions.confirm_product(self.sessions.open_root(child)['session_id'], 'B2')
+        with self.assertRaisesRegex(InputError, '子目录.*B2'):
+            self.output_plan(older)
+
+        current = self.sessions.open_root(parent)
+        self.sessions.confirm_product(current['session_id'], 'A1')
+        plan = self.output_plan(older)
+        result = self.pipeline.start(plan['preview_id'], background=False)
+        with ZipFile(result['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B012345671.MAIN.png'])
+            self.assertEqual(package.read('B012345671.MAIN.png'), original.read_bytes())
+
+    def test_manual_claim_checks_every_link_against_the_proof_root(self):
+        source = self.source('Proof root', 25)
+        original = source / 'Red-1.png'
+        inside = source / 'Red-2.png'
+        outside = self.home / 'Red-3.png'
+        self.sessions.confirm_product(self.sessions.open_root(source)['session_id'], 'B2')
+        try:
+            os.link(original, inside)
+            os.link(original, outside)
+        except OSError as exc:
+            self.skipTest(f'Temporary filesystem does not support hard links: {exc}')
+        rows = [{'source': str(photo), 'file_id': identity(photo), 'size': photo.stat().st_size, 'sha256': sha256(photo)}
+                for photo in (original, inside, outside)]
+        expected = {'product': 'B2', 'root': str(source), 'full_root': True}
+        self.assertEqual(self.sessions.manual_source_claims(rows),
+                         {path_key(original): expected, path_key(inside): expected})
+        self.assertEqual(self.sessions.manual_source_claims(rows, include_full=False), {})
 
     def merge_confirmed_b2(self):
         first = self.source('A1照片', 25)

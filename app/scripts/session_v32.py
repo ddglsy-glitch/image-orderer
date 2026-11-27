@@ -4,11 +4,27 @@ import copy
 
 import catalog_data
 from image_zip import load_json, require, color_key
-from session_v3 import Sessions as LegacySessions, slot
+from session_v3 import Sessions as LegacySessions, path_key, slot
 from session_v31 import Sessions as BaseSessions
 import scope_v32 as scope_rules
 
 VERSION = '3.2.1'
+
+
+def retain_unselected_layout(data, state, scope):
+    current = {path_key(row['source_path']): row for row in state['files']}
+    incoming = {path_key(row['source_path']): row for row in data['files']}
+    if len(incoming) != len(data['files']):
+        return  # The inventory validator reports duplicate entries.
+    untouched = {}
+    for key, row in incoming.items():
+        saved = current.get(key)
+        if saved and not scope_rules.includes(scope, saved['color']) and not scope_rules.includes(scope, row.get('color')):
+            row.update(color=saved['color'], position=saved['position'])
+            untouched[key] = row
+    ordered = iter(untouched[key] for key in current if key in untouched)
+    # Replace only the positions used by out-of-scope rows, retaining their current relative order.
+    data['files'] = [next(ordered) if key in untouched else row for key, row in incoming.items()]
 
 
 class Sessions(BaseSessions):
@@ -111,5 +127,12 @@ class Sessions(BaseSessions):
         adapted = copy.deepcopy(data)
         adapted['scope'] = scope
         adapted.setdefault('ui',{})['scope'] = scope
-        if version==4:adapted['format_version']=3
+        if version==4:
+            adapted['format_version']=3
+            source_id = adapted.get('task_id')
+            if preserve_scope and source_id and source_id != session_id:
+                with self.lock, self.lock_session(session_id):
+                    if not self.file(source_id).is_file():
+                        retain_unselected_layout(adapted, self.load(session_id), scope)
+                    return super().import_order(session_id,adapted,preserve_scope=preserve_scope,save=save)
         return super().import_order(session_id,adapted,preserve_scope=preserve_scope,save=save)

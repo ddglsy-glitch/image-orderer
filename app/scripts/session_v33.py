@@ -9,7 +9,7 @@ import scope_v32
 import task_journal
 from image_zip import InputError, PHOTO_EXT, color_key, load_json, require
 from image_validation import LEGACY_ERROR, inspect_image
-from session_v3 import check_file, infer_product, now, path_key, photo_inventory
+from session_v3 import DraftUnavailable, check_file, infer_product, now, path_key, photo_inventory, read_draft_record
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions
 from session_v32 import Sessions as BaseSessions
@@ -98,13 +98,20 @@ class Sessions(BaseSessions):
                     return state
                 state = super().load(session_id)
                 pending = [row for row in state['files'] if row.get('preview_error') == LEGACY_ERROR]
+                if not pending or self.has_unfinished_batch(session_id):
+                    return state
+                allowed = self.allowed(state)
+                try:
+                    self.require_recovered_sources(allowed)
+                except InputError:
+                    # The recorded path can be temporarily absent during an interrupted original-file move.
+                    return state
                 for row in pending:
-                    path = check_file(row, self.allowed(state))
+                    path = check_file(row, allowed)
                     result = inspect_image(path)
                     row.update(supported=result['supported'], preview_error=result['preview_error'])
-                if pending:
-                    state['revision'] += 1
-                    self.persist(state)
+                state['revision'] += 1
+                self.persist(state)
                 return state
 
     def persist(self, state):
@@ -236,10 +243,15 @@ class Sessions(BaseSessions):
             return []
         return None
 
-    def _root_drafts(self, root, *, include_selections=False):
+    def _root_drafts(self, root, *, include_selections=False, ignore_unavailable=False):
         key = path_key(root)
         for path in self.session_paths():
-            state = load_json(path)
+            try:
+                state = read_draft_record(path)
+            except DraftUnavailable:
+                if not ignore_unavailable:
+                    raise
+                continue
             if path_key(state['root']) == key and (include_selections or state.get('input_mode') != 'selected-files'):
                 yield state
 
@@ -321,13 +333,27 @@ class Sessions(BaseSessions):
     def _supplement_warning(self, state, proof, selected_ids=None):
         if not state['product']:
             return None
-        selected = {_fingerprint(row): row.get('drop_origin') for row in state['files']
-                    if selected_ids is None or row['id'] in selected_ids}
+        rows = [row for row in state['files'] if selected_ids is None or row['id'] in selected_ids]
+        selected = {_fingerprint(row): row.get('drop_origin') for row in rows}
+        target = Path(state['root']).resolve()
         target_key = path_key(state['root'])
+        links_by_source = {}
+        for row in rows:
+            relative = row.get('origin_relative')
+            discovered = (target / relative if relative else Path(row['source_path'])).resolve()
+            image = _fingerprint(row)
+            if discovered.is_relative_to(target):
+                links_by_source.setdefault(target_key, []).append((image, image, 'selected'))
+            for parent in discovered.parents:
+                if parent == target or not parent.is_relative_to(target):
+                    break
+                links_by_source.setdefault(path_key(parent), []).append((image, image, 'nested'))
         destination_proof = proof if proof and proof['kind'] == 'manual' else None
-        source_drafts = {}
+        source_proofs = []
+        drafts = []
         for path in self.session_paths():
-            draft = load_json(path)
+            draft = read_draft_record(path)
+            drafts.append(draft)
             candidate = draft.get('product_proof')
             key = path_key(draft['root'])
             if key == target_key:
@@ -337,35 +363,146 @@ class Sessions(BaseSessions):
                             fingerprint = _fingerprint(row)
                             if fingerprint in selected and not selected[fingerprint]:
                                 selected[fingerprint] = row['drop_origin']
-                if proof and proof['kind'] != 'manual' and candidate and candidate['kind'] == 'manual' and candidate['full_root']:
+                    if candidate and candidate['kind'] == 'manual' and not candidate['full_root']:
+                        source_proofs.append((key, candidate))
+                if (not proof or proof['kind'] != 'manual') and candidate and candidate['kind'] == 'manual' and candidate['full_root']:
                     if (not destination_proof or candidate['confirmed_at'] > destination_proof['confirmed_at']):
                         destination_proof = candidate
-            elif candidate and candidate['kind'] == 'manual' and candidate['full_root']:
-                previous = source_drafts.get(key)
-                if not previous or candidate['confirmed_at'] > previous['product_proof']['confirmed_at']:
-                    source_drafts[key] = draft
+            elif candidate and candidate['kind'] == 'manual':
+                source_proofs.append((key, candidate))
         if destination_proof and not self.same_product(state, destination_proof['product']):
             destination_proof = None
         accepted = {_fingerprint(row) for row in destination_proof['files']} if destination_proof else set()
-        copies_by_source = {}
+        sources = [(self._source_identity(row['source_path'], row), None, _fingerprint(row),
+                    'supplement' if selected[_fingerprint(row)] else 'archive') for row in rows]
         for copied, origin in selected.items():
             if origin:
-                for parent in Path(origin['source_path']).parents:
-                    copies_by_source.setdefault(path_key(parent), []).append((copied, _fingerprint(origin)))
+                path = Path(origin['source_path'])
+                sources.append((self._source_identity(path, origin), path, copied, 'supplement'))
+        lineage = self._registered_source_lineage(drafts, {source for source, *_ in sources})
+        for source, origin, copied, kind in sources:
+            origins = list(lineage.get(source, ()))
+            if origin is not None:
+                origins.append((origin, source[1]))
+            for path, fingerprint in origins:
+                for parent in path.parents:
+                    links_by_source.setdefault(path_key(parent), []).append((fingerprint, copied, kind))
+        claims = {}
+        for key, candidate in source_proofs:
+            links = links_by_source.get(key)
+            if not links:
+                continue
+            originals = {_fingerprint(row) for row in candidate['files']}
+            for original, image, kind in links:
+                previous = claims.get(image)
+                if original in originals and (previous is None or candidate['confirmed_at'] > previous[0]['confirmed_at']):
+                    claims[image] = (candidate, kind)
         conflicts = set()
-        for key in copies_by_source.keys() & source_drafts.keys():
-            draft = source_drafts[key]
-            candidate = draft['product_proof']
-            original_images = {_fingerprint(row) for row in candidate['files']}
-            newer_choice = destination_proof and destination_proof['confirmed_at'] > candidate['confirmed_at']
-            if any(original in original_images and not (newer_choice and copied in accepted)
-                   for copied, original in copies_by_source[key]):
-                product = self._confirmed_whole_product(draft)
-                if product and not self.same_product(state, product):
-                    conflicts.add(product)
+        kinds = set()
+        for image, (candidate, kind) in claims.items():
+            product = candidate['product']
+            if not product or self.same_product(state, product):
+                continue
+            if destination_proof and image in accepted and destination_proof['confirmed_at'] > candidate['confirmed_at']:
+                continue
+            conflicts.add(product)
+            kinds.add(kind)
         if conflicts:
-            return '补图来源已经确认其他款号（' + '、'.join(sorted(conflicts, key=str.casefold)) + '），请核对并重新确认款号'
+            products = '、'.join(sorted(conflicts, key=str.casefold))
+            if 'nested' in kinds:
+                source = '子目录中有图片已确认属于'
+            elif 'selected' in kinds:
+                source = '同目录选图中有图片已确认属于'
+            elif 'archive' in kinds:
+                source = '备用图片的原件已确认属于'
+            else:
+                source = '补图来源已经确认'
+            return f'{source}其他款号（{products}），请核对并重新确认款号'
         return None
+
+    @staticmethod
+    def _source_identity(path, row):
+        return path_key(path), _fingerprint(row)
+
+    def _recorded_source_links(self, registered):
+        archived, copied = set(), set()
+        for draft, row in registered:
+            current = Path(row['source_path'])
+            if not current.is_absolute() or current.resolve() != current:
+                continue
+            root, *archives = self.allowed(draft)
+            fingerprint = _fingerprint(row)
+            if not current.is_relative_to(root):
+                relative = Path(row.get('origin_relative') or '')
+                if relative.anchor or not relative.parts or '..' in relative.parts:
+                    continue
+                origin = root / relative
+                matching = [archive for archive in archives if current.parent == archive / relative.parent]
+                if len(matching) != 1 or origin.resolve() != origin:
+                    continue
+                archived.add((origin, fingerprint))
+            origin = row.get('drop_origin')
+            if origin:
+                path = Path(origin.get('source_path') or '')
+                file_id = origin.get('file_id')
+                if (path.is_absolute() and path.resolve() == path and isinstance(file_id, list) and len(file_id) == 2
+                        and all(type(value) is int for value in file_id)
+                        and origin.get('size') == row['size'] and origin.get('sha256') == row['sha256']):
+                    copied.add((path, _fingerprint(origin)))
+        require(len(archived) <= 1 and len(copied) <= 1, '图片来源记录不一致，请重新确认款号')
+        return archived | copied
+
+    def _registered_source_lineage(self, drafts, sources):
+        """Follow only recorded archive moves and drops with bound paths and fingerprints."""
+        records = {}
+        for draft in drafts:
+            for row in draft['files']:
+                if draft.get('archive_roots') or row.get('drop_origin'):
+                    key = self._source_identity(row['source_path'], row)
+                    records.setdefault(key, []).append((draft, row))
+        edges, origins = {}, {}
+        for source in sources:
+            pending, seen = [source], {source}
+            while pending:
+                current = pending.pop()
+                if current not in edges:
+                    edges[current] = self._recorded_source_links(records.get(current, ()))
+                for path, fingerprint in edges[current]:
+                    entry = path_key(path), fingerprint
+                    if entry in seen:
+                        continue
+                    seen.add(entry)
+                    pending.append(entry)
+                    origins.setdefault(source, set()).add((path, fingerprint))
+        return origins
+
+    def manual_source_claims(self, rows, *, include_full=True):
+        """Find the latest manual claim for each exact original in the source rows."""
+        sources = {self._source_identity(row['source'], row): Path(row['source']).resolve() for row in rows}
+        drafts = [read_draft_record(path) for path in self.session_paths()]
+        lineage = self._registered_source_lineage(drafts, sources)
+        by_fingerprint = {}
+        for source, path in sources.items():
+            for origin, fingerprint in {(path, source[1]), *lineage.get(source, ())}:
+                by_fingerprint.setdefault(fingerprint, []).append((source[0], origin))
+        claims = {}
+        for draft in drafts:
+            proof = draft.get('product_proof')
+            if not proof or proof['kind'] != 'manual' or (proof['full_root'] and not include_full):
+                continue
+            root = Path(draft['root']).resolve()
+            for row in proof['files']:
+                matches = by_fingerprint.get(_fingerprint(row))
+                if not matches or not Path(row['source_path']).resolve().is_relative_to(root):
+                    continue
+                for key, source in matches:
+                    if not source.is_relative_to(root):
+                        continue
+                    previous = claims.get(key)
+                    if previous is None or proof['confirmed_at'] > previous[0]['confirmed_at']:
+                        claims[key] = proof, root
+        return {key: {'product': proof['product'], 'root': str(root), 'full_root': proof['full_root']}
+                for key, (proof, root) in claims.items() if proof['product']}
 
     def _product_warning(self, state, proof):
         conflicts = state.get('drop_product_conflicts') or (proof or {}).get('drop_product_conflicts')
@@ -450,7 +587,7 @@ class Sessions(BaseSessions):
         ancestors = {path_key(parent) for row in rows for parent in Path(row['source_path']).parents}
         drafts_by_root = {}
         for file in self.session_paths():
-            draft = load_json(file)
+            draft = read_draft_record(file)
             if path_key(draft['root']) in ancestors and draft.get('input_mode') != 'selected-files':
                 drafts_by_root.setdefault(Path(draft['root']), []).append(draft)
         sources = {}
@@ -500,7 +637,10 @@ class Sessions(BaseSessions):
         require(not claimed or claimed == state['product'], '补用草稿的已确认款号与清单不同')
 
     def present_product(self, state):
-        warning = self._product_warning(state, self._product_proof(state))
+        try:
+            warning = self._product_warning(state, self._product_proof(state))
+        except DraftUnavailable as exc:
+            warning = f'款号依据暂时无法核对。{exc}'
         if warning:
             return {**state, 'product': '', 'product_warning': warning}
         return state
@@ -566,36 +706,47 @@ class Sessions(BaseSessions):
             require(claimed == self.check_product(state), '清单款号与已确认款号不同，请按当前款号重新预览')
         return state['product']
 
+    def _opening_drop_conflicts(self, root, *, ignore_unavailable=False):
+        conflicts = next((state['drop_product_conflicts'] for state in self._root_drafts(
+            root, include_selections=True, ignore_unavailable=ignore_unavailable) if state.get('drop_product_conflicts')), None)
+        if conflicts:
+            return {'kind': 'inherited', 'files': [], 'full_root': True, 'drop_product_conflicts': conflicts}
+        return None
+
+    def _opening_product(self, root, merge_products, merge_catalog_version, merge_output_files, catalog_version):
+        files = [] if merge_output_files is None else _evidence_rows(merge_output_files)
+        origin = self._resolved_merge_origin(root) if merge_products is None else None
+        if origin is not None:
+            merge_products, files = origin
+        if merge_products is not None:
+            catalog = self.catalog(merge_catalog_version)
+            return dict(product_override=resolve_merge_product(catalog, merge_products),
+                        catalog_version=catalog['version'], product_inventory=photo_inventory(files),
+                        product_proof={'kind': 'merge', 'files': files, 'full_root': True})
+        manual = self._latest_manual_draft(root)
+        if manual is not None:
+            product = self._confirmed_whole_product(manual)
+            root_path = Path(root).resolve()
+            files = _evidence_rows(row for row in manual['files']
+                                   if Path(row['source_path']).resolve().is_relative_to(root_path))
+            catalog = self.catalog(catalog_version)
+            return dict(product_override=resolve_merge_product(catalog, [product]) if product else '',
+                        catalog_version=catalog['version'], product_inventory=photo_inventory(files),
+                        product_proof={'kind': 'inherited', 'files': files, 'full_root': True})
+        conflict_proof = self._opening_drop_conflicts(root)
+        return dict(product_override='', product_proof=conflict_proof) if conflict_proof else {}
+
     def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None, **selection):
         with self.lock, self.lock_root(root):
-            files = [] if merge_output_files is None else _evidence_rows(merge_output_files)
-            origin = self._resolved_merge_origin(root) if merge_products is None else None
-            if origin is not None:
-                merge_products, files = origin
-            if merge_products is not None:
-                catalog = self.catalog(merge_catalog_version)
-                selection.update(product_override=resolve_merge_product(catalog, merge_products),
-                                 catalog_version=catalog['version'], product_inventory=photo_inventory(files),
-                                 product_proof={'kind': 'merge', 'files': files, 'full_root': True})
-            else:
-                manual = self._latest_manual_draft(root)
-                if manual is not None:
-                    product = self._confirmed_whole_product(manual)
-                    root_path = Path(root).resolve()
-                    files = _evidence_rows(row for row in manual['files']
-                                           if Path(row['source_path']).resolve().is_relative_to(root_path))
-                    catalog = self.catalog(selection.get('catalog_version'))
-                    selection.update(product_override=resolve_merge_product(catalog, [product]) if product else '',
-                                     catalog_version=catalog['version'], product_inventory=photo_inventory(files),
-                                     product_proof={'kind': 'inherited', 'files': files, 'full_root': True})
-                else:
-                    conflicts = next((state['drop_product_conflicts']
-                                      for state in self._root_drafts(root, include_selections=True)
-                                      if state.get('drop_product_conflicts')), None)
-                    if conflicts:
-                        selection.update(product_override='', product_proof={
-                            'kind': 'inherited', 'files': [], 'full_root': True, 'drop_product_conflicts': conflicts,
-                        })
+            warning = None
+            try:
+                selection.update(self._opening_product(root, merge_products, merge_catalog_version, merge_output_files,
+                                                       selection.get('catalog_version')))
+            except DraftUnavailable as exc:
+                # Continue layout editing while no automatic product claim can be verified.
+                warning = f'款号依据暂时无法核对。{exc}'
+                selection.update(product_override='', product_inventory=None,
+                                 product_proof=self._opening_drop_conflicts(root, ignore_unavailable=True))
             state = super().open_root(root, **selection)
             changed, warnings = False, []
             hints = self.hints()
@@ -621,7 +772,7 @@ class Sessions(BaseSessions):
                 state['color_hint_warnings'] = warnings
                 state['active_color'] = next((f['color'] for f in state['files'] if f['color']), None)
                 self.persist(state)
-            return state
+            return {**state, 'product_warning': warning} if warning else state
 
     def export(self, state, *, confirmed=False):
         value = super().export(state, confirmed=confirmed)

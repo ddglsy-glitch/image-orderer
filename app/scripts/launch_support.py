@@ -1,6 +1,7 @@
 """Start and identify the local service for this checkout."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -12,25 +13,98 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from image_zip import InputError, require
+from project_paths import PROJECT_ROOT
 
 
-def read_runtime(path, workspace, version):
+SAFE_EXIT_PROTOCOL = "guarded-tasks-and-downloads-v2"
+
+
+class OutdatedService(InputError):
+    def __init__(self, info, can_exit):
+        super().__init__("此工作区仍在使用更新前的图序后台。请等待旧窗口的整理、生成与检查后打包全部完成，"
+                         "并确认 ZIP 已下载完成。保存草稿后点击「退出」，再启动新版。")
+        self.info = info
+        self.can_exit = can_exit
+
+
+def source_fingerprint(root=PROJECT_ROOT):
+    root = Path(root)
+    files = [root / "requirements.txt"]
+    files.extend(path for path in (root / "app" / "scripts").rglob("*.py") if path.is_file())
+    files.extend(path for path in (root / "app" / "assets").rglob("*")
+                 if path.suffix in {".css", ".html", ".js"} and path.is_file())
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def service_request(info, method, endpoint):
+    with closing(http.client.HTTPConnection("127.0.0.1", info["port"], timeout=1)) as connection:
+        connection.request(method, endpoint, headers={"X-Glassbox-Token": info["token"]})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+
+
+def read_runtime(path, workspace):
+    path = Path(path)
+    restore = ("请先在原窗口完成批次并退出。"
+               f"若已确认原后台退出，可将登记文件「{path}」移到其他位置，再重试。")
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-        require(isinstance(value, dict), "运行配置无效")
-        require(value.get("workspace") == str(Path(workspace).resolve()) and value.get("version") == version, "运行配置不匹配")
-        token = value.get("token")
-        require(type(value.get("port")) is int and 1 <= value["port"] <= 65535
-                and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token), "运行配置无效")
-        with closing(http.client.HTTPConnection("127.0.0.1", value["port"], timeout=1)) as connection:
-            connection.request("GET", "/api/health", headers={"X-Glassbox-Token": token})
-            response = connection.getresponse()
-            health = json.loads(response.read())
-            require(response.status == 200 and isinstance(health, dict)
-                    and health.get("workspace") == value["workspace"] and health.get("version") == version, "不是本机图序服务")
-        return value
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise InputError(f"无法读取图序后台登记文件。「{path}」可能没有读取权限。{restore}") from exc
+    except UnicodeError as exc:
+        raise InputError("图序后台登记文件内容损坏。" + restore) from exc
+    try:
+        value = json.loads(text)
+    except ValueError as exc:
+        raise InputError("图序后台登记文件内容损坏。" + restore) from exc
+    require(isinstance(value, dict), "图序后台登记文件内容无效。" + restore)
+    token = value.get("token")
+    require(isinstance(value.get("workspace"), str) and isinstance(value.get("version"), str)
+            and type(value.get("pid")) is int and value["pid"] > 0
+            and type(value.get("port")) is int and 1 <= value["port"] <= 65535
+            and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token),
+            "图序后台登记文件内容无效。" + restore)
+    require(value["workspace"] == str(Path(workspace).resolve()),
+            "图序后台登记属于另一工作区。请使用当前工作区对应的运行目录，或在原窗口完成批次并退出。")
+    try:
+        status, health = service_request(value, "GET", "/api/health")
+    except ConnectionRefusedError:
+        return None
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise InputError("无法核对已登记的图序后台。请等待原后台回应，或在原窗口结束批次后退出。") from exc
+    require(status == 200 and isinstance(health, dict) and health.get("status") == "ok"
+            and health.get("workspace") == value["workspace"] and health.get("version") == value["version"],
+            "无法核对已登记的图序后台身份。请在原窗口结束批次后退出。")
+    return value, health
+
+
+def supports_safe_exit(info, health):
+    pid = info.get("pid")
+    return (health.get("shutdown_protocol") == SAFE_EXIT_PROTOCOL
+            and type(pid) is int and pid > 0 and health.get("pid") == pid)
+
+
+def stop_verified_service(runtime, info):
+    active = read_runtime(runtime, info["workspace"])
+    require(active and active[0] == info and supports_safe_exit(*active),
+            "无法核对旧后台身份或安全退出能力。请在旧窗口等待批次完成后手动退出。")
+    try:
+        status, response = service_request(info, "POST", "/api/exit")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise InputError("无法请求旧图序后台退出。请在旧窗口点击「退出」，再重试。") from exc
+    if status != 200 or not isinstance(response, dict) or response.get("status") != "stopping":
+        reason = response.get("error") if isinstance(response, dict) else None
+        raise InputError(reason or "旧图序后台没有确认退出。请在旧窗口点击「退出」，再重试。")
+    deadline = time.monotonic() + 5
+    while runtime.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    require(not runtime.exists(), "旧图序后台正在退出。请稍等片刻，再重新启动。")
 
 
 @contextmanager
@@ -65,28 +139,43 @@ def startup_lock(workspace):
             else:
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
-def ensure_service(workspace, runtime_directory, version):
+
+def ensure_service(workspace, runtime_directory, version, *, replace_outdated=None):
     workspace, runtime_directory = Path(workspace).resolve(), Path(runtime_directory).resolve()
     runtime_directory.mkdir(parents=True, exist_ok=True)
     runtime = runtime_directory / "server.json"
-    info = read_runtime(runtime, workspace, version) if runtime.exists() else None
-    if info is None:
-        executable = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
-        command = [str(executable), "-B", "-X", "utf8", str(Path(__file__).with_name("local_app_v34.py")),
-                   "--workspace", str(workspace), "--runtime", str(runtime)]
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        with (runtime_directory / "server.log").open("ab") as log:
-            child = subprocess.Popen(command, stdout=log, stderr=log, creationflags=flags)
-        deadline = time.monotonic() + 12
+    fingerprint = source_fingerprint()
+    active = read_runtime(runtime, workspace)
+    if active:
+        info, health = active
+        if health["version"] == version and health.get("source_fingerprint") == fingerprint:
+            return info
+        can_exit = supports_safe_exit(info, health)
+        if not can_exit or replace_outdated != info:
+            raise OutdatedService(info, can_exit)
+        stop_verified_service(runtime, info)
+
+    executable = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
+    command = [str(executable), "-B", "-X", "utf8", str(Path(__file__).with_name("local_app_v34.py")),
+               "--workspace", str(workspace), "--runtime", str(runtime)]
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    log_path = runtime_directory / "server.log"
+    with log_path.open("ab") as log:
+        child = subprocess.Popen(command, stdout=log, stderr=log, creationflags=flags)
+    deadline = time.monotonic() + 12
+    try:
         while time.monotonic() < deadline:
-            if runtime.exists():
-                info = read_runtime(runtime, workspace, version)
-                if info:
-                    break
+            active = read_runtime(runtime, workspace)
+            if active:
+                info, health = active
+                require(health["version"] == version and health.get("source_fingerprint") == fingerprint,
+                        "本机后台与当前源码不一致。请完成更新并退出旧后台后重试。")
+                return info
             if child.poll() is not None:
-                raise InputError("本机服务未能启动，详细原因见：" + str(runtime_directory / "server.log"))
+                raise InputError("本机服务未能启动，详细原因见：" + str(log_path))
             time.sleep(0.1)
-        if info is None:
-            child.terminate()  # Only the helper process just created by this launcher.
-            raise InputError("本机服务启动超时，详细原因见：" + str(runtime_directory / "server.log"))
-    return info
+        raise InputError("本机服务启动超时，详细原因见：" + str(log_path))
+    except InputError:
+        if child.poll() is None:
+            child.terminate()
+        raise

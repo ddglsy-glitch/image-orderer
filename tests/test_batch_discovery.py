@@ -19,6 +19,7 @@ DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
 SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
 sys.path.insert(0, str(SCRIPTS))
 
+from archive_stage import ArchiveStage
 from catalog_data import update_catalog
 from image_zip import load_json, sha256
 from local_app_v34 import LocalServer
@@ -59,10 +60,7 @@ class BatchDiscoveryTests(unittest.TestCase):
         plan = self.output_plan()
         with patch.object(pipeline.exports, '_execute', return_value=None):
             task = pipeline.start(plan['preview_id'], background=False)
-        self.assertEqual(task['status'], 'queued')
-        path = pipeline.task_path(task['task_id']) / 'task.json'
-        task['worker_pid'] = 0
-        durable_json(path, task)
+        self.assertEqual(task['status'], 'package-failed')
         pipeline._release(plan)
         return task['task_id']
 
@@ -78,7 +76,7 @@ class BatchDiscoveryTests(unittest.TestCase):
             server.server_close()
             thread.join()
 
-    def request(self, server, endpoint, data=None):
+    def request(self, server, endpoint, data=None, *, status=200):
         connection = HTTPConnection('127.0.0.1', server.server_port, timeout=8)
         try:
             connection.request('GET' if data is None else 'POST', endpoint,
@@ -87,7 +85,7 @@ class BatchDiscoveryTests(unittest.TestCase):
                                         'Content-Type': 'application/json'})
             response = connection.getresponse()
             value = json.load(response)
-            self.assertEqual(response.status, 200, (endpoint, value))
+            self.assertEqual(response.status, status, (endpoint, value))
             return value
         finally:
             connection.close()
@@ -198,7 +196,7 @@ class BatchDiscoveryTests(unittest.TestCase):
         pipeline = self.initial.pipeline
         success = pipeline.start(second['preview_id'], background=False)
         self.assertEqual(success['status'], 'packaged')
-        with patch('image_zip.write_archives', side_effect=OSError('Synthetic write failure')):
+        with patch('export_v33.SlotExport._write_archives', side_effect=OSError('Synthetic write failure')):
             failure = pipeline.start(first['preview_id'], background=False)
         self.assertEqual(failure['status'], 'package-failed')
         return success, failure
@@ -223,12 +221,12 @@ class BatchDiscoveryTests(unittest.TestCase):
     def test_explicit_retry_records_a_new_attempt_time(self):
         earlier_plan = self.output_plan()
         pipeline = self.initial.pipeline
-        with patch('image_zip.write_archives', side_effect=OSError('Synthetic write failure')):
+        with patch('export_v33.SlotExport._write_archives', side_effect=OSError('Synthetic write failure')):
             old_failure = pipeline.start(earlier_plan['preview_id'], background=False)
         newer = pipeline.start(self.output_plan()['preview_id'], background=False)
         self.assertEqual(newer['status'], 'packaged')
         self.assertIsNone(pipeline.session_batch_links(self.sid)['retry_job'])
-        with patch('image_zip.write_archives', side_effect=OSError('Synthetic write failure on retry')):
+        with patch('export_v33.SlotExport._write_archives', side_effect=OSError('Synthetic write failure on retry')):
             new_failure = pipeline.retry_package(old_failure['task_id'], background=False)
         self.assertEqual(new_failure['status'], 'package-failed')
         self.assertLess(newer['started_at'], new_failure['started_at'])
@@ -267,23 +265,29 @@ class BatchDiscoveryTests(unittest.TestCase):
         task_path = pipeline.task_path(job_id) / 'task.json'
         task.update(status='running', worker_pid=0)
         durable_json(task_path, task)
-        original_load = self.initial.sessions.load
+        original_completion = pipeline._read_ordinary_completion
         restarted = False
 
-        def load_after_retry(session_id):
+        def read_completion_after_retry(job, observed):
             nonlocal restarted
             if not restarted:
                 restarted = True
                 self.assertEqual(pipeline.retry_package(job_id, background=False)['status'], 'packaged')
-            return original_load(session_id)
+            return original_completion(job, observed)
 
-        with patch.object(self.initial.sessions, 'load', side_effect=load_after_retry):
+        with patch.object(pipeline, '_read_ordinary_completion', side_effect=read_completion_after_retry):
             self.assertEqual(pipeline.task(job_id)['status'], 'packaged')
+        self.assertTrue(restarted)
         self.assertEqual(load_json(task_path)['status'], 'packaged')
 
     def test_late_slot_status_read_cannot_overwrite_completed_retry(self):
         pipeline = self.initial.pipeline
         job_id = self.interrupt()
+        journal = pipeline.task_path(job_id) / 'task.json'
+        legacy = load_json(journal)
+        legacy.pop('slot_worker_claim')
+        legacy.update(status='running', worker_pid=0)
+        durable_json(journal, legacy)
         restarted = False
 
         def worker_after_retry(pid):
@@ -295,7 +299,7 @@ class BatchDiscoveryTests(unittest.TestCase):
 
         with patch('pipeline_v33.process_alive', side_effect=worker_after_retry):
             self.assertEqual(pipeline.task(job_id)['status'], 'packaged')
-        self.assertEqual(load_json(pipeline.task_path(job_id) / 'task.json')['status'], 'packaged')
+        self.assertEqual(load_json(journal)['status'], 'packaged')
 
     def test_saving_layout_succeeds_if_batch_links_are_unreadable(self):
         with self.restarted() as server:
@@ -337,6 +341,80 @@ class BatchDiscoveryTests(unittest.TestCase):
             recovered = self.request(server, '/api/session/' + self.sid)
             self.assertEqual(recovered['retry_job'], failed_id)
             self.assertNotIn('retry_status_unavailable', recovered)
+
+    def test_recent_lists_readable_drafts_alongside_an_unreadable_draft_warning(self):
+        broken_id = 'a' * 32 if self.sid != 'a' * 32 else 'b' * 32
+        broken = self.initial.sessions.file(broken_id)
+        broken.parent.mkdir()
+        broken.write_text('{incomplete synthetic draft', encoding='utf-8')
+        with self.restarted() as server:
+            detailed = self.request(server, '/api/recent?details=1')
+            self.assertEqual(detailed['warnings'], [broken_id])
+            self.assertEqual([row['session_id'] for row in detailed['drafts']], [self.sid])
+            self.assertEqual(self.request(server, '/api/recent'), detailed['drafts'])
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertEqual(state['session_id'], self.sid)
+            self.assertIn(broken_id, state['product_warning'])
+            result = self.request(server, '/api/drop/preview', {'paths': [str(self.folder)]})
+            self.assertEqual(result['recent']['session_id'], self.sid)
+
+    def test_an_unreadable_unrelated_journal_does_not_hide_a_draft_or_its_batch(self):
+        pipeline = self.initial.pipeline
+        success = pipeline.start(self.output_plan()['preview_id'], background=False)
+        other = self.folder.parent / 'Another draft'
+        other.mkdir()
+        self.image(other / 'Red-1.png')
+        other_id = self.initial.sessions.open_root(other)['session_id']
+        job_id = 'v3-' + 'a' * 24
+        journal = pipeline.task_path(job_id) / 'task.json'
+        journal.parent.mkdir()
+        journal.write_text('{incomplete synthetic task', encoding='utf-8')
+        draft = self.initial.sessions.file(self.sid)
+        durable_json(draft, {**load_json(draft), 'active_color': 'RED'})
+
+        with self.restarted() as server:
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertEqual(state['visible_job'], success['task_id'])
+            self.assertEqual(state['files'][0]['sha256'], self.digest)
+            self.assertEqual(state['batch_status_warnings'], [job_id])
+            self.assertEqual(state['active_color'], 'Red')
+            drop = self.request(server, '/api/drop/preview', {'paths': [str(self.folder)]})
+            resumed = self.request(server, '/api/drop/apply', {'preview_id': drop['preview_id'], 'choice': 'resume'})
+            self.assertEqual(resumed['session']['session_id'], self.sid)
+            durable_json(journal, {'task_id': job_id, 'session_id': other_id, 'status': 'undone'})
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertNotIn('batch_status_warnings', state)
+
+    def test_exit_waits_for_reviewed_zip(self):
+        with self.restarted() as server:
+            pipeline = server.pipeline
+            plan = pipeline.exports.prepare(self.sid, 'images', output_root=self.output)
+            images = pipeline.start(plan['preview_id'], background=False)
+            preview = self.request(server, '/api/output/preview', {'job_id': images['task_id']})
+            entered, finish = threading.Event(), threading.Event()
+            build = ArchiveStage.build
+
+            def wait_to_build(stage):
+                entered.set()
+                if not finish.wait(8):
+                    raise TimeoutError('synthetic test did not release ZIP builder')
+                return build(stage)
+
+            with patch.object(ArchiveStage, 'build', wait_to_build):
+                try:
+                    self.request(server, '/api/output/package', {'preview_id': preview['preview_id']})
+                    self.assertTrue(entered.wait(5))
+                    blocked = self.request(server, '/api/exit', {}, status=400)
+                    self.assertIn('任务正在运行', blocked['error'])
+                    self.assertFalse(server.stopping)
+                finally:
+                    finish.set()
+                deadline = time.monotonic() + 8
+                while pipeline.reviewed_pack_jobs and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertFalse(pipeline.reviewed_pack_jobs)
+            self.assertEqual(pipeline.task(images['task_id'])['status'], 'packaged')
+            self.assertEqual(self.request(server, '/api/exit', {})['status'], 'stopping')
 
     def test_file_recovery_takes_priority_over_an_output_retry(self):
         failed_id = self.interrupt()

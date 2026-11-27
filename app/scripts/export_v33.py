@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -13,12 +14,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import archive_stage
 import image_zip
 import task_journal
 import scope_v32 as scopes
 from image_zip import color_key, load_json, require, sha256
-from pipeline_v32 import copy_verified
-from preparation_v33 import remove_owned_tree
+from image_validation import require_image
 from rename_files import durable_json, valid_name
 from session_v3 import check_file, identity, now, path_key, position, slot
 from catalog_data import CATALOG_REQUIRED, color_spelling
@@ -26,6 +27,12 @@ from catalog_data import CATALOG_REQUIRED, color_spelling
 
 STAGE_OWNER = '.owner-v33.json'
 STAGE_PAYLOAD = 'delivery'
+APPEND_ONLY_ZIP = 'append-only'
+PARTIAL_RECEIPT = 'slot-partial-v33.json'
+PARTIAL_RECEIPT_FORMAT = 1
+COMPLETION_RECEIPT = 'slot-publication-v33.json'
+COMPLETION_RECEIPT_FORMAT = 1
+SLOT_WORKER = 'slot'
 
 
 class SlotExport:
@@ -77,9 +84,10 @@ class SlotExport:
             chosen, values, rows, missing = self.selection(state, colors, slots)
             allowed = self.sessions.allowed(state)
             for row in rows:
-                check_file(row, allowed)
-                require(row['supported'] and Path(row['source_path']).suffix.lower() in image_zip.SUPPORTED,
-                        '所选图片格式不能输出：' + Path(row['source_path']).name)
+                path = check_file(row, allowed)
+                require(row['supported'] and path.suffix.lower() in image_zip.SUPPORTED,
+                        '所选图片格式不能输出：' + path.name)
+                require_image(path)
             require(state['product'], '请先明确款号或 seller SKU')
             self.sessions.check_product(state)
             participating = list(dict.fromkeys(r['color'] for r in rows))
@@ -103,7 +111,10 @@ class SlotExport:
                     entries.append({'id': row['id'], 'source': row['source_path'], 'target': asin + '.' + value + Path(row['source_path']).suffix.lower(),
                                     'color': row['color'], 'asin': asin, 'slot': value, 'size': row['size'], 'sha256': row['sha256'],
                                     'file_id': row['file_id']})
-            image_zip.split_entries(entries)
+            if action == 'package':
+                archive_stage.split_entries(entries)
+            else:
+                image_zip.split_entries(entries)
             output = Path(str(output_root or self.sessions.settings()['output_root'] or '')).resolve()
             require((output_root or self.sessions.settings()['output_root']) and output.is_dir(), '请先选择已有输出目录')
             require(not any(output.is_relative_to(p.resolve()) for p in allowed), '输出目录须位于原图和备用目录之外')
@@ -122,7 +133,13 @@ class SlotExport:
                     'mapping': mapping, 'catalog_file': str(catalog_file), 'mapping_sha256': mapping_sha256,
                     'output_root': str(output), 'delivery_root': str(delivery), 'created_at': now(),
                     'output_count': len(entries), 'asin_count': len({e['asin'] for e in entries}),
+                    'partial_receipt_format': PARTIAL_RECEIPT_FORMAT,
+                    'completion_receipt_format': COMPLETION_RECEIPT_FORMAT,
                     'signature': self.signature(state, chosen, values)}
+            if hasattr(self.pipeline, 'output_preview_revision'):
+                plan['output_preview_revision'] = self.pipeline.output_preview_revision
+            if action == 'package':
+                plan['zip_writer'] = APPEND_ONLY_ZIP
             durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
             return plan
 
@@ -141,8 +158,9 @@ class SlotExport:
         if not retry:
             self.sessions.check_product(state)
         self.validate_selection(state, plan, retry=retry)
+        allowed = self.sessions.allowed(state)
         for row in plan['source_files']:
-            check_file(row, self.sessions.allowed(state))
+            require_image(check_file(row, allowed))
         require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '固定映射发生变化，请提供原版本或重新预览')
         return state
 
@@ -161,9 +179,13 @@ class SlotExport:
         require(original.get('operation') == 'export-only' and original['session_id'] == data['task_id']
                 and original['signature'] == data['selection_signature'] and original['colors'] == data['colors']
                 and original['slots'] == data['slots'] and original['action'] == data['action']
-                and original['output_root'] == data['output_root'], '确认单与本机预览记录不一致，请重新预览')
+                and original['output_root'] == data['output_root'] and original['root'] == data.get('source_root')
+                and original['product'] == data.get('product') and original['catalog_version'] == data.get('catalog_version')
+                and original['source_files'] == data.get('files') and original['missing'] == data.get('missing'),
+                '确认单与本机预览记录不一致，请重新预览')
         require(sha256(original['catalog_file']) == original['mapping_sha256'], '确认单使用的映射已变化')
-        older_preview = original.get('tool_version') != self.pipeline.version
+        older_preview = (original.get('tool_version') != self.pipeline.version
+                         or original.get('output_preview_revision') != getattr(self.pipeline, 'output_preview_revision', None))
         if older_preview:
             pinned = self.sessions.workspace / 'catalogs' / str(original['catalog_version']) / 'catalog.json'
             require(Path(original['catalog_file']).resolve() == pinned.resolve(),
@@ -186,6 +208,8 @@ class SlotExport:
     def retry(self, job_id, *, background=True):
         with self.pipeline.guard, self.sessions.lock:
             task = self.pipeline.task(job_id)
+            if task.get('recovered_slot_publication') and task['status'] in {'images-ready', 'packaged'}:
+                return task
             require(task['status'] == 'package-failed', '本批不需要重试')
             plan = load_json(self.pipeline.task_path(job_id) / 'plan-v33.json')
             require(plan['operation'] == 'export-only' and plan['job_id'] == job_id
@@ -204,30 +228,56 @@ class SlotExport:
                 return self.pipeline.task(plan['job_id'])
         require(plan['session_id'] not in self.sessions.busy and path_key(plan['root']) not in self.pipeline.running_roots,
                 '相关目录已有任务执行中')
-        self.validate(plan, retry=retry)
+        try:
+            self.validate(plan, retry=retry)
+        except (OSError, ValueError) as exc:
+            stage = Path(plan['output_root']) / ('.building-' + plan['job_id'])
+            if retry and (stage.exists() or stage.is_symlink()):
+                raise image_zip.InputError(f'{exc}。本批临时文件已保留在 {stage}；请复原所选原图或映射后重试。') from exc
+            raise
         task = {'task_id': plan['job_id'], 'version': self.pipeline.version, 'operation': 'export-only', 'status': 'queued',
                 'stage': 'exporting', 'session_id': plan['session_id'], 'root': plan['root'], 'product': plan['product'],
                 'catalog_version': plan['catalog_version'], 'colors': plan['colors'], 'slots': plan['slots'], 'missing': plan['missing'],
                 'scope': {'mode': 'colors', 'colors': plan['colors']}, 'output_mode': plan['output_mode'], 'action': plan['action'],
                 'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
-                'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid(), 'started_at': now()}
-        if retry:
-            task_journal.claim_transition(journal, observed, task, durable_json)
-        else:
-            job.mkdir(exist_ok=True)
-            with task_journal.transaction(journal):
-                if journal.is_file():
-                    return load_json(journal)
-                durable_json(job / 'plan-v33.json', plan)
-                durable_json(job / 'input-order-v5.json', self.manifest(plan))
-                durable_json(journal, task)
-        self.sessions.busy.add(plan['session_id'])
-        self.pipeline.running_roots.add(path_key(plan['root']))
-        if background:
-            threading.Thread(target=self._execute, args=(plan, task), kwargs={'retry': retry}, daemon=True).start()
-            return task
-        self._execute(plan, task, retry=retry)
+                'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid(),
+                'slot_worker_claim': True, 'started_at': now()}
+        job.mkdir(exist_ok=True)
+        with ExitStack() as lease:
+            if not lease.enter_context(task_journal.worker_claim(journal, SLOT_WORKER)):
+                require(not retry and journal.is_file(), '本批正在输出，请稍后查看')
+                return self.pipeline.task(plan['job_id'])
+            if retry:
+                task_journal.claim_transition(journal, observed, task, durable_json)
+            else:
+                with task_journal.transaction(journal):
+                    if journal.is_file():
+                        return load_json(journal)
+                    durable_json(job / 'plan-v33.json', plan)
+                    durable_json(job / 'input-order-v5.json', self.manifest(plan))
+                    durable_json(journal, task)
+            self.sessions.busy.add(plan['session_id'])
+            self.pipeline.running_roots.add(path_key(plan['root']))
+            if background:
+                worker_lease = lease.pop_all()
+                try:
+                    threading.Thread(target=self._execute_with_lease, args=(plan, task, worker_lease),
+                                     kwargs={'retry': retry}, daemon=True).start()
+                except RuntimeError as exc:
+                    failed = dict(task, status='package-failed', error=f'启动输出线程失败，可以按原范围重试：{exc}')
+                    with worker_lease:
+                        try:
+                            self.worker_startup.record_failure(journal, task, failed, durable_json)
+                        finally:
+                            self.pipeline._release(plan)
+                    return self.pipeline.task(plan['job_id'])
+                return task
+            self._execute(plan, task, retry=retry)
         return self.pipeline.task(plan['job_id'])
+
+    def _execute_with_lease(self, plan, task, lease, *, retry):
+        with lease:
+            self._execute(plan, task, retry=retry)
 
     def reconcile_startup(self, journal):
         return self.worker_startup.reconcile(journal, durable_json)
@@ -254,6 +304,7 @@ class SlotExport:
                 require(final.parent == parent and final.resolve() == final, '输出目录超出本批范围')
                 if final.exists():
                     self._adopt_completed(plan, task)
+                    self._verify_completion_receipt(plan, task, final)
                     self._remove_empty_stage(stage, owner)
                     self._finish(plan, task)
                     return
@@ -264,11 +315,17 @@ class SlotExport:
                 self._create_stage(stage, owner)
                 stage_created = True
                 payload.mkdir()
+                expected = self._stage_outputs(plan)
+
+                def record_temporary(path, file_id):
+                    self._record_partial(plan, stage, owner, expected, path, file_id)
+
                 if plan['output_mode'] == 'images':
                     images = payload / 'ASIN图片'
                     images.mkdir()
                     for index, entry in enumerate(plan['entries'], 1):
-                        copy_verified(entry['source'], images / entry['target'], entry)
+                        archive_stage.write_image(images / entry['target'], entry, self._entry_source,
+                                                  preparation_root=parent, record_temporary=record_temporary)
                         task['progress'] = index
                         durable_json(job / 'task.json', task)
                     inventory = self.pipeline._inventory(images, {e['asin'] for e in plan['entries']})
@@ -276,14 +333,11 @@ class SlotExport:
                     task.update(images_dir=str(final / 'ASIN图片'), generated_inventory=inventory,
                                 allowed_asins=sorted({e['asin'] for e in plan['entries']}), status='images-ready')
                 else:
-                    packages = image_zip.write_archives(plan['entries'], payload, lambda e: Path(e['source']))
-                    for i, package in enumerate(packages, 1):
-                        name = plan['product'] + f'_ASIN_{i:02d}.zip'
-                        (payload / package['name']).rename(payload / name)
-                        package['name'] = name
+                    packages = self._write_archives(plan, payload, expected, record_temporary=record_temporary)
                     task.update(packages=packages, zip_files=[str(final / p['name']) for p in packages],
                                 zip_output=str(final), status='packaged')
                 self.validate(plan, retry=retry)
+                self._record_completion(plan, task, payload)
                 self._publish(payload, final, owner=owner)
                 published = True
                 self._remove_empty_stage(stage, owner)
@@ -322,7 +376,8 @@ class SlotExport:
     @staticmethod
     def _require_owner(stage, owner):
         marker = stage / STAGE_OWNER
-        require(marker.is_file() and load_json(marker) == owner, '临时目录被其他文件占用，不能清理：' + str(stage))
+        require(stage.is_dir() and stage.resolve() == stage and marker.resolve() == marker
+                and marker.is_file() and load_json(marker) == owner, '临时目录被其他文件占用，不能清理：' + str(stage))
 
     def _publish(self, payload, final, *, owner=None):
         directory_id = identity(payload)
@@ -343,46 +398,134 @@ class SlotExport:
                 time.sleep(.025 * (attempt + 1))
 
     def _discard_stage(self, plan, stage, owner):
-        children = self._direct_children(stage)
         self._require_owner(stage, owner)
-        payload = stage / STAGE_PAYLOAD
-        if payload.exists():
-            require({p.name for p in children} == {STAGE_OWNER, STAGE_PAYLOAD}, '临时目录包含其他文件：' + str(stage))
-            children = self._direct_children(payload)
-        else:
-            children = [p for p in children if p.name != STAGE_OWNER]
+        stage_id = identity(stage)
+        marker, payload = stage / STAGE_OWNER, stage / STAGE_PAYLOAD
+        children = [path for path in stage.iterdir() if path != marker]
+        kept = []
+        directories = []
+        if payload in children:
+            kept.extend(str(path) for path in children if path != payload)
+            children = self._cleanup_children(payload, directories, kept)
         if plan['output_mode'] == 'images':
-            require(all(p.name == 'ASIN图片' for p in children), '临时目录包含其他文件：' + str(stage))
-            expected = {e['target']: e for e in plan['entries']}
-            for folder in children:
-                for photo in self._direct_children(folder):
-                    name = photo.name.removesuffix('.partial')
-                    require(photo.is_file() and name in expected,
-                            '临时目录包含其他文件：' + str(photo))
-                    entry = expected[name]
-                    if name == photo.name:
-                        require(photo.stat().st_size == entry['size'] and sha256(photo) == entry['sha256'],
-                                '临时图片已变化：' + str(photo))
-                    else:
-                        require(photo.stat().st_size <= entry['size'], '临时图片超出预期大小：' + str(photo))
-        else:
-            batches = image_zip.split_entries(plan['entries'])
-            scratch = {f'images-{i:03d}.zip': batch for i, batch in enumerate(batches, 1)}
-            expected = scratch | dict(zip(self._package_names(plan, batches), batches))
-            for path in children:
-                require(path.is_file(), '临时目录包含其他文件：' + str(path))
-                if path.name in expected:
-                    self._verify_zip(path, expected[path.name])
-                else:
-                    name = path.name.removesuffix('.partial')
-                    require(name != path.name and name in scratch, '临时目录包含其他文件：' + str(path))
-        # Once verified, move the entire tree out of the retry path before deleting it.
-        # An interrupted deletion can then leave debris without blocking a retry.
+            image_dirs = [path for path in children if path.name == 'ASIN图片']
+            kept.extend(str(path) for path in children if path not in image_dirs)
+            children = self._cleanup_children(image_dirs[0], directories, kept) if image_dirs else []
+
+        expected = self._stage_outputs(plan)
+        for path in children:
+            try:
+                require(path.is_file() and path.resolve() == path, '不是实际输出文件')
+                fingerprint = archive_stage.file_fingerprint(path)
+                self._verify_staged_file(path, expected, plan, stage, owner)
+                self._require_owner(stage, owner)
+                require(identity(stage) == stage_id and path.resolve() == path
+                        and archive_stage.file_fingerprint(path) == fingerprint, '核验期间临时文件已变化')
+                path.unlink()
+            except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile) as exc:
+                kept.append(f'{path}（{exc}）')
+
+        require(not kept, '以下临时项无法安全清理，已保留。请核对后移出保留项，再按原范围重试：'
+                + '；'.join(kept))
+        self._require_owner(stage, owner)
+        require(identity(stage) == stage_id, '临时目录已变化，已保留：' + str(stage))
+        for directory in reversed(directories):
+            directory.rmdir()
+        self._retire_empty_stage(stage, owner, stage_id)
+
+    def _retire_empty_stage(self, stage, owner, stage_id):
+        self._require_owner(stage, owner)
+        marker = stage / STAGE_OWNER
+        require(identity(stage) == stage_id and list(stage.iterdir()) == [marker],
+                '临时目录已变化，已保留：' + str(stage))
+        marker_id = identity(marker)
         retired = stage.with_name(f'{stage.name}-cleanup-{uuid.uuid4().hex}')
-        require(retired.resolve() == retired and not retired.exists(),
-                '清理目录已被占用：' + str(retired))
+        require(retired.resolve() == retired and not retired.is_symlink() and not retired.exists(),
+                '临时清理目录已被占用，已保留：' + str(retired))
+        # Release the canonical retry path while ownership is still intact.
         stage.rename(retired)
-        remove_owned_tree(retired, stage.parent, retired.name)
+        try:
+            self._require_owner(retired, owner)
+            marker = retired / STAGE_OWNER
+            require(identity(retired) == stage_id and identity(marker) == marker_id and list(retired.iterdir()) == [marker],
+                    '临时清理目录已变化，已保留：' + str(retired))
+            marker.unlink()
+            require(retired.is_dir() and retired.resolve() == retired and identity(retired) == stage_id
+                    and not any(retired.iterdir()), '临时清理目录已变化，已保留：' + str(retired))
+            retired.rmdir()
+        except (OSError, ValueError):
+            # An interrupted or temporarily locked empty cleanup cannot block retry.
+            pass
+
+    @staticmethod
+    def _cleanup_children(folder, directories, kept):
+        if not folder.is_dir() or folder.resolve() != folder:
+            kept.append(str(folder))
+            return []
+        directories.append(folder)
+        return list(folder.iterdir())
+
+    def _stage_outputs(self, plan):
+        if plan['output_mode'] == 'images':
+            return {entry['target']: entry for entry in plan['entries']}
+        batches = self._zip_batches(plan)
+        expected = dict(zip(self._package_names(plan, batches), batches))
+        if plan.get('zip_writer') != APPEND_ONLY_ZIP:
+            expected.update({f'images-{i:03d}.zip': batch for i, batch in enumerate(batches, 1)})
+        return expected
+
+    def _record_partial(self, plan, stage, owner, expected, path, file_id):
+        self._require_owner(stage, owner)
+        folder = stage / STAGE_PAYLOAD
+        if plan['output_mode'] == 'images':
+            folder /= 'ASIN图片'
+        require(path.parent == folder and folder.resolve() == folder and path.name.endswith('.partial')
+                and path.name.removesuffix('.partial') in expected, '临时文件超出本批确认清单')
+        receipt = self.pipeline.task_path(plan['job_id']) / PARTIAL_RECEIPT
+        require(receipt.resolve() == receipt and not receipt.with_suffix('.writing').is_symlink(),
+                '临时文件身份记录位置已变化：' + str(receipt))
+        durable_json(receipt, {
+            'owner': owner, 'stage': str(stage), 'stage_id': archive_stage.partial_file_identity(stage.lstat()),
+            'relative_path': path.relative_to(stage).as_posix(), 'file_id': file_id,
+        })
+
+    def _owns_partial(self, plan, stage, owner, path):
+        # Each slot batch writes a single partial at a time. The previous
+        # receipt can remain after its file is verified and renamed.
+        receipt = self.pipeline.task_path(plan['job_id']) / PARTIAL_RECEIPT
+        if not receipt.exists() and not receipt.is_symlink():
+            return False
+        require(receipt.is_file() and receipt.resolve() == receipt, '无法核验临时文件身份记录：' + str(receipt))
+        saved = load_json(receipt)
+        require(isinstance(saved, dict) and saved.get('owner') == owner and saved.get('stage') == str(stage)
+                and isinstance(saved.get('stage_id'), list) and isinstance(saved.get('relative_path'), str)
+                and isinstance(saved.get('file_id'), list), '临时文件身份记录与本批不符：' + str(receipt))
+        if (saved['stage_id'] != archive_stage.partial_file_identity(stage.lstat())
+                or saved['relative_path'] != path.relative_to(stage).as_posix()):
+            return False
+        archive_stage.require_partial_identity(path, saved['file_id'])
+        return True
+
+    def _verify_staged_file(self, path, expected, plan, stage, owner):
+        name = path.name.removesuffix('.partial')
+        require(name in expected, '临时目录包含不属于本批的文件')
+        approved = expected[name]
+        partial = name != path.name
+        owned = partial and self._owns_partial(plan, stage, owner, path)
+        if partial and 'partial_receipt_format' in plan:
+            require(plan['partial_receipt_format'] == PARTIAL_RECEIPT_FORMAT and owned,
+                    '临时输出文件缺少本批可核验的身份记录，已保留')
+        if plan['output_mode'] == 'images':
+            if owned:
+                archive_stage.verify_image_partial(path, approved, self._entry_source)
+            else:
+                archive_stage.verify_image(path, approved)
+        elif owned and plan.get('zip_writer') == APPEND_ONLY_ZIP:
+            archive_stage.verify_partial(path, approved, self._entry_source)
+        else:
+            # Complete content is the only evidence available for an older
+            # unregistered archive, including legacy seekable ZIPs.
+            archive_stage.verify_zip(path, approved)
 
     def _remove_empty_stage(self, stage, owner):
         try:
@@ -391,27 +534,52 @@ class SlotExport:
             marker = stage / STAGE_OWNER
             if marker.resolve() == marker and marker.is_file() and list(stage.iterdir()) == [marker]:
                 if load_json(marker) == owner:
-                    marker.unlink()
-                    stage.rmdir()
+                    self._retire_empty_stage(stage, owner, identity(stage))
         except (OSError, ValueError):
             # Publication is already complete; a leftover marker cannot change the result.
             pass
 
     def _recover_stage(self, plan, task, stage, final, owner):
-        if not stage.exists():
+        if not stage.exists() and not stage.is_symlink():
             return False
-        children = self._direct_children(stage)
-        if STAGE_OWNER in {path.name for path in children}:
+        require(stage.is_dir() and stage.resolve() == stage, '无法确认临时目录属于本批，已保留：' + str(stage))
+        marker = stage / STAGE_OWNER
+        if marker.exists() or marker.is_symlink():
             self._discard_stage(plan, stage, owner)
             return False
         # Older versions removed ownership immediately before publication. The
         # exact finished payload can be adopted, but an unknown stage stays intact.
+        require('completion_receipt_format' not in plan, '无法确认临时目录属于本批，已保留：' + str(stage))
         try:
             self._adopt_completed(plan, task, folder=stage)
         except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile) as exc:
             raise image_zip.InputError('无法确认临时目录属于本批，已保留：' + str(stage)) from exc
+        self._record_completion(plan, task, stage)
         self._publish(stage, final)
         return True
+
+    @staticmethod
+    def _entry_source(entry):
+        return Path(entry['source'])
+
+    @staticmethod
+    def _zip_batches(plan):
+        if plan.get('zip_writer') == APPEND_ONLY_ZIP:
+            return archive_stage.split_entries(plan['entries'])
+        return image_zip.split_entries(plan['entries'])
+
+    def _write_archives(self, plan, payload, expected, *, record_temporary):
+        if plan.get('zip_writer') == APPEND_ONLY_ZIP:
+            for name, batch in expected.items():
+                archive_stage.write_zip(payload / name, batch, self._entry_source, preparation_root=payload.parent.parent,
+                                        record_temporary=record_temporary)
+            return archive_stage.archive_report(payload, expected)
+        packages = image_zip.write_archives(plan['entries'], payload, self._entry_source)
+        for i, package in enumerate(packages, 1):
+            name = plan['product'] + f'_ASIN_{i:02d}.zip'
+            (payload / package['name']).rename(payload / name)
+            package['name'] = name
+        return packages
 
     @staticmethod
     def _package_names(plan, batches):
@@ -436,11 +604,92 @@ class SlotExport:
             state['last_output_job'] = plan['job_id']
             self.sessions.persist(state)
         except (OSError, ValueError) as exc:
-            with task_journal.transaction(journal):
-                latest = load_json(journal)
-                if latest == task:
-                    latest['warning'] = '输出已完成，最近成果入口保存失败：' + str(exc)
-                    durable_json(journal, latest)
+            warning = dict(task, warning='输出已完成，最近成果入口保存失败：' + str(exc))
+            try:
+                task_journal.compare_and_write(journal, task, warning, durable_json)
+            except (OSError, ValueError):
+                pass  # A committed delivery remains successful if saving its warning fails.
+
+    @staticmethod
+    def _bound_json(path):
+        require(path.is_file() and path.resolve() == path, '本批记录无法核对：' + str(path))
+        return load_json(path)
+
+    def _frozen_publication_plan(self, journal, task):
+        plan = self._bound_json(journal.with_name('plan-v33.json'))
+        require(plan.get('kind') == 'slot-export' and plan['operation'] == task['operation'] == 'export-only'
+                and plan['job_id'] == task['task_id'] == journal.parent.name,
+                '冻结的按位置记录与本批不符')
+        fields = ('session_id', 'root', 'product', 'catalog_version', 'output_mode', 'action', 'colors', 'slots',
+                  'output_root', 'delivery_root')
+        require(all(plan[field] == task[field] for field in fields), '冻结的按位置记录与本批不符')
+        approval = self._bound_json(journal.with_name('input-order-v5.json'))
+        expected = self.manifest(plan)
+        require(all(approval.get(field) == value for field, value in expected.items()
+                    if field not in {'tool_version', 'exported_at'}), '本批确认清单与冻结记录不一致')
+        require(plan['output_mode'] in {'images', 'zip'}
+                and plan['action'] == ('images' if plan['output_mode'] == 'images' else 'package'),
+                '冻结的输出类型无效')
+        source_files = {row['id']: row for row in plan['source_files']}
+        entries = plan['entries']
+        require(entries and len(entries) == task['image_count'] == plan['output_count']
+                and len({row['target'] for row in entries}) == len(entries), '冻结的图片清单无效')
+        for entry in entries:
+            source = source_files[entry['id']]
+            extension = Path(source['source_path']).suffix.lower()
+            require(re.fullmatch(r'[A-Z0-9]{10}', entry['asin']) and re.fullmatch(r'MAIN|PT0[1-8]', entry['slot'])
+                    and extension in image_zip.SUPPORTED and entry['target'] == f"{entry['asin']}.{entry['slot']}{extension}"
+                    and entry['source'] == source['source_path'] and entry['slot'] == slot(source['position'])
+                    and entry['color'] == source['color'] and entry['color'] in plan['colors'] and entry['slot'] in plan['slots']
+                    and all(entry[field] == source[field] for field in ('size', 'sha256', 'file_id')),
+                    '冻结的图片与原确认清单不一致')
+        valid_name(plan['product'])
+        base = Path(plan['output_root'])
+        final = Path(plan['delivery_root'])
+        require(base.resolve() == base and final.parent == base and final.resolve() == final
+                and final.name == f"{plan['product']}_{plan['job_id']}", '本批输出目录与冻结记录不一致')
+        return plan
+
+    def _completion_data(self, plan, task, folder):
+        job = self.pipeline.task_path(plan['job_id'])
+        return {'format': COMPLETION_RECEIPT_FORMAT, 'job_id': plan['job_id'], 'delivery_root': plan['delivery_root'],
+                'plan_sha256': sha256(job / 'plan-v33.json'), 'directory_id': archive_stage.partial_file_identity(folder.lstat()),
+                'outputs': task['generated_inventory'] if plan['output_mode'] == 'images' else task['packages']}
+
+    def _record_completion(self, plan, task, folder):
+        receipt = self.pipeline.task_path(plan['job_id']) / COMPLETION_RECEIPT
+        require(receipt.resolve() == receipt and not receipt.with_suffix('.writing').is_symlink(),
+                '本批交付凭据位置已变化：' + str(receipt))
+        durable_json(receipt, self._completion_data(plan, task, folder))
+
+    def _verify_completion_receipt(self, plan, task, folder):
+        job = self.pipeline.task_path(plan['job_id'])
+        receipt = job / COMPLETION_RECEIPT
+        if 'completion_receipt_format' in plan or receipt.exists() or receipt.is_symlink():
+            require(plan.get('completion_receipt_format', COMPLETION_RECEIPT_FORMAT) == COMPLETION_RECEIPT_FORMAT
+                    and self._bound_json(receipt) == self._completion_data(plan, task, folder),
+                    '已发布的成品与原交付凭据不一致，已保留')
+        elif plan['output_mode'] == 'images':
+            generated = job / 'images-generated.json'
+            if generated.exists() or generated.is_symlink():
+                require(self._bound_json(generated) == task['generated_inventory'],
+                        '已发布图片与原交付记录不一致，已保留')
+
+    def recover_published(self, journal, task):
+        """Verify a published slot delivery without loading the live draft or sources."""
+        folder = Path(task['delivery_root'])
+        if not folder.exists() and not folder.is_symlink():
+            return None
+        plan = self._frozen_publication_plan(journal, task)
+        result = dict(task, stage='done', recovered_slot_publication=True)
+        self._adopt_completed(plan, result)
+        self._verify_completion_receipt(plan, result, folder)
+        result.pop('error', None)
+        changed, current = task_journal.compare_and_write(journal, task, result, durable_json)
+        if changed:
+            owner = {'job_id': plan['job_id'], 'signature': plan['signature']}
+            self._remove_empty_stage(folder.parent / ('.building-' + plan['job_id']), owner)
+        return current
 
     def _adopt_completed(self, plan, task, *, folder=None):
         """Recover publication-before-journal crashes by verifying, never overwriting."""
@@ -450,15 +699,19 @@ class SlotExport:
         if plan['output_mode'] == 'images':
             require(names_on_disk == {'ASIN图片'}, '已有输出与本批不一致，不能覆盖')
             images = candidate / 'ASIN图片'
-            require({p.name for p in self._direct_children(images)} == {e['target'] for e in plan['entries']},
-                    '已有 ASIN 图片清单与本批不同')
-            inventory = self.pipeline._inventory(images, {e['asin'] for e in plan['entries']})
-            require({n:(v['size'],v['sha256']) for n,v in inventory.items()} ==
-                    {e['target']:(e['size'],e['sha256']) for e in plan['entries']}, '已有 ASIN 图片与本批不同')
+            expected = {entry['target']: entry for entry in plan['entries']}
+            files = self._direct_children(images)
+            require({path.name for path in files} == expected.keys(), '已有 ASIN 图片清单与本批不同')
+            inventory = {}
+            for path in files:
+                require(path.is_file(), '已有 ASIN 图片目录包含无关项目')
+                entry = expected[path.name]
+                archive_stage.verify_image(path, entry)
+                inventory[path.name] = {'source': path.name, 'target': path.name, 'size': entry['size'], 'sha256': entry['sha256']}
             task.update(status='images-ready', images_dir=str(final / 'ASIN图片'), generated_inventory=inventory,
                         allowed_asins=sorted({e['asin'] for e in plan['entries']}))
         else:
-            batches = image_zip.split_entries(plan['entries'])
+            batches = self._zip_batches(plan)
             names = self._package_names(plan, batches)
             require(names_on_disk == set(names), '已有 ZIP 清单与本批不同')
             packages = []

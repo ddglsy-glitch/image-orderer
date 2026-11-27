@@ -34,6 +34,24 @@ def native_picker(kind="images"):
     return json.loads(result.stdout)["path"]
 
 
+class ZipDownloadStatus:
+    """Keep bounded per-window results for native attachment requests."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.results = {}
+
+    def record(self, request_id, result):
+        with self.lock:
+            self.results[request_id] = result
+            if len(self.results) > 128:
+                self.results.pop(next(iter(self.results)))
+
+    def read(self, request_id):
+        with self.lock:
+            return self.results.get(request_id, {"status": "pending"})
+
+
 class LocalServer(legacy.LocalServer):
     def __init__(self, workspace, *, port=0, picker=None, token=None):
         self.sessions = Sessions(workspace)
@@ -43,6 +61,7 @@ class LocalServer(legacy.LocalServer):
         self.picker = lambda: self.pick("images")
         self.token = token or secrets.token_hex(32)
         self.picker_lock = threading.Lock()
+        self.zip_downloads = ZipDownloadStatus()
         legacy.ThreadingHTTPServer.__init__(self, ("127.0.0.1", port), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
@@ -90,9 +109,9 @@ class Handler(legacy.Handler):
             # Older reviewed receipts saved the approved image inventory only.
             entries = list(receipt['files'].values())
             for split in (archive_stage.split_entries, image_zip.split_entries):
-                batches = split(entries)
-                names = archive_stage.archive_names(task['product'], len(batches))
                 try:
+                    batches = split(entries)
+                    names = archive_stage.archive_names(task['product'], len(batches))
                     packages = archive_stage.verified_delivery(folder, dict(zip(names, batches)))
                     break
                 except (OSError, ValueError):
@@ -103,8 +122,12 @@ class Handler(legacy.Handler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path not in {"/", "/api/health", "/api/settings", "/assets/app-v32.js", "/assets/order-model-v32.js"} and not url.path.startswith("/api/download/"):
+        downloading = url.path.startswith("/api/download/")
+        download_status = url.path.startswith("/api/download-status/")
+        if url.path not in {"/", "/api/health", "/api/settings", "/assets/app-v32.js", "/assets/order-model-v32.js"} and not (downloading or download_status):
             return super().do_GET()
+        request_id = None
+        started = False
         try:
             if url.path == "/":
                 require(self.headers.get("Host") == self.server.origin.removeprefix("http://"), "请求主机不合法")
@@ -123,23 +146,45 @@ class Handler(legacy.Handler):
                 self.send_data({"version": VERSION, "workspace": str(self.server.sessions.workspace), "status": "ok"})
             elif url.path == "/api/settings":
                 self.send_data(self.server.sessions.settings())
+            elif download_status:
+                request_id = url.path.rsplit("/", 1)[1]
+                require(re.fullmatch(r"[0-9a-f]{32}", request_id), "无效下载请求")
+                self.send_data(self.server.zip_downloads.read(request_id))
             else:
-                parts = url.path.split("/")
-                require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
-                task = self.server.pipeline.task(parts[3])
-                index = int(parts[4])
-                folder, receipt = self.zip_delivery(task, parse_qs(url.query).get('version', [None])[0])
-                path, expected = self.zip_package(task, folder, receipt, index)
-                require(path.resolve() == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
-                roots = [self.server.pipeline.task_path(task["task_id"]).resolve()]
-                if task.get("delivery_root"):
-                    roots.append(Path(task["delivery_root"]).resolve())
-                require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")
-                self.send_file(path, download=True, expected=expected)
-        except (BrokenPipeError, ConnectionResetError):
+                params = parse_qs(url.query)
+                attempt = params.get("request", [None])[0]
+                if attempt is not None:
+                    require(re.fullmatch(r"[0-9a-f]{32}", attempt), "无效下载请求")
+                    request_id = attempt
+                def attachment_started():
+                    nonlocal started
+                    started = True
+                    if request_id is not None:
+                        self.server.zip_downloads.record(request_id, {"status": "started"})
+
+                with self.server.shutdown_protected_request():
+                    parts = url.path.split("/")
+                    require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
+                    task = self.server.pipeline.task(parts[3])
+                    index = int(parts[4])
+                    folder, receipt = self.zip_delivery(task, params.get('version', [None])[0])
+                    path, expected = self.zip_package(task, folder, receipt, index)
+                    require(path.resolve() == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
+                    roots = [self.server.pipeline.task_path(task["task_id"]).resolve()]
+                    if task.get("delivery_root"):
+                        roots.append(Path(task["delivery_root"]).resolve())
+                    require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")
+                    self.send_file(path, download=True, expected=expected, on_started=attachment_started)
+        except ConnectionError:
             pass
         except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
-            self.send_data({"error": str(exc)}, 400)
+            if started:
+                self.close_connection = True
+            elif downloading and request_id is not None:
+                self.server.zip_downloads.record(request_id, {"status": "failed", "error": str(exc)})
+                self.send_data(b"", 204)
+            else:
+                self.send_data({"error": str(exc)}, 400)
 
     def do_POST(self):
         path = urlsplit(self.path).path
@@ -178,7 +223,7 @@ class Handler(legacy.Handler):
                 require(not self.server.sessions.busy, "请等待文件操作完成")
                 root = str(data["path"]).strip().strip('"')
                 require(root, "请输入图片文件夹的完整路径")
-                result = self.server.sessions.open_root(root)
+                return self.send_persistent(self.server.sessions.open_root, root)
             elif path == "/api/select":
                 kind = data.get("kind")
                 require(kind in {"images", "output", "report"}, "选择类型无效")
@@ -190,19 +235,19 @@ class Handler(legacy.Handler):
                     self.server.picker_lock.release()
                 result = {"path": value}
             elif path == "/api/output-root":
-                result = self.server.sessions.set_output(data["path"])
+                return self.send_persistent(self.server.sessions.set_output, data["path"])
             elif path == "/api/report/preview":
                 result = self.server.reports.preview(data["path"], sheet=data.get("sheet"), sku_column=data.get("sku_column"), asin_column=data.get("asin_column"))
             elif path == "/api/report/apply":
-                result = self.server.reports.apply(data["preview_id"])
+                return self.send_persistent(self.server.reports.apply, data["preview_id"])
             elif path == "/api/catalog-switch/preview":
                 result = self.server.sessions.switch_preview(data["session_id"])
             elif path == "/api/catalog-switch/apply":
-                result = self.server.sessions.switch_catalog(data["session_id"], data["version"], data["revision"])
+                return self.send_persistent(self.server.sessions.switch_catalog, data["session_id"], data["version"], data["revision"])
             elif path == "/api/output/preview":
                 result = self.server.pipeline.preview_output(data["job_id"])
             elif path == "/api/output/package":
-                result = self.server.pipeline.pack_output(data["preview_id"])
+                result = self.server.accept_operation(self.server.pipeline.pack_output, data["preview_id"])
             else:
                 task = self.server.pipeline.task(data["job_id"])
                 job = self.server.pipeline.task_path(task["task_id"]).resolve()

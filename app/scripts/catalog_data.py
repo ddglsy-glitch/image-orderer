@@ -10,12 +10,17 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from image_zip import InputError, color_key, load_json, require, sha256, sku_color
+from image_zip import InputError, color_key, color_spelling, load_json, require, sha256, sku_color, xlsx_workbook
 from rename_files import durable_json
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
 CLEANER_SCHEMA = 4
+INCREMENTAL_SCHEMA = 2
+NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
+NO_USABLE_INCREMENTAL_MAPPINGS = "增量报告没有可用的款号颜色映射，请核对问题行或冲突。原有效报告保留"
+SKU_HEADERS = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
+ASIN_HEADERS = {"asin", "asin1", "子asin", "子体asin", "商品asin"}
 
 
 def now():
@@ -27,23 +32,47 @@ def sheet_rows(sheet):
         yield number, [str(value).strip() if value is not None else "" for value in values]
 
 
+def text_report_delimiter(stream):
+    quoted = quote_pending = False
+    field_start = True
+    for line in stream:
+        if not quoted and not line.replace(",", "").strip():
+            continue
+        for char in line:
+            if quote_pending:
+                quote_pending = False
+                if char == '"':
+                    continue
+                quoted = False
+            if quoted:
+                quote_pending = char == '"'
+            elif char == "\t":
+                return "\t"
+            else:
+                quoted = field_start and char == '"'
+                field_start = char == ","
+        if not quoted:
+            break
+    return ","
+
+
 def numbered_report_rows(source):
     source = Path(source)
-    if source.suffix.lower() == ".xlsx":
-        import openpyxl
-        book = openpyxl.load_workbook(source, read_only=True, data_only=True)
-        try:
+    suffix = source.suffix.lower()
+    if suffix == ".xlsx":
+        with xlsx_workbook(source) as book:
+            require(book.worksheets, "报告没有可读取的工作表")
             yield from sheet_rows(book.worksheets[0])
-        finally:
-            book.close()
         return
     with source.open("rb") as probe:
         prefix = probe.read(4)
     encoding = "utf-16" if prefix.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     with source.open(encoding=encoding, newline="") as stream:
-        first = next((line for line in stream if line.replace(",", "").strip()), "")
-        stream.seek(0)
-        reader = csv.reader(stream, delimiter="\t" if "\t" in first else ",")
+        delimiter = {".csv": ",", ".tsv": "\t"}.get(suffix)
+        if delimiter is None:
+            delimiter = text_report_delimiter(stream)
+            stream.seek(0)
+        reader = csv.reader(stream, delimiter=delimiter)
         number = 1
         for cells in reader:
             yield number, cells
@@ -57,6 +86,41 @@ def report_rows(source):
 
 def report_header(rows):
     return next((cells for _, cells in rows if any(cell.strip() for cell in cells)), [])
+
+
+def report_rows_with_sheets(source, sheet=None):
+    if source.suffix.lower() != ".xlsx":
+        return list(numbered_report_rows(source)), []
+    with xlsx_workbook(source) as book:
+        names = [worksheet.title for worksheet in book.worksheets]
+        require(sheet is None or sheet in names, "工作表不存在")
+        require(names, "报告没有可读取的工作表")
+        return list(sheet_rows(book[sheet or names[0]])), names
+
+
+def header_key(value):
+    return "".join(c for c in unicodedata.normalize("NFKC", str(value)).casefold() if c.isalnum())
+
+
+def report_columns(headers, sku_column=None, asin_column=None):
+    keys = [header_key(header) for header in headers]
+    sku_candidates = [i for i, key in enumerate(keys) if key in SKU_HEADERS]
+    asin_candidates = [i for i, key in enumerate(keys) if key in ASIN_HEADERS]
+    if sku_column is None and len(sku_candidates) == 1:
+        sku_column = sku_candidates[0]
+    if asin_column is None and len(asin_candidates) == 1:
+        asin_column = asin_candidates[0]
+    return sku_column, asin_column
+
+
+def clean_selected_rows(headers, rows, sku_column, asin_column):
+    require(type(sku_column) is int and type(asin_column) is int and sku_column != asin_column
+            and all(0 <= i < len(headers) for i in (sku_column, asin_column)),
+            "SKU 与子 ASIN 必须选择两个不同的有效列")
+    require("parent" not in header_key(headers[asin_column]) and "父" not in headers[asin_column],
+            "不能选择父 ASIN 列，请选择子 ASIN")
+    selected = ((number, [row[i] if i < len(row) else "" for i in (sku_column, asin_column)]) for number, row in rows)
+    return clean_rows(["seller-sku", "asin1"], selected)
 
 
 def clean_report(source):
@@ -108,11 +172,6 @@ def clean_rows(headers, rows):
     return records, issues
 
 
-def color_spelling(value):
-    """Compare cosmetic spelling differences while preserving punctuation."""
-    return "".join(unicodedata.normalize("NFKC", value).casefold().split())
-
-
 def build_index(records):
     products, lookup, all_colors = {}, {}, set()
     for row in records:
@@ -147,6 +206,32 @@ def build_index(records):
     return {"products": products, "sku_lookup": lookup, "all_colors": sorted(all_colors, key=str.casefold)}
 
 
+def usable_mapping_count(records, products, *, selected_colors=None):
+    from scope_v32 import mapping_for_colors
+
+    rows_by_product = defaultdict(list)
+    for row in records:
+        rows_by_product[row["spu"]].append(row)
+    count = 0
+    for product, info in products.items():
+        colors = info["colors"]
+        if selected_colors is not None:
+            wanted = selected_colors.get(product)
+            if not wanted:
+                continue
+            colors = [color for color in colors if color_key(color) in wanted]
+        if not info["blocked"]:
+            count += len(colors)
+            continue
+        for color in colors:
+            try:
+                mapping_for_colors(rows_by_product[product], product, [color])
+            except InputError:
+                continue
+            count += 1
+    return count
+
+
 def diff_catalog(old, new):
     before, after = old.get("sku_lookup", {}), new["sku_lookup"]
     return {"added": sorted(after.keys() - before.keys()), "removed": sorted(before.keys() - after.keys()),
@@ -154,69 +239,118 @@ def diff_catalog(old, new):
 
 
 def current_catalog(workspace):
-    pointer = Path(workspace) / "catalog-current.json"
+    workspace = Path(workspace).resolve()
+    pointer = workspace / "catalog-current.json"
     require(pointer.is_file(), "尚未导入商品报告，请先运行 catalog 命令")
-    location = load_json(pointer)["catalog"]
-    return load_json(location), Path(location)
+    version = load_json(pointer)["version"]
+    require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
+    location = workspace / "catalogs" / version / "catalog.json"
+    require(location.is_file(), "当前工作区找不到启用的商品数据版本")
+    data = load_json(location)
+    require(isinstance(data, dict) and data.get("version") == version, "商品数据与启用的版本记录不一致")
+    return data, location
 
 
-def update_catalog(source, workspace, *, incremental=False):
+def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_column=None, asin_column=None,
+                   return_changes=False):
     source, workspace = Path(source).resolve(), Path(workspace).resolve()
     require(source.is_file(), f"商品报告不存在：{source}")
     source_hash = sha256(source)
-    records, issues = clean_report(source)
+    selection = None
+    if incremental:
+        require(sheet is None or source.suffix.lower() == ".xlsx", "只有 XLSX 报告可以指定 --sheet")
+        rows, sheets = report_rows_with_sheets(source, sheet)
+        rows = iter(rows)
+        headers = report_header(rows)
+        require(headers, "报告为空")
+        sku_column, asin_column = report_columns(headers, sku_column, asin_column)
+        require(sku_column is not None, "无法唯一识别增量报告的 SKU 列，请用 --sku-column 指定列索引（从 0 开始）")
+        require(asin_column is not None, "无法唯一识别增量报告的子 ASIN 列，请用 --asin-column 指定列索引（从 0 开始）")
+        records, issues = clean_selected_rows(headers, rows, sku_column, asin_column)
+        selection = {"sheet": sheet or (sheets[0] if sheets else None), "sku_column": sku_column, "asin_column": asin_column}
+    else:
+        require(all(value is None for value in (sheet, sku_column, asin_column)), "请选择 report-preview 预览报告字段，或使用 catalog --incremental")
+        records, issues = clean_report(source)
     require(sha256(source) == source_hash, '报告读取期间发生变化，请重试')
     workspace.mkdir(parents=True, exist_ok=True)
     with transaction(workspace / 'catalog-current.json'):
-        return activate_catalog(source, workspace, source_hash, records, issues, incremental=incremental)
+        return activate_catalog(source, workspace, source_hash, records, issues, incremental=incremental,
+                                selection=selection, return_changes=return_changes)
 
 
-def activate_catalog(source, workspace, source_hash, records, issues, *, incremental):
+def activate_catalog(source, workspace, source_hash, records, issues, *, incremental, selection=None, return_changes=False):
     for record in records:
         record.update(source_sha256=source_hash, source_path=str(source))
     old = {}
     if (workspace / "catalog-current.json").exists():
         old, _ = current_catalog(workspace)
-    index = build_index(records)
+    incoming_colors = None
     if incremental:
         require(old, "首次导入必须是完整报告")
-        combined = {r["seller_sku"]: r for r in old["records"]}
-        combined.update({r["seller_sku"]: r for r in records})
-        records = list(combined.values())
-        index = build_index(records)
+        incoming_colors = defaultdict(set)
+        replacements = defaultdict(list)
+        for row in records:
+            if row["usable"] and row["spu"]:
+                replacements[row["seller_sku"]].append(row)
+                incoming_colors[row["spu"]].add(color_key(row["color"]))
+        require(replacements, NO_USABLE_INCREMENTAL_MAPPINGS)
+        combined = defaultdict(list)
+        for row in old["records"]:
+            combined[row["seller_sku"]].append(row)
+        combined.update(replacements)
+        records = [row for group in combined.values() for row in group]
+    index = build_index(records)
+    require(usable_mapping_count(records, index["products"], selected_colors=incoming_colors),
+            NO_USABLE_INCREMENTAL_MAPPINGS if incremental else NO_USABLE_MAPPINGS)
     # Cleaner schema participates in the version: upgrading normalization never mutates an old snapshot.
     previous = old.get("version", "") if incremental else ""
-    identity = hashlib.sha256(f"{source_hash}|cleaner:{CLEANER_SCHEMA}|{previous}{incremental}".encode()).hexdigest()[:16]
+    version_input = f"{source_hash}|cleaner:{CLEANER_SCHEMA}|{previous}{incremental}"
+    if incremental:
+        version_input += f"|incremental:{INCREMENTAL_SCHEMA}|" + json.dumps(selection, sort_keys=True)
+    identity = hashlib.sha256(version_input.encode()).hexdigest()[:16]
     directory = workspace / "catalogs" / identity
     directory.mkdir(parents=True, exist_ok=True)
     data = {"format": "glassbox-product-catalog", "format_version": 1, "cleaner_schema": CLEANER_SCHEMA, "version": identity,
             "source": {"path": str(source), "name": source.name, "sha256": source_hash,
                        "imported_at": now(), "mode": "incremental" if incremental else "full"},
             "records": records, "issues": issues, **index}
-    if not (directory / "catalog.json").exists():
-        durable_json(directory / "changes.json", diff_catalog(old, index))
+    if selection is not None:
+        data["source"]["selection"] = selection
+    snapshot = directory / "catalog.json"
+    new_snapshot = not snapshot.exists()
+    if not new_snapshot:
+        data = load_json(snapshot)
+    changes = diff_catalog(old, data) if new_snapshot or return_changes else None
+    if new_snapshot:
+        durable_json(directory / "changes.json", changes)
         durable_json(directory / "issues.json", issues)
         durable_json(directory / "mapping-conflicts.json", {s: p["blocked"] for s, p in index["products"].items() if p["blocked"]})
         with (directory / "sku-asin.csv").open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=["seller_sku", "asin", "spu", "color", "source_row", "usable"], extrasaction="ignore")
             writer.writeheader()
             writer.writerows(records)
-        durable_json(directory / "catalog.json", data)
-    else:
-        data = load_json(directory / "catalog.json")
-    durable_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(directory / "catalog.json"), "activated_at": now()})
-    return data, directory
+        durable_json(snapshot, data)
+    durable_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(snapshot), "activated_at": now()})
+    return (data, directory, changes) if return_changes else (data, directory)
+
+
+def _blocked_seller_skus(catalog):
+    return {row["seller_sku"] for row in catalog.get("records", ()) if row["seller_sku"] and not row["usable"]}
 
 
 def resolve_product(catalog, sku):
     if sku in catalog["products"]:
         return sku
+    folded = sku.casefold()
+    blocked_skus = {key for key in _blocked_seller_skus(catalog) if key.casefold() == folded}
+    require(sku not in blocked_skus, f"SKU 的 ASIN 存在无效数据或冲突，请核对报告：{sku}")
     if sku in catalog["sku_lookup"]:
         result = catalog["sku_lookup"][sku]["spu"]
         require(result, "该 SKU 有 ASIN，但无法可靠解析款号和颜色，请手动指定")
         return result
-    candidates = {spu for spu in catalog["products"] if spu.casefold() == sku.casefold()}
-    candidates.update(row["spu"] for key, row in catalog["sku_lookup"].items() if key.casefold() == sku.casefold() and row["spu"])
+    require(not blocked_skus, f"找不到唯一款号/SKU：{sku}，同名 SKU 存在无效数据或冲突，请核对报告")
+    candidates = {spu for spu in catalog["products"] if spu.casefold() == folded}
+    candidates.update(row["spu"] for key, row in catalog["sku_lookup"].items() if key.casefold() == folded and row["spu"])
     require(len(candidates) == 1, f"找不到唯一款号/SKU：{sku}，请输入完整款号或 seller SKU")
     return candidates.pop()
 
@@ -231,6 +365,13 @@ def mapping_for(catalog, sku):
 def publish_page(template, output, catalog):
     """Embed only the compact lookup in a private local HTML; no file:// fetch needed."""
     compact = {k: catalog[k] for k in ("version", "source", "products", "sku_lookup", "all_colors")}
+    blocked = _blocked_seller_skus(catalog)
+    folded = {sku.casefold() for sku in blocked}
+    # The standalone page matches lowercase keys. Also block a visible alias
+    # whose Unicode casefold collides with an invalid SKU in the full catalog.
+    aliases = {key.lower() for key in catalog["sku_lookup"].keys() | catalog["products"].keys()
+               if key.casefold() in folded}
+    compact["blocked_skus"] = {"exact": sorted(blocked), "fallback": sorted({sku.lower() for sku in blocked} | aliases)}
     html = Path(template).read_text(encoding="utf-8")
     marker = "<!--GLASSBOX_CATALOG-->"
     require(html.count(marker) == 1, "网页目录注入标记缺失或重复")

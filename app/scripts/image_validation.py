@@ -11,7 +11,8 @@ from image_zip import InputError, require
 
 LEGACY_ERROR = '图片内容无法识别，请检查文件是否损坏'
 _DECODE_LOCK = threading.RLock()
-FORMATS = ('JPEG', 'PNG', 'BMP')
+FORMAT_SUFFIXES = {'JPEG': {'.jpg', '.jpeg'}, 'PNG': {'.png'}, 'BMP': {'.bmp'}}
+FORMATS = tuple(FORMAT_SUFFIXES)
 
 
 def inspect_image(path):
@@ -29,6 +30,9 @@ def inspect_image(path):
                     warnings.simplefilter('error', Image.DecompressionBombWarning)
                     with Image.open(path, formats=FORMATS) as image:
                         result.update(image_format=image.format, image_width=image.width, image_height=image.height)
+                        if path.suffix.lower() not in FORMAT_SUFFIXES[image.format]:
+                            result['preview_error'] = f'文件扩展名与实际 {image.format} 图片格式不一致'
+                            return result
                         image.verify()
                     with Image.open(path, formats=FORMATS) as image:
                         image.load()

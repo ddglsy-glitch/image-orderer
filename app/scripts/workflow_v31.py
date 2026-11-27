@@ -20,6 +20,7 @@ def context(sessions, args):
     order = load_json(args.order) if args.order else None
     targets = None
     if order:
+        legacy.require_executable_order(sessions.workspace, args.order, order)
         require(order.get("format_version") == 3 and order.get("kind") == "confirmed", "需要第 3 版确认清单，草稿须先预览确认")
         sid = order.get("task_id")
         if sid and sessions.file(sid).is_file():
@@ -99,7 +100,8 @@ def main():
         else:
             paths = sorted(pipeline.tasks.glob("*/task.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
             result = {"catalog": sessions.catalog_public(), "settings": sessions.settings(), "recent_sessions": sessions.recent(),
-                      "recent_tasks": [pipeline.task(p.parent.name) if p.parent.name.startswith("v3-") else load_json(p) for p in paths]}
+                      "recent_tasks": [pipeline.task(p.parent.name) if p.parent.name.startswith("v3-")
+                                       else legacy.refresh_legacy_task(p, load_json(p)) for p in paths]}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2 if result.get("status", "").endswith("failed") else 0
     except (InputError, OSError, ValueError, KeyError, TypeError) as exc:

@@ -18,7 +18,7 @@ from image_validation import LEGACY_ERROR
 from image_zip import InputError, load_json, sha256
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
-from rename_files import apply_plan, durable_json
+from rename_files import _transition as legacy_transition, apply_plan, durable_json
 from root_journal import pending_directory
 from session_v34 import Sessions
 
@@ -77,12 +77,32 @@ class PendingOriginalWriteTests(unittest.TestCase):
             environment.pop('IMAGE_ORDERER_TEST_STATE_ROOT')
         return environment
 
+    def test_legacy_recovery_keeps_the_live_temporary_path_across_a_second_interruption(self):
+        st = self.photo.stat()
+        entry = {'old': self.photo.name, 'new': 'Red-confirmed.png', 'temporary': None,
+                 'file_id': [st.st_dev, st.st_ino], 'size': st.st_size, 'sha256': sha256(self.photo)}
+        record = {'status': 'prepared', 'root': str(self.root), 'entries': [entry]}
+        journal = self.home / 'synthetic-legacy-transition.json'
+        with self.assertRaisesRegex(OSError, 'Injected rename failure'):
+            legacy_transition(self.root, record, journal, 'new', fault_after=1)
+        temporary = load_json(journal)['entries'][0]['temporary']
+        self.assertTrue((self.root / temporary).is_file())
+
+        with patch('rename_files._move', side_effect=OSError('synthetic second interruption')):
+            with self.assertRaisesRegex(OSError, 'synthetic second interruption'):
+                legacy_transition(self.root, load_json(journal), journal, 'old')
+        self.assertEqual(load_json(journal)['entries'][0]['temporary'], temporary)
+        self.assertTrue((self.root / temporary).is_file())
+        legacy_transition(self.root, load_json(journal), journal, 'old')
+        self.assertEqual(sha256(self.photo), entry['sha256'])
+
     def test_interrupted_organize_blocks_new_suffix_and_legacy_and_allows_own_recovery(self):
         sid = self.state['session_id']
         paused = self.pipeline.prepare(sid, 'organize')
         queued = self.pipeline.prepare(sid, 'organize')
-        with patch.object(self.pipeline, '_execute', return_value=None):
-            self.assertEqual(self.pipeline.start(queued['preview_id'], background=False)['status'], 'queued')
+        workers = []
+        with patch('threading.Thread.start', autospec=True, side_effect=workers.append):
+            self.assertEqual(self.pipeline.start(queued['preview_id'])['status'], 'queued')
         self.pipeline._release(queued)
         result = subprocess.run(
             [sys.executable, '-B', '-X', 'utf8', '-c', EXIT_AFTER_RENAME, str(SCRIPTS),
@@ -96,7 +116,7 @@ class PendingOriginalWriteTests(unittest.TestCase):
         interrupted = self.pipeline.task(paused['job_id'])
         self.assertEqual(interrupted['recovery_status'], 'needs-recovery')
 
-        self.pipeline._execute(queued)
+        workers[0].run()
         blocked = self.pipeline.task(queued['job_id'])
         self.assertEqual(blocked['status'], 'organize-failed')
         self.assertIn(paused['job_id'], blocked['error'])
@@ -142,6 +162,53 @@ class PendingOriginalWriteTests(unittest.TestCase):
         current = self.sessions.load(self.state['session_id'])
         self.assertEqual(Path(current['files'][0]['source_path']).name, 'Red 20-ok.png')
         self.assertTrue((self.root / 'Red 20-ok.png').is_file())
+
+    def test_legacy_image_recheck_waits_until_an_interrupted_original_is_restored(self):
+        kept = self.root / 'Blue-1.png'
+        Image.new('RGB', (5, 4), 'blue').save(kept)
+        state = self.sessions.open_root(self.root)
+        sid = state['session_id']
+        rows = [{**row, 'position': None} if row['source_path'] == str(self.photo) else row for row in state['files']]
+        self.sessions.update(sid, {'revision': state['revision'], 'layout': rows})
+        plan = self.pipeline.prepare(sid, 'organize')
+        result = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', EXIT_AFTER_RENAME, str(SCRIPTS),
+             str(self.sessions.workspace), plan['preview_id'], 'temporary'],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=20,
+        )
+        self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+        self.assertFalse(self.photo.exists())
+        self.assertTrue(kept.is_file())
+        task_dir = self.pipeline.task_path(plan['job_id'])
+        receipt = load_json(task_dir / 'organize-record.json')
+        moved = Path(next(row['temporary'] for row in receipt['entries'] if row['old'] == str(self.photo)))
+        self.assertTrue(moved.is_file())
+
+        def mark_legacy(rows):
+            row = next(row for row in rows if row['source_path'] == str(self.photo))
+            row.update(supported=False, preview_error=LEGACY_ERROR)
+
+        saved = self.sessions.file(sid)
+        draft = load_json(saved)
+        mark_legacy(draft['files'])
+        durable_json(saved, draft)
+        before = saved.read_bytes()
+        recorded = load_json(task_dir / 'plan-v3.json')
+        mark_legacy(recorded['before']['files'])
+        durable_json(task_dir / 'plan-v3.json', recorded)
+
+        opened = self.sessions.load(sid)
+        stale = next(row for row in opened['files'] if row['source_path'] == str(self.photo))
+        self.assertEqual(stale['preview_error'], LEGACY_ERROR)
+        self.assertEqual(saved.read_bytes(), before)
+        self.assertEqual(self.pipeline.task(plan['job_id'])['recovery_status'], 'needs-recovery')
+        self.pipeline.undo(plan['job_id'])
+        self.assertTrue(self.photo.is_file())
+        self.assertFalse(moved.exists())
+        checked = next(row for row in self.sessions.load(sid)['files'] if row['source_path'] == str(self.photo))
+        self.assertTrue(checked['supported'])
+        self.assertIsNone(checked['preview_error'])
+        self.assertIsNone(checked['position'])
 
     def test_interrupted_rename_protects_free_name_from_a_second_workspace(self):
         other_image = self.root / 'Blue-1.png'

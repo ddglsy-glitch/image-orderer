@@ -22,6 +22,7 @@ from archive_stage import ArchiveStage, DESCRIPTOR_BYTES, OWNER, PAYLOAD, cleanu
 from catalog_v31 import Reports
 import image_zip
 from image_zip import load_json, sha256
+from local_app_v32 import Handler as DownloadHandler
 from pipeline_v3 import Pipeline as LegacyPipeline
 from pipeline_v34 import Pipeline
 from plan_v32 import package_order
@@ -54,7 +55,8 @@ def exit_during_zip_write(writer, data):
     return written
 
 def exit_at_rename(path, destination):
-    if boundary in {'before-ordinary-publication', 'before-reviewed-publication'} and destination == target:
+    if boundary in {'before-ordinary-publication', 'before-reviewed-publication',
+                    'before-ordinary-retry-publication'} and destination == target:
         os._exit(73)
     if boundary == 'during-undo-resume' and destination == target and path.suffix == '.tmp':
         os._exit(73)
@@ -63,7 +65,7 @@ def exit_at_rename(path, destination):
         os._exit(73)
     if boundary in {'after-ordinary-publication', 'after-reviewed-publication'} and destination == target:
         os._exit(73)
-    if boundary == 'during-undo' and path == target and destination.suffix == '.tmp':
+    if boundary in {'during-undo', 'during-ordinary-move'} and path == target and destination.suffix == '.tmp':
         os._exit(73)
     return result
 
@@ -82,9 +84,12 @@ if boundary == 'ordinary-write':
 elif boundary == 'reviewed-write':
     with patch.object(AppendOnly, 'write', exit_during_zip_write):
         pipeline.pack_output(token, background=False)
-elif boundary == 'cleanup-retired':
+elif boundary in {'cleanup-retired', 'before-ordinary-retry-publication'}:
     with patch.object(Path, 'rename', exit_at_rename):
         pipeline.retry_package(token, background=False)
+elif boundary == 'during-ordinary-move':
+    with patch.object(Path, 'rename', exit_at_rename):
+        pipeline.start(token, background=False)
 elif boundary == 'after-ordinary-journal':
     with patch.object(pipeline, '_resume_zip_cleanup', exit_after_success):
         pipeline.start(token, background=False)
@@ -133,7 +138,7 @@ sync = Path(rendezvous)
 job = Path(workspace).resolve() / 'tasks' / job_id
 
 if role == 'reader':
-    module = {'ordinary': pipeline_v3, 'slot': pipeline_v33, 'reviewed': pipeline_v32, 'start': pipeline_v32}[flow]
+    module = {'ordinary': pipeline_v3, 'slot': pipeline_v33, 'reviewed': pipeline_v32, 'start': pipeline_v3}[flow]
     save = module.durable_json
 
     def suspend_before_recovery_write(path, value):
@@ -182,6 +187,7 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-ordinary-')
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(base / 'coordination')))
         self.photos = base / 'ME42 photos'
         self.output = base / 'output'
         self.workspace = base / 'workspace'
@@ -332,11 +338,42 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         before = delivery.stat()
 
         task = self.pipeline.start(plan['preview_id'], background=False)
-        self.assertEqual(task['status'], 'package-failed')
-        self.assertIn('无法确认归属', task['error'])
+        self.assertEqual(task['status'], 'organize-failed')
+        self.assertIn('已变化或被占用', task['error'])
+        self.assertEqual(sha256(self.red), self.red_hash)
+        self.assertEqual(sha256(self.blue), self.blue_hash)
+        self.assertFalse(self.pipeline.task_path(plan['job_id']).joinpath('organize-record.json').exists())
         self.assertEqual(before.st_ino, delivery.stat().st_ino)
         self.assertEqual(list(delivery.iterdir()), [])
         self.assertEqual(list(self.output.glob('.interrupted-zip-*')), [])
+
+    def test_worker_preflight_rejects_a_replaced_original_without_creating_recovery_work(self):
+        plan = self.plan()
+        locked_execute = LegacyPipeline._execute_locked
+
+        def replace_before_preflight(pipeline, approved, **kwargs):
+            Image.new('RGB', (3, 2), 'green').save(self.red)
+            return locked_execute(pipeline, approved, **kwargs)
+
+        with (patch.object(LegacyPipeline, '_execute_locked', replace_before_preflight),
+              patch('pipeline_v3.transition') as move):
+            task = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual((task['status'], task['recovery_status']), ('organize-failed', 'prepared'))
+        self.assertIn('图片缺失或已改动', task['error'])
+        move.assert_not_called()
+        self.assertTrue(self.red.is_file())
+        self.assertNotEqual(sha256(self.red), self.red_hash)
+        self.assertIsNone(self.pipeline.pending_job(self.sid))
+        self.sessions.require_recovered_sources([self.photos])
+
+    def test_rename_preflight_without_a_move_does_not_attempt_rollback(self):
+        plan = self.plan()
+        with patch('pipeline_v3.transition', side_effect=OSError('synthetic preflight collision')) as move:
+            task = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual((task['status'], task['recovery_status']), ('organize-failed', 'prepared'))
+        self.assertEqual([call.args[2] for call in move.call_args_list], ['new'])
+        self.assertEqual(sha256(self.red), self.red_hash)
+        self.sessions.require_recovered_sources([self.photos])
 
     def test_legacy_partial_recovers_and_foreign_data_is_preserved(self):
         plan = self.plan()
@@ -449,6 +486,106 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assertEqual(archive.stat().st_ino, original.st_ino)
         self.assertEqual(archive.stat().st_mtime_ns, original.st_mtime_ns)
 
+    def test_earlier_scoped_retry_interrupted_after_newer_organize_can_retry_again(self):
+        red = self.plan()
+        with patch.object(ArchiveStage, 'build', side_effect=OSError('synthetic output failure')):
+            failed = self.pipeline.start(red['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed')
+        blue = self.pipeline.prepare(self.sid, 'organize', scope={'mode':'colors', 'colors':['Blue']})
+        newest = self.pipeline.start(blue['preview_id'], background=False)
+        self.assertEqual(newest['status'], 'organized')
+        self.stop_child(red['job_id'], 'before-ordinary-retry-publication', red['delivery_root'])
+        draft = self.sessions.file(self.sid)
+        revision = load_json(draft)['revision']
+        recovered = self.pipeline.task(red['job_id'])
+        self.assertEqual(recovered['status'], 'package-failed', recovered)
+        self.assertEqual(recovered['recovery_status'], 'applied')
+        self.assertEqual(recovered['revision_after'], failed['revision_after'])
+        self.assertIsNone(self.pipeline.pending_job(self.sid))
+        self.assert_zip(self.pipeline.retry_package(red['job_id'], background=False))
+        state = self.sessions.load(self.sid)
+        self.assertEqual(state['last_job'], newest['task_id'])
+        self.assertEqual(state['revision'], revision)
+        self.assertEqual(sha256(self.photos / 'Red-1.png'), self.red_hash)
+        self.assertEqual(sha256(self.photos / 'Blue-1.png'), self.blue_hash)
+
+    def test_scoped_file_recovery_preserves_newer_slot_assignments(self):
+        plan = self.plan('organize')
+        self.stop_child(plan['preview_id'], 'during-ordinary-move', self.red)
+        self.assertFalse(self.red.exists())
+        state = self.sessions.load(self.sid)
+        rows = [{**row, 'color':'Red', 'position':2 if row['color'] == 'Red' else 1} for row in state['files']]
+        edited = self.sessions.update(self.sid, {'revision':state['revision'], 'layout':rows})
+        restored = self.pipeline.undo(plan['job_id'])
+        self.assertEqual(restored['revision'], edited['revision'] + 1)
+        self.assertEqual(restored['files'], edited['files'])
+        self.assertEqual(sha256(self.red), self.red_hash)
+        self.assertEqual(sha256(self.blue), self.blue_hash)
+        self.assertEqual(self.pipeline.task(plan['job_id'])['status'], 'undone')
+        self.assertFalse(list(self.photos.glob('*.tmp')))
+
+    def test_published_zip_and_images_are_recovered_without_originals_or_mapping(self):
+        for mode in ('package', 'images'):
+            with self.subTest(mode=mode):
+                mapping = self.output.parent / ('temporary-' + mode + '.json')
+                durable_json(mapping, {'Red': ['SYNTH00001']})
+                plan = self.pipeline.prepare(self.sid, mode, scope={'mode':'colors', 'colors':['Red']},
+                                             mapping_path=mapping, mapping_override={'Red':['SYNTH00001']})
+                delivery = Path(plan['delivery_root'])
+                self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
+                job = self.pipeline.task_path(plan['job_id'])
+                suffix = 'zip' if mode == 'package' else 'images'
+                receipt = job / ('ordinary-' + suffix + '-receipt.json')
+                self.assertTrue(receipt.is_file())
+                stage = self.output / (('.building-zip-' if mode == 'package' else '.building-images-') + plan['job_id'])
+                unverified = stage / PAYLOAD
+                unverified.mkdir()
+                if mode == 'images':
+                    unverified = unverified / 'ASIN图片'
+                    unverified.mkdir()
+                    name = 'SYNTH00001.MAIN.png'
+                    payload = delivery / 'ASIN图片' / name
+                    self.assertTrue((job / 'images-generated.json').is_file())
+                else:
+                    name = 'ME42_ASIN_01.zip'
+                    payload = delivery / name
+                partial = unverified / (name + '.partial')
+                partial.write_bytes(b'unrelated partial')
+                before = payload.stat().st_ino, payload.stat().st_mtime_ns, sha256(payload)
+                state = self.sessions.load(self.sid)
+                rows = [{**row, 'position':2 if row['color'] == 'Red' else row['position']} for row in state['files']]
+                self.sessions.update(self.sid, {'revision':state['revision'], 'layout':rows})
+                mapping.unlink()
+                photo = self.photos / 'Red-1.png'
+                parked = self.output.parent / ('parked-' + mode + '.png')
+                photo.rename(parked)
+                recovered = Pipeline(Sessions(self.workspace)).task(plan['job_id'])
+                self.assertEqual(recovered['status'], 'packaged' if mode == 'package' else 'images-ready', recovered)
+                self.assertEqual((payload.stat().st_ino, payload.stat().st_mtime_ns, sha256(payload)), before)
+                self.assertEqual(partial.read_bytes(), b'unrelated partial')
+                self.assertFalse(photo.exists())
+                parked.rename(photo)
+                reopened = self.sessions.load(self.sid)
+                self.sessions.update(self.sid, {'revision':reopened['revision'], 'layout':[
+                    {**row, 'position':1 if row['color'] == 'Red' else row['position']} for row in reopened['files']
+                ]})
+
+    def test_zip_receipt_rejects_a_different_directory_with_identical_files(self):
+        plan = self.plan()
+        delivery = Path(plan['delivery_root'])
+        self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
+        original = delivery.with_name('original delivery')
+        delivery.rename(original)
+        shutil.copytree(original, delivery)
+        self.assertNotEqual(delivery.stat().st_ino, original.stat().st_ino)
+        archive, = delivery.glob('*.zip')
+        digest = sha256(archive)
+        job_id = plan['job_id']
+        self.assertEqual(self.pipeline.task(job_id)['status'], 'package-failed')
+        self.assertEqual(self.pipeline.retry_package(job_id, background=False)['status'], 'package-failed')
+        self.assertEqual(sha256(archive), digest)
+        self.assertEqual(sha256(original / archive.name), digest)
+
     def test_ordinary_publication_survives_locked_owner_marker(self):
         plan = self.plan()
         self.assert_cleanup_keeps_result(plan['job_id'], lambda: self.pipeline.start(plan['preview_id'], background=False))
@@ -463,9 +600,9 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         plan = self.plan()
         job_id = plan['job_id']
         delivery = Path(plan['delivery_root'])
-        self.stop_child(plan['preview_id'], 'before-ordinary-publication', delivery)
+        self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
         stage = self.output / ('.building-zip-' + job_id)
-        shutil.copytree(stage / PAYLOAD, delivery)  # A verified prior publication left a full staged duplicate.
+        shutil.copytree(delivery, stage / PAYLOAD)  # A verified prior publication left a full staged duplicate.
         self.stop_child(job_id, 'after-adoption-journal', delivery)
         journal = self.pipeline.task_path(job_id) / 'task.json'
         self.assert_zip(load_json(journal))
@@ -496,7 +633,7 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         observed = {}
 
         def read_at_worker_boundary(pipeline, confirmed, **kwargs):
-            observed['queued'] = load_json(journal)
+            observed['running'] = load_json(journal)
             result = execute(pipeline, confirmed, **kwargs)
             observed['failed'] = load_json(journal)
             return result
@@ -506,7 +643,7 @@ class OrdinaryRecoveryTests(unittest.TestCase):
             patch.object(ArchiveStage, 'build', side_effect=OSError('synthetic output failure')),
         ):
             failed = self.pipeline.start(plan['preview_id'], background=False)
-        self.assertEqual(observed['queued']['status'], 'queued')
+        self.assertEqual(observed['running']['status'], 'running')
         self.assertEqual(observed['failed']['status'], 'package-failed')
         for task in observed.values():
             self.assertEqual((task['selected_images'], task['extra_images']), (1, 1))
@@ -566,9 +703,9 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         plan = self.plan()
         job_id = plan['job_id']
         delivery = Path(plan['delivery_root'])
-        self.stop_child(plan['preview_id'], 'before-ordinary-publication', delivery)
+        self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
         stage = self.output / ('.building-zip-' + job_id)
-        shutil.copytree(stage / PAYLOAD, delivery)
+        shutil.copytree(delivery, stage / PAYLOAD)
         self.stop_child(job_id, 'after-adoption-journal', delivery)
         published, = delivery.glob('*.zip')
         published.unlink()
@@ -744,22 +881,96 @@ class OrdinaryRecoveryTests(unittest.TestCase):
 
     def test_cleanup_warning_preserves_a_newer_review_journal(self):
         task = self.run_plan('images')
-        preview = self.pipeline.preview_output(task['task_id'])
-        newer = self.pipeline.preview_output(task['task_id'])
-        journal = self.pipeline.task_path(task['task_id']) / 'task.json'
+        job_id = task['task_id']
+        preview = self.pipeline.preview_output(job_id)
+        newer = self.pipeline.preview_output(job_id)
+        journal = self.pipeline.task_path(job_id) / 'task.json'
+        folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        self.stop_child(preview['preview_id'], 'after-reviewed-journal', folder)
+
+        workers = []
 
         def delay_cleanup(stage, retired, contents):
-            accepted = load_json(journal)
-            self.assertEqual(accepted['status'], 'packaged')
-            accepted.update(status='running', stage='reviewed-packaging', pack_preview_id=newer['preview_id'])
-            durable_json(journal, accepted)
+            with patch('threading.Thread.start', autospec=True, side_effect=workers.append):
+                accepted = self.pipeline.pack_output(newer['preview_id'])
+            self.assertEqual(accepted['status'], 'running')
+            self.assertEqual(accepted['pack_preview_id'], newer['preview_id'])
             raise PermissionError('marker still in use')
 
         with patch.object(ArchiveStage, '_remove_retired', delay_cleanup):
-            self.pipeline.pack_output(preview['preview_id'], background=False)
+            self.pipeline.task(job_id)
         recorded = load_json(journal)
         self.assertEqual(recorded['status'], 'running')
         self.assertEqual(recorded['pack_preview_id'], newer['preview_id'])
+        self.assertNotIn('warning', recorded)
+        worker, = workers
+        worker.run()
+        self.assert_zip(self.pipeline.task(job_id))
+
+    def test_reviewed_recovery_waits_for_transient_zip_and_receipt_reads(self):
+        task = self.run_plan('images')
+        job_id = task['task_id']
+        first = self.pipeline.preview_output(job_id)
+        previous = self.pipeline.pack_output(first['preview_id'], background=False)
+        image = Path(task['images_dir']) / 'SYNTH00001.MAIN.png'
+        Image.new('RGB', (3, 2), 'blue').save(image)
+        second = self.pipeline.preview_output(job_id)
+        token = second['preview_id']
+        delivery = Path(task['delivery_root']) / ('ZIP-' + token[:12])
+        self.stop_child(token, 'after-reviewed-publication', delivery)
+        journal = self.pipeline.task_path(job_id) / 'task.json'
+        receipt = journal.with_name('pack-' + token + '.json')
+        archive, = delivery.glob('*.zip')
+        before = archive.stat().st_ino, archive.stat().st_mtime_ns, sha256(archive)
+        original_receipt = receipt.read_bytes()
+        pending = journal.read_bytes()
+        read = Path.open
+        other = Pipeline(Sessions(self.workspace))
+
+        for locked in (archive, receipt):
+            with self.subTest(locked=locked.name):
+                def deny_read(path, *args, **kwargs):
+                    if path == locked:
+                        raise PermissionError('synthetic review sharing violation')
+                    return read(path, *args, **kwargs)
+
+                with patch.object(Path, 'open', deny_read):
+                    status = other.task(job_id)
+                    self.assertEqual((status['status'], status['stage']), ('running', 'reviewed-packaging'))
+                    self.assertEqual(status['pack_preview_id'], token)
+                    self.assertEqual(status['zip_files'], previous['zip_files'])
+                    self.assertEqual(other.pack_output(token, background=False), status)
+                    replay = other.pack_output(first['preview_id'], background=False)
+                    self.assertEqual(replay['zip_files'], previous['zip_files'])
+                    self.assertEqual(journal.read_bytes(), pending)
+
+        recovered = other.pack_output(token, background=False)
+        self.assertEqual(recovered['status'], 'packaged')
+        self.assertEqual(recovered['zip_files'], [str(archive)])
+        self.assertEqual(other.task(job_id), recovered)
+        self.assertEqual((archive.stat().st_ino, archive.stat().st_mtime_ns, sha256(archive)), before)
+        self.assertEqual(receipt.read_bytes(), original_receipt)
+        self.assertEqual(other.pack_output(first['preview_id'], background=False)['zip_files'], previous['zip_files'])
+
+    def test_legacy_download_accepts_seekable_zip_at_the_descriptor_boundary(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+        folder = Path(task['delivery_root']) / ('ZIP-' + preview['preview_id'][:12])
+        source = Path(task['images_dir']) / 'SYNTH00001.MAIN.png'
+        archive, capped = self.legacy_zip_at_limit(folder, source)
+        # An original receipt has no archive checksums, only the approved images.
+        self.assertNotIn('packages', preview)
+        with capped:
+            entries = list(preview['files'].values())
+            with self.assertRaises(image_zip.InputError):
+                split_entries(entries)
+            self.assertEqual(image_zip.split_entries(entries), [entries])
+            selected, verification = DownloadHandler.zip_package(task, folder, preview, 0)
+        self.assertEqual(selected, archive)
+        self.assertEqual(verification['bytes'], archive.stat().st_size)
+        self.assertEqual(verification['sha256'], sha256(archive))
+        with ZipFile(selected) as package:
+            self.assertEqual(package.read(source.name), source.read_bytes())
 
     def test_reviewed_recovery_adopts_legacy_zip_between_seekable_and_append_only_limits(self):
         task = self.run_plan('images')
@@ -833,9 +1044,10 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.stop_child(job, 'after-undo-state', self.red)
         state = self.sessions.load(self.sid)
         self.assertNotIn(job, state['history'])
-        self.assertEqual(self.pipeline.session_batch_links(self.sid)['pending_job'], job)
-        final = self.pipeline.undo(job)
-        self.assertEqual(final['revision'], state['revision'])
+        self.assertIsNone(self.pipeline.session_batch_links(self.sid)['pending_job'])
+        with self.assertRaises(image_zip.InputError):
+            self.pipeline.undo(job)
+        self.assertEqual(self.sessions.load(self.sid)['revision'], state['revision'])
         self.assertEqual(sha256(self.red), self.red_hash)
         self.assertEqual(self.pipeline.task(job)['naming_undo_status'], 'undone')
 

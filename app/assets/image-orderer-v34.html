@@ -14,6 +14,10 @@
   <div class="segmented"><button id="mode-drag" class="active">拖动排序</button><button id="mode-click">点选编号</button></div>
 </div>
 <p id="drop-recovery-warning" class="result error" role="alert" hidden></p>
+<section id="draft-save-conflict" class="result error" hidden>
+  <p id="draft-conflict-message" role="status">本机草稿已有新版本。</p>
+  <div class="actions"><button id="draft-backup">下载排图查看备份</button><button id="draft-reload">重新载入任务</button></div>
+</section>
 <div id="workspace" hidden><div class="toolbar"><div class="actions"><button id="undo-layout">撤销上一步</button><button id="clear-color">清空本色位置</button><button id="clear-all">清空本次位置</button></div><div class="actions"><label for="display-mode">数字显示</label><select id="display-mode"><option value="numbers">1、2、3</option><option value="slots">MAIN、PT01、PT02</option></select></div></div>
 <div class="hint">图片可直接拖到左侧颜色，追加到该色末尾；九格拖排默认插入，可切换交换。本次处理颜色的额外图移到备用目录，其他颜色保持原处。</div>
 <section class="scope-panel"><label><b>处理范围</b><select id="scope-mode"><option value="all">全部颜色</option><option value="colors">指定颜色</option></select></label><div id="scope-colors" class="scope-colors" hidden></div><p id="scope-summary" class="muted"></p></section><div class="actions" style="margin-bottom:12px"><b>拖动方式</b><select id="drag-behavior"><option value="insert">插入顺移（默认）</option><option value="swap">交换位置</option></select><small>空格只移动；插入满九格时，末尾图退到额外区。</small></div><div class="batch"><label><input id="check-all" type="checkbox">勾选全部</label><b id="checked-count">已勾选 0 张</b><span>统一位置</span><select id="batch-slot" aria-label="批量位置"></select><select id="batch-color"><option value="keep">沿用每张图的颜色</option><option value="active">统一用当前选中颜色</option></select><button id="apply-batch">应用</button><button id="uncheck">取消勾选</button></div>
@@ -34,6 +38,7 @@
 <dialog id="drop-dialog"><h2 id="drop-title"></h2><p id="drop-summary" class="plain-summary"></p><div id="drop-conflicts"></div>
 <div class="actions"><button data-close>取消</button><button id="drop-new" hidden>重新按文件名排</button><button id="drop-resume" class="primary" hidden>继续上次排图</button><button id="drop-apply" class="primary" hidden>确认补图</button></div></dialog>
 <div id="notice" class="notice" hidden role="status" aria-live="polite"></div><div id="busy" class="busy" hidden><p id="busy-text">正在处理…</p><small>全部在本机完成，不访问卖家后台</small></div>
+<dialog id="draft-discard-dialog"><h2>放弃尚未保存的排图？</h2><p>继续会放弃这个窗口里的修改。你也可以返回当前画面，下载排图查看备份。</p><div class="actions"><button data-close autofocus>保留当前排图</button><button id="draft-discard-confirm">放弃并继续</button></div></dialog>
 <dialog id="preview-dialog"><h2 id="preview-title">检查后再执行</h2><p id="preview-root" class="path"></p><p id="preview-summary" style="margin:12px 0"></p><div id="preview-rows" class="review-groups"></div><div class="actions"><button data-close>返回调整</button><button id="export-confirmed">导出给 Codex</button><button id="execute" class="primary">确认执行</button></div></dialog>
 <dialog id="color-dialog"><h2>搜索或添加颜色</h2><div class="actions"><input id="color-search" type="text" placeholder="搜索英文 / 中文，或输入新名称" style="flex:1"><button id="use-color" class="primary">使用这个名称</button></div><div id="color-library" class="library"></div><div class="actions"><button data-close>关闭</button></div></dialog>
 <dialog id="zoom-dialog"><h3 id="zoom-name"></h3><img id="zoom-image" class="zoom-image" alt="放大预览"><div class="actions"><button data-close>关闭</button></div></dialog>

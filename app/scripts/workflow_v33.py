@@ -9,7 +9,7 @@ from pathlib import Path
 import catalog_data
 import image_zip
 import workflow as legacy
-from scope_v32 import normalize as normalize_scope
+from scope_v32 import includes, normalize as normalize_scope
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v33 import Pipeline
@@ -22,6 +22,8 @@ from session_v33 import Sessions
 def context(sessions, args, order=None):
     if order is None and args.order:
         order = load_json(args.order)
+    if order is not None:
+        legacy.require_executable_order(sessions.workspace, args.order, order)
     operation = (order or {}).get("operation", "organize")
     default_action = "organize" if operation == "rename-only" else "package"
     action = "organize" if args.only_organize else args.action or (order or {}).get("action", default_action)
@@ -79,7 +81,7 @@ def require_draft_sku(sessions, state, args):
             "指定款号与当前草稿不同，请核对 --sku 或先确认草稿款号")
 
 
-def temporary_mapping(sessions, state, path, requested):
+def temporary_mapping(sessions, state, path, requested, *, colors=None):
     if not path:
         return None, None
     mapping_hash = image_zip.sha256(path)
@@ -95,20 +97,57 @@ def temporary_mapping(sessions, state, path, requested):
     if workbook:
         contested = any(product != canonical and product.casefold() == canonical.casefold()
                         for product in catalog['products'])
-        return image_zip.read_mapping(path, canonical, exact_product=contested), mapping_hash
+        return image_zip.read_mapping(path, canonical, exact_product=contested, colors=colors), mapping_hash
     return image_zip.read_mapping(path), mapping_hash
+
+
+def recent_task_records(directory, refresh, warnings):
+    candidates = []
+    for path in directory.glob("*/task.json"):
+        try:
+            candidates.append((path.stat().st_mtime, path))
+        except OSError as exc:
+            warnings.append({"task_id": path.parent.name, "error": "无法读取批次记录：" + str(exc)})
+    records = []
+    for _, path in sorted(candidates, reverse=True)[:20]:
+        task_id = path.parent.name
+        try:
+            record = load_json(path)
+            require(isinstance(record, dict) and record.get("task_id") == task_id
+                    and isinstance(record.get("status"), str), "任务日志与本批不符")
+            records.append(refresh(task_id, record))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            warnings.append({"task_id": task_id, "error": "无法读取批次记录：" + str(exc)})
+    return records
+
+
+def leading_command(argv):
+    """Read the explicit command after any leading global workspace option."""
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--workspace":
+            i += 2
+        elif arg.startswith("--workspace="):
+            i += 1
+        elif arg == "--":
+            return argv[i + 1] if i + 1 < len(argv) else None
+        else:
+            return arg
+    return None
 
 
 def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
     commands = {"open", "confirm-product", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve", "merge-preview", "merge-run", "suffix-preview", "suffix-run", "prep-status", "prep-undo", "slot-preview", "slot-run"}
-    # Old catalog/check/rename/package/page commands keep their exact semantics.
-    if len(sys.argv) > 1 and sys.argv[1] not in commands:
-        return legacy.main()
+    argv = sys.argv[1:]
+    # Only explicit legacy commands use the legacy parser and engine.
+    if leading_command(argv) in {"catalog", "page", "check", "rename", "package"}:
+        return legacy.main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=sorted(commands))
     parser.add_argument("--workspace", default=str(legacy.DEFAULT_WORKSPACE))
-    for flag in ("root", "source", "sheet", "session", "task", "order", "output", "output-root", "preview-id", "version", "mapping", "sku", "runtime"):
+    for flag in ("root", "source", "sheet", "session", "task", "order", "output", "output-root", "preview-id", "version", "mapping", "sku", "runtime", "record"):
         parser.add_argument("--" + flag)
     parser.add_argument("--sku-column", type=int, help="Zero-based column index")
     parser.add_argument("--asin-column", type=int, help="Zero-based child ASIN column index")
@@ -122,8 +161,9 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
     parser.add_argument("--folder", action="append", help="合并源目录，可重复")
     parser.add_argument("--suffix", default="-")
     parser.add_argument("--slot", action="append", help="只读输出槽位，例如 MAIN 或 PT03，可重复")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
+        require(args.record is None or args.command == "undo", "--record 仅用于 undo")
         sessions = session_type(args.workspace)
         pipeline, reports = pipeline_type(sessions), Reports(sessions)
         prep = Preparation(sessions, pipeline)
@@ -158,7 +198,11 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                 with sessions.lock, sessions.lock_session(args.session):
                     state = sessions.load(args.session)
                     require_draft_sku(sessions, state, args)
-                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku)
+                    colors = None
+                    if args.mapping and Path(args.mapping).suffix.lower() == '.xlsx':
+                        _, _, selected, _ = pipeline.exports.selection(state, args.color, args.slot)
+                        colors = {row['color'] for row in selected}
+                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku, colors=colors)
                     plan = pipeline.exports.prepare(args.session, args.action or "package", colors=args.color, slots=args.slot,
                         output_root=args.output_root, mapping_override=mapping, mapping_path=args.mapping,
                         expected_mapping_sha256=mapping_hash)
@@ -202,7 +246,12 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                         scope = {"mode": "colors", "colors": args.color}
                     elif args.all_colors:
                         scope = {"mode": "all", "colors": []}
-                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku)
+                    colors = None
+                    if action != 'organize' and args.mapping and Path(args.mapping).suffix.lower() == '.xlsx':
+                        selected_scope = normalize_scope(state['scope'] if scope is None else scope, state, nonempty=True)
+                        colors = {row['color'] for row in state['files']
+                                  if row['position'] is not None and includes(selected_scope, row['color'])}
+                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku, colors=colors)
                     plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
                         operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
                         expected_mapping_sha256=mapping_hash, scope=scope, approved_state=state if imported else None)
@@ -210,7 +259,22 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
         elif args.command == "retry":
             result = pipeline.retry_package(args.task, background=False)
         elif args.command == "undo":
-            result = pipeline.undo(args.task)
+            require(bool(args.task) != bool(args.record), "undo 需要 --task 或 --record，二选一")
+            if args.record:
+                record_path = Path(args.record).resolve()
+                record = load_json(record_path)
+                require(isinstance(record, dict), "不是受支持的改名记录")
+                if record.get("format") == "glassbox-organize-record" and record.get("format_version") == 3:
+                    job_id = record_path.parent.name
+                    expected = pipeline.task_path(job_id) / "organize-record.json"
+                    require(record_path == expected, "改名记录不属于当前工作区的整理批次")
+                    result = pipeline.undo(job_id)
+                else:
+                    require(record.get("format") == "glassbox-rename-record" and record.get("format_version") == 1,
+                            "不是受支持的改名记录")
+                    result = legacy.undo_rename_record(record_path)
+            else:
+                result = pipeline.undo(args.task)
         elif args.command == "export":
             require(args.output, "需要 --output")
             result = sessions.export(sessions.load(args.session))
@@ -220,10 +284,19 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
         elif args.command == "output-package":
             result = pipeline.pack_output(args.preview_id, background=False)
         else:
-            paths = sorted(pipeline.tasks.glob("*/task.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
-            result = {"catalog": sessions.catalog_public(), "settings": sessions.settings(), "recent_sessions": sessions.recent(),
-                      "recent_preparations": [prep.task(p.parent.name) for p in sorted(prep.tasks.glob("*/task.json"), key=lambda f:f.stat().st_mtime, reverse=True)[:20]],
-                      "recent_tasks": [pipeline.task(p.parent.name) if p.parent.name.startswith("v3-") else load_json(p) for p in paths]}
+            warnings = []
+            draft_warnings = []
+            recent_preparations = recent_task_records(prep.tasks, lambda task_id, _: prep.task(task_id), warnings)
+            recent_tasks = recent_task_records(
+                pipeline.tasks, lambda task_id, record: pipeline.task(task_id) if task_id.startswith("v3-")
+                else legacy.refresh_legacy_task(pipeline.tasks / task_id / "task.json", record), warnings
+            )
+            result = {"catalog": sessions.catalog_public(), "settings": sessions.settings(), "recent_sessions": sessions.recent(warnings=draft_warnings),
+                      "recent_preparations": recent_preparations, "recent_tasks": recent_tasks}
+            if warnings:
+                result["status_warnings"] = warnings
+            if draft_warnings:
+                result['recent_session_warnings'] = draft_warnings
             if args.session:
                 require(sessions.file(args.session).is_file(), "找不到这个任务，请重新选择目录")
                 result["session_batches"] = pipeline.session_batch_links(args.session)

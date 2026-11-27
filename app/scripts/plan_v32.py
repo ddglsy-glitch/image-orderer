@@ -7,6 +7,7 @@ from catalog_data import CATALOG_REQUIRED
 
 import archive_stage
 from catalog_data import color_spelling
+from image_validation import require_image
 import image_zip
 from image_zip import require, sha256, color_key
 from rename_files import durable_json, valid_name
@@ -102,6 +103,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(state['product'],'请输入款号或 seller SKU 后再输出')
             if hasattr(sessions, 'check_product'):
                 sessions.check_product(state)
+            for row in selected:
+                require_image(row['source_path'])
             colors=list(dict.fromkeys(r['color'] for r in selected))
             require(len({color_key(c) for c in colors}) == len(colors),
                     '所选颜色标准化后冲突，请先核对颜色，再生成图片或 ZIP')
@@ -145,6 +148,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             delivery=output/(state['product']+'_'+job_id);valid_name(delivery.name)
             require(not delivery.exists(),'本批输出目录已存在，请重新预览')
             plan.update(output_root=str(output),delivery_root=str(delivery))
+            if hasattr(pipeline, 'output_preview_revision'):
+                plan['output_preview_revision'] = pipeline.output_preview_revision
         durable_json(pipeline.previews/(plan['preview_id']+'.json'),plan)
         return plan
 

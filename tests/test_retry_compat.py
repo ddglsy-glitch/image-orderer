@@ -84,6 +84,8 @@ class RetryCompatibilityTests(unittest.TestCase):
         if slot_only:
             plan = self.previous_pipeline.exports.prepare(
                 sid, 'package', colors=[ALIAS], slots=['MAIN', 'PT02'], output_root=self.output)
+            plan.pop('zip_writer')
+            durable_json(self.previous_pipeline.previews / (plan['preview_id'] + '.json'), plan)
             failure_target = 'image_zip.write_archives'
         else:
             plan = self.previous_pipeline.prepare(sid, 'package', output_root=self.output)

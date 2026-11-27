@@ -1,10 +1,12 @@
 """3.3 dispatcher; ordinary organizing keeps the retained 3.2 transaction semantics."""
+from zipfile import BadZipFile
+
 from image_zip import load_json, require
 from rename_files import durable_json
 from pipeline_v3 import batch_is_running, process_alive
 from pipeline_v32 import Pipeline as BasePipeline
-from export_v33 import SlotExport
-from task_journal import compare_and_write
+from export_v33 import SLOT_WORKER, SlotExport
+from task_journal import compare_and_write, worker_active
 
 
 class Pipeline(BasePipeline):
@@ -18,6 +20,9 @@ class Pipeline(BasePipeline):
 
     def task(self, job_id):
         path = self.task_path(job_id) / 'task.json'
+        recovered = self.organize_startup.reconcile(path, durable_json)
+        if recovered is not None:
+            return recovered
         recovered = self.exports.reconcile_startup(path)
         if recovered is not None:
             return recovered
@@ -26,10 +31,27 @@ class Pipeline(BasePipeline):
             if task.get('stage') == 'reviewed-packaging' or task.get('pack_preview_id'):
                 return super().task(job_id)
             if task.get('operation') == 'export-only':
-                if batch_is_running(task) and not process_alive(task.get('worker_pid')):
-                    failed = dict(task, status='package-failed', error='上次输出中断，可以按原范围重试；原图未改动')
-                    return compare_and_write(path, task, failed, durable_json)[1]
-                return task
+                running = batch_is_running(task)
+                if not running and task.get('status') != 'package-failed':
+                    return task
+                active = (worker_active(path, SLOT_WORKER) if task.get('slot_worker_claim')
+                          else running and process_alive(task.get('worker_pid')))
+                if active:
+                    return task
+                error = '上次输出未保存完成状态，可以按原范围重试；已发布成品会核验后沿用'
+                try:
+                    complete = self.exports.recover_published(path, task)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, BadZipFile) as exc:
+                    complete = None
+                    error = '已有成品无法核验，文件已保留：' + str(exc)
+                if complete is not None:
+                    return complete
+                if not running:
+                    return task
+                failed = dict(task, status='package-failed', error=error)
+                # A retry must first record a new attempt, so the journal CAS
+                # can resolve concurrent reads without acquiring a worker lease.
+                return compare_and_write(path, task, failed, durable_json)[1]
         return super().task(job_id)
 
     def start(self, preview_id, *, background=True):

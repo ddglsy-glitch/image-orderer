@@ -5,12 +5,13 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from shutil import which
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
 from PIL import Image
@@ -33,6 +34,7 @@ class ReportMappingTests(unittest.TestCase):
     def setUp(self):
         temporary = self.enterContext(TemporaryDirectory(prefix='image-orderer-report-mapping-'))
         self.base = Path(temporary)
+        self.enterContext(patch.dict(os.environ, {'IMAGE_ORDERER_TEST_STATE_ROOT': str(self.base / 'locks')}))
         self.workspace = self.base / 'workspace'
         self.root = self.base / 'ME123'
         self.output = self.base / 'output'
@@ -100,6 +102,33 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
                 self.assertEqual(legacy_issues[0]['source_row'], 6)
                 self.assertEqual(report.read_bytes(), original)
 
+    def test_quoted_header_delimiters_do_not_override_report_format(self):
+        original = self.report_preview('valid', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', original['preview_id'])
+        formats = (
+            ('report.csv', ',', 'Notes\tInternal'),
+            ('comma.txt', ',', 'Notes "Internal"\tCategory\nLevel'),
+            ('report.tsv', '\t', 'Notes, Internal'),
+            ('tab.txt', '\t', 'Notes, Internal'),
+        )
+        for index, (name, delimiter, note) in enumerate(formats, start=2):
+            with self.subTest(name=name):
+                source = self.base / name
+                asin = f'B{index:09d}'
+                with source.open('w', encoding='utf8', newline='') as stream:
+                    writer = csv.writer(stream, delimiter=delimiter, quoting=csv.QUOTE_ALL)
+                    writer.writerows([(), ('SKU', 'ASIN', note), ('ME123-Red-S', asin, '')])
+
+                preview = self.command('report-preview', '--source', source)
+                self.assertFalse(preview['needs_columns'])
+                self.assertEqual(preview['headers'], ['SKU', 'ASIN', note])
+                self.assertEqual(preview['usable_mappings'], 1)
+                imported = self.command('catalog', '--incremental', '--source', source)
+                self.assertEqual(imported['selection'], {'sheet': None, 'sku_column': 0, 'asin_column': 1})
+                catalog, _ = catalog_data.current_catalog(self.workspace)
+                self.assertEqual(catalog['products']['ME123']['colors'], {'Red': [asin]})
+                self.assertEqual(catalog['records'][0]['source_row'], 4 if '\n' in note else 3)
+
     def test_selected_excel_keeps_original_sheet_row_numbers_after_header_selection(self):
         report = self.base / 'selected.xlsx'
         book = Workbook()
@@ -121,6 +150,248 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         self.assertEqual([row['source_row'] for row in active['records']], [4, 6, 7])
         self.assertEqual(active['issues'][0]['source_row'], 6)
         self.assertEqual(active['source']['selection'], {'sheet': 'Report', 'sku_column': 1, 'asin_column': 0})
+
+    def test_blank_and_header_only_excel_sheets_expose_other_worksheet_choices(self):
+        source = self.base / 'multisheet.xlsx'
+        book = Workbook()
+        book.active.title = 'Blank'
+        book.create_sheet('Header Only').append(('SKU', 'ASIN'))
+        report = book.create_sheet('Report')
+        report.append(('SKU', 'ASIN'))
+        report.append(('ME123-Red-S', 'B000000001'))
+        book.save(source)
+
+        for chosen, args in (('Blank', ()), ('Header Only', ('--sheet', 'Header Only'))):
+            with self.subTest(sheet=chosen):
+                preview = self.command('report-preview', '--source', source, *args)
+                self.assertEqual(preview['sheet'], chosen)
+                self.assertEqual(preview['sheets'], ['Blank', 'Header Only', 'Report'])
+                self.assertTrue(preview['needs_columns'])
+                self.assertTrue(preview['empty_sheet'])
+                self.assertIn('没有数据行', preview['message'])
+                self.assertNotIn('preview_id', preview)
+        invalid = self.command('report-preview', '--source', source, '--sheet', 'Missing', expect=2)
+        self.assertIn('工作表不存在', invalid['error'])
+        valid = self.command('report-preview', '--source', source, '--sheet', 'Report')
+        self.assertEqual(valid['usable_mappings'], 1)
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+
+    def test_invalid_excel_rows_keep_sheet_and_column_choices_without_arming_apply(self):
+        source = self.base / 'reviewable-invalid.xlsx'
+        book = Workbook()
+        book.active.title = 'Wrong Data'
+        book.active.append(('SKU', 'ASIN', 'Notes'))
+        book.active.append(('not a seller SKU', 'not an ASIN', 'wrong dataset'))
+        notes = book.create_sheet('Notes Only')
+        notes.append(('SKU', 'ASIN', 'Notes'))
+        notes.append(('', '', 'just a note'))
+        corrected = book.create_sheet('Report')
+        corrected.append(('SKU', 'ASIN'))
+        corrected.append(('ME123-Red-S', 'B000000001'))
+        book.save(source)
+
+        for args, chosen, reason in (((), 'Wrong Data', '未识别到款号与颜色'),
+                                     (('--sheet', 'Notes Only'), 'Notes Only', '报告没有数据行')):
+            with self.subTest(sheet=chosen):
+                result = self.command('report-preview', '--source', source, *args)
+                self.assertEqual(result['sheets'], ['Wrong Data', 'Notes Only', 'Report'])
+                self.assertEqual(result['sheet'], chosen)
+                self.assertEqual(result['headers'], ['SKU', 'ASIN', 'Notes'])
+                self.assertEqual((result['sku_column'], result['asin_column']), (0, 1))
+                self.assertTrue(result['needs_columns'])
+                self.assertIn(reason, result['message'])
+                self.assertNotIn('preview_id', result)
+        valid = self.command('report-preview', '--source', source, '--sheet', 'Report')
+        self.assertEqual(valid['usable_mappings'], 1)
+        self.assertEqual(self.command('report-apply', '--preview-id', valid['preview_id'])['sheet'], 'Report')
+
+    def test_switch_apply_requires_the_explicit_preview_version(self):
+        valid = self.report_preview('previous', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        session = self.open_session('Red')
+        draft = Sessions(self.workspace).file(session)
+        before = draft.read_bytes()
+        replacement = self.report_preview('replacement', [('ME123-Red-S', 'B000000002')])
+        self.command('report-apply', '--preview-id', replacement['preview_id'])
+
+        preview = self.command('switch-preview', '--session', session)
+        self.assertEqual(preview['version'], replacement['version'])
+        args = ('--session', session, '--revision', preview['revision'])
+        failed = self.command('switch-apply', *args, expect=2)
+        self.assertIn('必须指定预览返回的数据版本', failed['error'])
+        self.assertEqual(draft.read_bytes(), before)
+        result = self.command('switch-apply', *args, '--version', preview['version'])
+        self.assertEqual(result['catalog_version'], replacement['version'])
+
+    def test_damaged_xlsx_yields_structured_errors_in_reports_and_temporary_mappings(self):
+        valid = self.report_preview('previous', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        before = pointer.read_bytes()
+        session = self.open_session('Red')
+        empty_zip = self.base / 'truncated.xlsx'
+        empty_zip.write_bytes(b'PK\x03\x04not a complete zip')
+        source = self.base / 'valid.xlsx'
+        book = Workbook()
+        book.active.append(('SKU', 'ASIN'))
+        book.active.append(('ME123-Red-S', 'B000000001'))
+        book.save(source)
+        bad_sheet = self.base / 'broken-sheet.xlsx'
+        with ZipFile(source) as original, ZipFile(bad_sheet, 'w', ZIP_DEFLATED) as damaged:
+            for member in original.namelist():
+                content = original.read(member)
+                if member == 'xl/worksheets/sheet1.xml':
+                    content = content.replace(b'</sheetData>', b'<broken>')
+                damaged.writestr(member, content)
+
+        routes = [('report-preview', '--source'), ('catalog', '--source'),
+                  ('preview', '--mapping', '--session', session, '--output-root', self.output),
+                  ('slot-preview', '--mapping', '--session', session, '--output-root', self.output)]
+        for workbook in (empty_zip, bad_sheet):
+            for route, file_flag, *args in routes:
+                with self.subTest(workbook=workbook.name, route=route):
+                    result = self.command(route, file_flag, workbook, *args, expect=2)
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertIn(f'无法读取 XLSX 文件「{workbook.name}」', result['error'])
+                    self.assertIn('重新另存', result['error'])
+        self.assertEqual(pointer.read_bytes(), before)
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_invalid_incremental_does_not_replace_the_active_mapping(self):
+        valid = self.report_preview('valid', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        before = pointer.read_bytes()
+
+        source = self.base / 'invalid.tsv'
+        source.write_text('SKU\tASIN\nME123-Red-S\t\n', encoding='utf8')
+        failed = self.command('catalog', '--incremental', '--source', source, expect=2)
+        self.assertIn('原有效报告保留', failed['error'])
+        self.assertEqual(pointer.read_bytes(), before)
+        self.assertEqual(self.command('status')['catalog']['products']['ME123']['colors'], {'Red': ['B000000001']})
+
+    def test_incremental_needs_a_usable_incoming_color_to_activate(self):
+        valid = self.report_preview('valid', [
+            ('ME123-Red-S', 'B000000001'), ('ME123-Blue-S', 'B000000002'),
+            ('ME123-Green-S', 'B000000003'), ('ME456-Red-S', 'B000000004'),
+        ])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        snapshots = self.workspace / 'catalogs'
+        before = pointer.read_bytes()
+        saved = {file: file.read_bytes() for file in snapshots.rglob('*') if file.is_file()}
+        versions = set(snapshots.iterdir())
+        source = self.base / 'conflicting-increment.tsv'
+
+        for rows in (
+            [('ME123-Red-S', 'B000000005'), ('ME123-Blue-S', 'B000000005')],
+            [('ME123-Red-S', 'B000000002')],
+        ):
+            with self.subTest(rows=rows):
+                with source.open('w', encoding='utf8', newline='') as stream:
+                    csv.writer(stream, delimiter='\t').writerows([('SKU', 'ASIN'), *rows])
+                failed = self.command('catalog', '--incremental', '--source', source, expect=2)
+                self.assertIn('增量报告没有可用的款号颜色映射', failed['error'])
+                self.assertEqual(pointer.read_bytes(), before)
+                self.assertEqual(set(snapshots.iterdir()), versions)
+                self.assertEqual({file: file.read_bytes() for file in snapshots.rglob('*') if file.is_file()}, saved)
+        catalog, _ = catalog_data.current_catalog(self.workspace)
+        self.assertEqual(catalog['products']['ME123']['colors'],
+                         {'Red': ['B000000001'], 'Blue': ['B000000002'], 'Green': ['B000000003']})
+
+    def test_incremental_allows_partly_valid_incoming_canonical_colors(self):
+        valid = self.report_preview('valid', [
+            ('ME123-Red-S', 'B000000001'), ('ME123-Blue-S', 'B000000002'),
+            ('ME123-Green-S', 'B000000003'), ('ME456-Red-S', 'B000000004'),
+        ])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        source = self.base / 'partly-valid-increment.tsv'
+        with source.open('w', encoding='utf8', newline='') as stream:
+            csv.writer(stream, delimiter='\t').writerows([
+                ('SKU', 'ASIN'), ('ME123-Red-S', 'B000000005'), ('ME123-Blue-S', 'B000000005'),
+                ('ME123-green-M', 'B000000006'),
+            ])
+
+        imported = self.command('catalog', '--incremental', '--source', source)
+        catalog, _ = catalog_data.current_catalog(self.workspace)
+        self.assertEqual(catalog['version'], imported['version'])
+        self.assertTrue(catalog['products']['ME123']['blocked'])
+        self.assertEqual(catalog['products']['ME123']['colors']['Green'], ['B000000003', 'B000000006'])
+        self.assertEqual(catalog['products']['ME456']['colors'], {'Red': ['B000000004']})
+
+    def test_incremental_chooses_exact_columns_instead_of_combining_aliases_by_row(self):
+        valid = self.report_preview('valid', [('ME123-Red-S', 'B000000001'), ('ME123-Blue-S', 'B000000002')])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        before = pointer.read_bytes()
+        source = self.base / 'aliases.tsv'
+        source.write_text('seller-sku\tSKU\tasin1\tASIN\tparent-ASIN\n'
+                          'ME123-Red-S\tME123-Blue-S\tB000000003\tB000000005\tB000000008\n'
+                          '\tME123-Green-S\t\tB000000004\tB000000008\n', encoding='utf8')
+        args = ('catalog', '--incremental', '--source', source)
+        for flags, message in (((), '--sku-column'), (('--sku-column', 1), '--asin-column'),
+                               (('--sku-column', 1, '--asin-column', 4), '不能选择父 ASIN')):
+            with self.subTest(flags=flags):
+                refused = self.command(*args, *flags, expect=2)
+                self.assertIn(message, refused['error'])
+                self.assertEqual(pointer.read_bytes(), before)
+
+        result = self.command(*args, '--sku-column', 0, '--asin-column', 2)
+        catalog, _ = catalog_data.current_catalog(self.workspace)
+        self.assertEqual(catalog['source']['selection'], {'sheet': None, 'sku_column': 0, 'asin_column': 2})
+        self.assertEqual(catalog['products']['ME123']['colors'], {'Red': ['B000000003'], 'Blue': ['B000000002']})
+        pointer.write_bytes(before)
+        alternate = self.command(*args, '--sku-column', 1, '--asin-column', 3)
+        self.assertNotEqual(alternate['version'], result['version'])
+        catalog, _ = catalog_data.current_catalog(self.workspace)
+        self.assertEqual(catalog['products']['ME123']['colors'],
+                         {'Red': ['B000000001'], 'Blue': ['B000000005'], 'Green': ['B000000004']})
+
+    def test_incremental_excel_accepts_a_named_sheet_and_shared_header_aliases(self):
+        valid = self.report_preview('valid', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        source = self.base / 'sheets.xlsx'
+        book = Workbook()
+        book.active.title = 'Other'
+        book.active.append(('SKU', 'ASIN'))
+        book.active.append(('ME123-Red-S', 'B000000008'))
+        report = book.create_sheet('Changes')
+        report.append(('子体ASIN', '卖家编码'))
+        report.append(('B000000009', 'ME123-Red-S'))
+        book.save(source)
+        args = ('catalog', '--incremental', '--source', source)
+        self.assertIn('工作表不存在', self.command(*args, '--sheet', 'Missing', expect=2)['error'])
+        result = self.command(*args, '--sheet', 'Changes')
+        self.assertEqual(result['selection'], {'sheet': 'Changes', 'sku_column': 1, 'asin_column': 0})
+        catalog, _ = catalog_data.current_catalog(self.workspace)
+        self.assertEqual(catalog['products']['ME123']['colors'], {'Red': ['B000000009']})
+
+    def test_incremental_retains_valid_old_rows_and_reports_invalid_changes(self):
+        valid = self.report_preview('valid', [('ME123-Red-S', 'B000000001'), ('ME123-Blue-S', 'B000000002')])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        source = self.base / 'mixed.tsv'
+        source.write_text('SKU\tASIN\nME123-Red-S\tB000000003\nME123-Red-S\t\n'
+                          'ME123-Red-M\tinvalid\nME123-Blue-S\tB000000004\n', encoding='utf8')
+        imported = self.command('catalog', '--incremental', '--source', source)
+        self.assertEqual(imported['changes'], {'added': 0, 'removed': 0, 'changed': 1})
+        self.assertGreater(imported['issues'], 0)
+        catalog, _ = catalog_data.current_catalog(self.workspace)
+        self.assertEqual(catalog['products']['ME123']['colors'], {'Red': ['B000000001'], 'Blue': ['B000000004']})
+        self.assertFalse(catalog['products']['ME123']['blocked'])
+        self.assertIn('ME123-Red-M', [issue['seller_sku'] for issue in catalog['issues']])
+
+    def test_catalog_rejects_an_index_without_safe_mappings_before_activation(self):
+        valid = self.report_preview('valid', [('ME123-Red-S', 'B000000001'), ('ME123-Blue-S', 'B000000002')])
+        self.command('report-apply', '--preview-id', valid['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        before = pointer.read_bytes()
+        source = self.base / 'conflict.tsv'
+        source.write_text('SKU\tASIN\nME123-Red-S\tB000000001\nME123-Blue-S\tB000000001\n', encoding='utf8')
+        for flags in ((), ('--incremental',)):
+            with self.subTest(flags=flags):
+                failed = self.command('catalog', '--source', source, *flags, expect=2)
+                self.assertIn('没有可用的款号颜色映射', failed['error'])
+                self.assertEqual(pointer.read_bytes(), before)
 
     def test_report_with_no_safe_color_retains_original_active_catalog(self):
         valid = self.report_preview('valid', [('ME123-Red-S', 'B000000001')])
@@ -154,6 +425,88 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         green = self.command('slot-preview', '--session', session, '--color', 'Green',
                              '--slot', 'MAIN', '--output-root', self.output)
         self.assertEqual([entry['asin'] for entry in green['entries']], ['B000000003'])
+
+    def test_conflicted_seller_sku_cannot_resolve_to_another_product_by_casefold(self):
+        report = self.report_preview('conflicted-sku-case', [
+            ('ME42-Red-M', 'B000000001'), ('ME42-Red-M', 'B000000002'),
+            ('me42-Red-M', 'B000000003'), ('ME43-Red-M', 'B000000004'),
+        ])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        session = self.open_session('Red')
+        draft = Sessions(self.workspace).file(session)
+        before = draft.read_bytes()
+
+        for sku in ('ME42-Red-M', 'Me42-Red-M'):
+            with self.subTest(sku=sku):
+                rejected = self.command('confirm-product', '--session', session, '--sku', sku, expect=2)
+                self.assertIn('冲突', rejected['error'])
+                self.assertEqual(draft.read_bytes(), before)
+
+        confirmed = self.command('confirm-product', '--session', session, '--sku', 'me42-Red-M')
+        self.assertEqual(confirmed['product'], 'me42')
+        plan = self.command('slot-preview', '--session', session, '--slot', 'MAIN', '--output-root', self.output)
+        self.assertEqual([entry['asin'] for entry in plan['entries']], ['B000000003'])
+        other = self.command('confirm-product', '--session', session, '--sku', 'me43-RED-m')
+        self.assertEqual(other['product'], 'ME43')
+
+    @unittest.skipUnless(which('node'), 'requires Node for the standalone page script')
+    def test_legacy_page_rejects_conflicted_seller_sku_and_ambiguous_fallback(self):
+        report = self.report_preview('legacy-page-conflicts', [
+            ('ME42-Red-M', 'B000000001'), ('ME42-Red-M', 'B000000002'),
+            ('me42-Red-M', 'B000000003'), ('ME43-Red-M', 'B000000004'),
+            ('ME44-Straße-M', 'B000000005'), ('ME44-Straße-M', 'B000000006'),
+            ('me44-STRASSE-M', 'B000000007'),
+        ])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        page = self.base / 'legacy page.html'
+        self.command('page', '--output', page)
+        script = '''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const textContent = html.split('<script type="application/json" id="catalog-data">')[1].split('</script>')[0];
+const app = html.split('<script id="order-app">')[1].split('function applyProduct')[0];
+const resolve = vm.runInNewContext(app + 'resolve', {
+    document: {getElementById(id) { return id === 'catalog-data' ? {textContent} : null; }}
+});
+assert.equal(resolve('ME42-Red-M'), null);
+assert.equal(resolve('Me42-Red-M'), null);
+assert.equal(resolve('me42-Red-M'), 'me42');
+assert.equal(resolve('me43-RED-m'), 'ME43');
+assert.equal(resolve('ME42'), 'ME42');
+assert.equal(resolve('ME44-STRASSE-m'), null);
+assert.equal(resolve('me44-STRASSE-M'), 'me44');
+'''
+        result = subprocess.run([which('node'), '-e', script, str(page)], capture_output=True,
+                                text=True, encoding='utf-8', timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_full_catalog_reactivation_reports_diff_against_the_active_version(self):
+        first, second = self.base / 'original.tsv', self.base / 'updated.tsv'
+        for path, rows in (
+            (first, [('ME123-Red-S', 'B000000001'), ('ME123-Green-S', 'B000000002')]),
+            (second, [('ME123-Red-S', 'B000000003'), ('ME123-Blue-S', 'B000000004'),
+                      ('ME123-Pink-S', 'B000000005')]),
+        ):
+            with path.open('w', encoding='utf8', newline='') as stream:
+                csv.writer(stream, delimiter='\t').writerows([('SKU', 'ASIN'), *rows])
+
+        initial = self.command('catalog', '--source', first)
+        self.assertEqual(initial['changes'], {'added': 2, 'removed': 0, 'changed': 0})
+        snapshot = Path(initial['output'])
+        immutable = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in snapshot.iterdir()}
+        switched = self.command('catalog', '--source', second)
+        self.assertEqual(switched['changes'], {'added': 2, 'removed': 1, 'changed': 1})
+
+        restored = self.command('catalog', '--source', first)
+        self.assertEqual(restored['version'], initial['version'])
+        self.assertEqual(restored['changes'], {'added': 1, 'removed': 2, 'changed': 1})
+        self.assertEqual(catalog_data.current_catalog(self.workspace)[0]['version'], initial['version'])
+        repeated = self.command('catalog', '--source', first)
+        self.assertEqual(repeated['changes'], {'added': 0, 'removed': 0, 'changed': 0})
+        self.assertEqual({path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in snapshot.iterdir()},
+                         immutable)
 
     def test_manual_mapping_checks_duplicates_against_unmatched_colors(self):
         report = self.report_preview('valid', [('ME123-Red-S', 'B000000001')])

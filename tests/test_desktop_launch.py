@@ -1,0 +1,296 @@
+"""Validate dependency errors and local backend identity without opening a desktop window."""
+
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+SCRIPTS = Path(__file__).resolve().parents[1] / 'app' / 'scripts'
+sys.path.insert(0, str(SCRIPTS))
+
+from image_zip import InputError
+from launch_support import OutdatedService, ensure_service, read_runtime, service_request, source_fingerprint
+from launch_v34 import launch
+from local_app_v34 import LocalServer, VERSION
+
+
+class DesktopLaunchTests(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory(prefix='image-orderer-launch-'))
+        self.base = Path(temp).resolve()
+        self.enterContext(patch.dict(os.environ, {'IMAGE_ORDERER_TEST_STATE_ROOT': str(self.base / 'locks')}))
+        self.workspace = self.base / 'workspace'
+        self.runtime_directory = self.base / 'runtime'
+        self.runtime_directory.mkdir()
+        self.runtime = self.runtime_directory / 'server.json'
+
+    def existing_backend(self):
+        server = LocalServer(self.workspace)
+        info = {'port': server.server_port, 'token': server.token, 'pid': os.getpid(),
+                'workspace': str(self.workspace), 'version': VERSION}
+        self.runtime.write_text(json.dumps(info), encoding='utf-8')
+
+        def serve():
+            try:
+                server.serve_forever(poll_interval=.01)
+            finally:
+                server.server_close()
+                self.runtime.unlink(missing_ok=True)
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+
+        def close_backend():
+            if worker.is_alive():
+                server.shutdown()
+                worker.join(timeout=5)
+
+        self.addCleanup(close_backend)
+        return server, info
+
+    def test_missing_dependency_produces_an_install_message_before_startup(self):
+        result = subprocess.run([
+            sys.executable, '-B', '-S', '-X', 'utf8', str(SCRIPTS / 'launch_v34.py'),
+            '--no-browser', '--workspace', str(self.workspace), '--runtime', str(self.runtime_directory),
+        ], capture_output=True, encoding='utf-8', check=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('PIL.Image', result.stderr)
+        self.assertIn('安装图序.cmd', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertFalse(self.workspace.exists())
+        self.assertFalse(self.runtime.exists())
+
+    def test_fingerprint_uses_source_and_ignores_workspace_data(self):
+        project = self.base / 'project'
+        scripts = project / 'app' / 'scripts'
+        assets = project / 'app' / 'assets'
+        scripts.mkdir(parents=True)
+        assets.mkdir()
+        (project / 'requirements.txt').write_text('requirement\n', encoding='utf-8')
+        (scripts / 'server.py').write_text('original\n', encoding='utf-8')
+        (assets / 'window.html').write_text('old\n', encoding='utf-8')
+        before = source_fingerprint(project)
+        (project / 'business-data.tsv').write_text('irrelevant\n', encoding='utf-8')
+        self.assertEqual(source_fingerprint(project), before)
+        (assets / 'window.html').write_text('new\n', encoding='utf-8')
+        self.assertNotEqual(source_fingerprint(project), before)
+
+    def test_same_version_backend_with_changed_or_missing_fingerprint_is_not_reused(self):
+        server, info = self.existing_backend()
+        loaded = server.source_fingerprint
+        with patch('launch_support.subprocess.Popen') as spawn:
+            self.assertEqual(ensure_service(self.workspace, self.runtime_directory, VERSION), info)
+            for current in ('f' * 64, None):
+                with self.subTest(fingerprint=current):
+                    # Change what the launcher sees while the backend keeps the value it started with.
+                    if current is None:
+                        server.source_fingerprint = None  # Legacy health did not report the fingerprint.
+                    with patch('launch_support.source_fingerprint', return_value=current or loaded):
+                        with self.assertRaisesRegex(OutdatedService, '旧窗口.*退出'):
+                            ensure_service(self.workspace, self.runtime_directory, VERSION)
+                    self.assertTrue(self.runtime.exists())
+            spawn.assert_not_called()
+
+    def test_explicit_replacement_respects_busy_backend_and_only_spawns_after_exit(self):
+        server, info = self.existing_backend()
+        server.source_fingerprint = '0' * 64
+        with patch('launch_support.subprocess.Popen', side_effect=OSError('synthetic new launch')) as spawn:
+            server.sessions.busy.add('synthetic job')
+            with self.assertRaisesRegex(InputError, '任务正在运行'):
+                ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=info)
+            self.assertTrue(self.runtime.exists())
+            spawn.assert_not_called()
+            server.sessions.busy.clear()
+
+            def review_accepted_after_health_check(info, method, endpoint):
+                if method == 'POST':
+                    server.pipeline.reviewed_pack_jobs.add('synthetic review')
+                return service_request(info, method, endpoint)
+
+            with patch('launch_support.service_request', side_effect=review_accepted_after_health_check):
+                with self.assertRaisesRegex(InputError, '任务正在运行'):
+                    ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=info)
+            self.assertTrue(self.runtime.exists())
+            spawn.assert_not_called()
+            server.pipeline.reviewed_pack_jobs.clear()
+
+            with self.assertRaisesRegex(OSError, 'synthetic new launch'):
+                ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=info)
+            self.assertFalse(self.runtime.exists())
+            self.assertIsNone(read_runtime(self.runtime, self.workspace))
+            spawn.assert_called_once()
+
+    def test_legacy_backend_is_never_asked_to_exit_even_with_confirmation(self):
+        server, info = self.existing_backend()
+        server.source_fingerprint = None
+        server.shutdown_protocol = None
+        old_job = server.pipeline.tasks / ('v3-' + '0' * 24) / 'task.json'
+        old_job.parent.mkdir()
+        old_job.write_text(json.dumps({'status': 'running', 'stage': 'reviewed-packaging',
+                                      'worker_pid': info['pid']}), encoding='utf-8')
+        with (patch('launch_support.stop_verified_service') as stop,
+              patch('launch_support.subprocess.Popen') as spawn):
+            with self.assertRaisesRegex(OutdatedService, '检查后打包全部完成') as failure:
+                ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=info)
+            self.assertFalse(failure.exception.can_exit)
+            self.assertTrue(self.runtime.exists())
+            self.assertEqual(json.loads(old_job.read_text(encoding='utf-8'))['status'], 'running')
+            stop.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_confirmation_does_not_authorize_stopping_a_different_backend(self):
+        server, old = self.existing_backend()
+        server.source_fingerprint = '0' * 64
+        server.token = 'f' * 64
+        self.runtime.write_text(json.dumps({**old, 'token': server.token}), encoding='utf-8')
+        with (patch('launch_support.stop_verified_service') as stop,
+              patch('launch_support.subprocess.Popen') as spawn):
+            with self.assertRaises(OutdatedService):
+                ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=old)
+            stop.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_unverified_registered_backend_is_not_stopped_or_replaced(self):
+        _, info = self.existing_backend()
+        self.runtime.write_text(json.dumps({**info, 'token': 'f' * 64}), encoding='utf-8')
+        with (patch('launch_support.stop_verified_service') as stop,
+              patch('launch_support.subprocess.Popen') as spawn):
+            with self.assertRaisesRegex(InputError, '无法核对.*后台身份'):
+                ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=info)
+            stop.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_invalid_registrations_are_not_treated_as_no_backend(self):
+        _, info = self.existing_backend()
+        for content, message in (
+            (b'{invalid json', '登记文件内容损坏'),
+            (b'\xff', '登记文件内容损坏'),
+            (b'{}', '登记文件内容无效'),
+            (json.dumps({**info, 'workspace': str(self.base / 'other')}).encode('utf-8'), '属于另一工作区'),
+        ):
+            with self.subTest(message=message):
+                self.runtime.write_bytes(content)
+                with (patch('launch_support.service_request') as request,
+                      patch('launch_support.subprocess.Popen') as spawn):
+                    with self.assertRaisesRegex(InputError, message):
+                        ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=info)
+                    request.assert_not_called()
+                    spawn.assert_not_called()
+                self.assertEqual(self.runtime.read_bytes(), content)
+
+    def test_unreadable_registration_blocks_startup_and_exit(self):
+        _, info = self.existing_backend()
+        original_read = Path.read_text
+
+        def read(path, *args, **kwargs):
+            if path == self.runtime:
+                raise PermissionError('synthetic file sharing failure')
+            return original_read(path, *args, **kwargs)
+
+        with (patch.object(Path, 'read_text', read),
+              patch('launch_support.service_request') as request,
+              patch('launch_support.subprocess.Popen') as spawn):
+            with self.assertRaisesRegex(InputError, '无法读取图序后台登记文件'):
+                ensure_service(self.workspace, self.runtime_directory, VERSION, replace_outdated=info)
+            request.assert_not_called()
+            spawn.assert_not_called()
+        self.assertEqual(read_runtime(self.runtime, self.workspace)[0], info)
+
+    def test_host_build_failure_leaves_any_existing_backend_running(self):
+        server, info = self.existing_backend()
+        server.source_fingerprint = '0' * 64
+        build = Mock(side_effect=RuntimeError('synthetic WebView2 build failure'))
+        with (patch('launch_v34.runpy.run_path', return_value={'build': build}),
+              patch('launch_v34.ensure_service') as ensure,
+              patch('launch_v34.subprocess.Popen') as spawn):
+            with self.assertRaisesRegex(RuntimeError, 'WebView2 build failure'):
+                launch(self.workspace, self.runtime_directory, replace_outdated=info)
+            build.assert_called_once()
+            ensure.assert_not_called()
+            spawn.assert_not_called()
+        self.assertEqual(read_runtime(self.runtime, self.workspace)[0], info)
+
+    def test_legacy_reopen_only_opens_the_verified_window(self):
+        server, info = self.existing_backend()
+        server.source_fingerprint = None
+        server.shutdown_protocol = None
+        host = self.base / 'ImageOrderer.exe'
+        with (patch('launch_v34.runpy.run_path', return_value={'build': lambda: host}),
+              patch('launch_v34.ensure_service') as ensure,
+              patch('launch_v34.subprocess.Popen') as spawn):
+            self.assertEqual(launch(self.workspace, self.runtime_directory, reopen_outdated=info), info)
+            ensure.assert_not_called()
+            self.assertEqual(spawn.call_args.args[0][0], str(host))
+            self.assertTrue(spawn.call_args.args[0][1].startswith(f'http://127.0.0.1:{info["port"]}/'))
+        self.assertTrue(self.runtime.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows executable sharing modes')
+    def test_open_legacy_host_cannot_block_outdated_prompt_or_a_side_by_side_rebuild(self):
+        server, info = self.existing_backend()
+        server.source_fingerprint = '0' * 64
+        server.shutdown_protocol = 'guarded-tasks-v1'
+        builder_path = SCRIPTS.parents[1] / 'host/build.py'
+        builder = runpy.run_path(str(builder_path))
+        build, parts = builder['build'], builder['PARTS']
+        source = self.base / 'ImageOrderer.cs'
+        source.write_bytes(b'version one')
+        manifest = self.base / 'sdk.json'
+        sdk = self.runtime_directory / 'sdk'
+        sdk.mkdir()
+        package = sdk / 'microsoft.web.webview2.synthetic.nupkg'
+        artifacts = {}
+        with ZipFile(package, 'w') as archive:
+            for name, member in parts.items():
+                data = name.encode('ascii')
+                archive.writestr(member, data)
+                artifacts[name] = builder['hashlib'].sha256(data).hexdigest()
+        manifest.write_text(json.dumps({'version': 'synthetic', 'sha256': builder['digest'](package),
+                                        'runtime_artifacts': artifacts}), encoding='utf-8')
+        build.__globals__.update(HERE=self.base, RUNTIME=self.runtime_directory, SDK_MANIFEST=manifest)
+
+        legacy = self.runtime_directory / 'host' / 'ImageOrderer.exe'
+        legacy.parent.mkdir()
+        legacy.write_bytes(b'installed legacy binary')
+        replacement = self.base / 'replacement'
+        replacement.write_bytes(b'cannot move on Windows')
+
+        def synthetic_compile(command, *, cwd, **kwargs):
+            (cwd / 'ImageOrderer.exe').write_bytes(Path(command[-1]).read_bytes())
+            return subprocess.CompletedProcess(command, 0)
+
+        with (legacy.open('rb') as old_binary,
+              patch('launch_v34.runpy.run_path', return_value={'build': build}),
+              patch('launch_v34.subprocess.Popen') as spawn,
+              patch('subprocess.run', side_effect=synthetic_compile) as compile_host):
+            with self.assertRaises(PermissionError):
+                os.replace(replacement, legacy)
+            with self.assertRaises(OutdatedService) as outdated:
+                launch(self.workspace, self.runtime_directory)
+            self.assertFalse(outdated.exception.can_exit)
+            spawn.assert_not_called()
+            self.assertEqual(launch(self.workspace, self.runtime_directory, reopen_outdated=info), info)
+            first = Path(spawn.call_args.args[0][0])
+            self.assertEqual(first.read_bytes(), b'version one')
+            self.assertEqual(old_binary.read(), b'installed legacy binary')
+            compile_host.assert_called_once()
+
+            with first.open('rb') as running_binary:
+                source.write_bytes(b'version two')
+                second = build()
+                self.assertNotEqual(second.parent, first.parent)
+                self.assertEqual(second.read_bytes(), b'version two')
+                self.assertEqual(running_binary.read(), b'version one')
+                self.assertEqual(build(), second)
+            self.assertEqual(compile_host.call_count, 2)
+        self.assertEqual(read_runtime(self.runtime, self.workspace)[0], info)
+
+
+if __name__ == '__main__':
+    unittest.main()

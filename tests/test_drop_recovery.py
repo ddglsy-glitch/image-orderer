@@ -15,8 +15,9 @@ sys.path.insert(0, str(SCRIPTS))
 
 from drops_v34 import Drops
 from image_zip import InputError, load_json, sha256
-from pipeline_v32 import copy_verified
+from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
+from session_v3 import identity
 from session_v34 import Sessions
 
 
@@ -94,11 +95,116 @@ Path.mkdir = mkdir
         self.drops.apply(self.token)
         duplicate = self.drops.preview([str(self.source)], self.sid)
         self.assertEqual((duplicate['added_count'], duplicate['duplicates']), (0, 1))
+        self.assertIsNone(duplicate['copy_to'])
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+        self.assertEqual(self.drops.apply(duplicate['preview_id'])['duplicates'], 1)
+        self.assertEqual(draft.read_bytes(), before)
 
         Image.new('RGB', (4, 4), 'green').save(self.source)
+        with self.assertRaisesRegex(InputError, '已跳过的外部原图.*重新拖入'):
+            self.drops.apply(duplicate['preview_id'])
         with self.assertRaisesRegex(InputError, '原图片缺失或已被替换'):
             self.drops.preview([str(self.source)], self.sid)
         self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+
+    def test_mixed_drop_rejects_duplicate_with_identical_bytes_but_new_identity(self):
+        self.drops.apply(self.token)
+        new = self.external / 'Red-2.png'
+        Image.new('RGB', (4, 4), 'red').save(new)
+        preview = self.drops.preview([str(self.source), str(new)], self.sid)
+        self.assertEqual((preview['duplicates'], preview['copy_count']), (1, 1))
+        self.assertNotIn('skipped_sources', preview)
+        stored = load_json(self.workspace / 'drop-previews-v34' / (preview['preview_id'] + '.json'))
+        original_id = identity(self.source)
+        self.assertEqual(stored['skipped_sources'], [dict(
+            source_path=str(self.source), file_id=original_id,
+            size=self.source.stat().st_size, sha256=self.source_hash)])
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+
+        original = self.source.rename(self.external / 'held-original')
+        self.source.write_bytes(original.read_bytes())
+        self.assertNotEqual(identity(self.source), original_id)
+        self.assertEqual(sha256(self.source), self.source_hash)
+
+        with patch('drops_v34.copy_verified', side_effect=AssertionError('copied a stale preview')):
+            with self.assertRaisesRegex(InputError, '已跳过的外部原图.*重新拖入'):
+                self.drops.apply(preview['preview_id'])
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertFalse(Path(preview['copy_to']).exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_mixed_folder_checks_skipped_hash_and_current_file_set(self):
+        self.drops.apply(self.token)
+        new = self.external / 'Red-2.png'
+        Image.new('RGB', (4, 4), 'red').save(new)
+        preview = self.drops.preview([str(self.external)], self.sid)
+        self.assertEqual((preview['duplicates'], preview['copy_count']), (1, 1))
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+        original = self.source.read_bytes()
+        source_id = identity(self.source)
+
+        Image.new('RGB', (4, 4), (0, 0, 254)).save(self.source)
+        self.assertEqual(identity(self.source), source_id)
+        self.assertEqual(self.source.stat().st_size, len(original))
+        self.assertNotEqual(sha256(self.source), self.source_hash)
+        with patch('drops_v34.copy_verified', side_effect=AssertionError('copied a stale preview')):
+            with self.assertRaisesRegex(InputError, '已跳过的外部原图.*重新拖入'):
+                self.drops.apply(preview['preview_id'])
+            self.source.write_bytes(original)
+            another = self.external / 'Red-3.png'
+            Image.new('RGB', (4, 4), 'pink').save(another)
+            with self.assertRaisesRegex(InputError, '拖入目录内容已变化.*重新拖入'):
+                self.drops.apply(preview['preview_id'])
+
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertFalse(Path(preview['copy_to']).exists())
+        fresh = self.drops.preview([str(self.external)], self.sid)
+        applied = self.drops.apply(fresh['preview_id'])
+        self.assertEqual((applied['duplicates'], applied['added_count']), (1, 2))
+        self.assertEqual({path.name for path in Path(fresh['copy_to']).iterdir()}, {new.name, another.name})
+
+    def test_legacy_mixed_preview_rechecks_registered_external_original(self):
+        self.drops.apply(self.token)
+        new = self.external / 'Red-2.png'
+        Image.new('RGB', (4, 4), 'red').save(new)
+        preview = self.drops.preview([str(self.external)], self.sid)
+        plan_file = self.workspace / 'drop-previews-v34' / (preview['preview_id'] + '.json')
+        plan = load_json(plan_file)
+        del plan['skipped_sources']
+        durable_json(plan_file, plan)
+        original = self.source.read_bytes()
+
+        Image.new('RGB', (4, 4), 'green').save(self.source)
+        with patch('drops_v34.copy_verified', side_effect=AssertionError('copied a stale preview')):
+            with self.assertRaisesRegex(InputError, '已跳过的外部原图.*重新拖入'):
+                self.drops.apply(preview['preview_id'])
+
+        self.source.write_bytes(original)
+        applied = self.drops.apply(preview['preview_id'])
+        self.assertEqual((applied['duplicates'], applied['added_count']), (1, 1))
+        self.assertEqual(sha256(Path(preview['copy_to']) / new.name), sha256(new))
+
+    def test_skipped_source_change_during_copy_does_not_publish_or_update_draft(self):
+        self.drops.apply(self.token)
+        new = self.external / 'Red-2.png'
+        Image.new('RGB', (4, 4), 'red').save(new)
+        preview = self.drops.preview([str(self.external)], self.sid)
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+
+        def change_skipped_source(*args, **kwargs):
+            copy_verified(*args, **kwargs)
+            Image.new('RGB', (4, 4), 'green').save(self.source)
+
+        with patch('drops_v34.copy_verified', side_effect=change_skipped_source):
+            with self.assertRaisesRegex(InputError, '已跳过的外部原图.*重新拖入'):
+                self.drops.apply(preview['preview_id'])
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertFalse(Path(preview['copy_to']).exists())
+        self.assertFalse(self.journal.exists())
 
     def test_legacy_empty_stage_can_reopen(self):
         durable_json(self.journal, {'preview_id': self.token})
@@ -202,6 +308,38 @@ drops_v34.copy_verified = stop_copy
         partial = self.stage / (self.source.name + '.partial')
         self.assertTrue(partial.is_file())
         self.assertIn(self.source.name, load_json(self.journal)['copy_file_ids'])
+        self.assert_reopen_and_reapply()
+
+    def test_interrupted_long_drop_uses_recorded_identity_and_keeps_the_filename(self):
+        original = self.source
+        self.source = original.with_name('Blue-' + 'a' * 239 + '.png')
+        self.assertEqual(len(self.source.name), 248)
+        original.rename(self.source)
+        self.plan = self.drops.preview([str(self.external)], self.sid)
+        self.token = self.plan['preview_id']
+        self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
+        self.final = Path(self.plan['copy_to'])
+        self.interrupt("""
+from pipeline_v32 import copy_verified
+def stop_copy(*args, record_temporary, **kwargs):
+    def stop_after_record(temporary, file_id):
+        record_temporary(temporary, file_id)
+        os._exit(72)
+    copy_verified(*args, record_temporary=stop_after_record, **kwargs)
+drops_v34.copy_verified = stop_copy
+""")
+        partial = self.stage / copy_temporary_name(self.source.name)
+        self.assertLess(len(partial.name), len(self.source.name))
+        self.assertEqual(load_json(self.journal)['copy_file_ids'][self.source.name], identity(partial))
+
+        parked = self.stage.parent / 'owned.partial'
+        partial.rename(parked)
+        partial.write_bytes(b'foreign bytes')
+        with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+            Sessions(self.workspace).load(self.sid)
+        self.assertEqual(partial.read_bytes(), b'foreign bytes')
+        partial.unlink()
+        parked.rename(partial)
         self.assert_reopen_and_reapply()
 
     def test_legacy_directory_owner_does_not_establish_partial_file_ownership(self):

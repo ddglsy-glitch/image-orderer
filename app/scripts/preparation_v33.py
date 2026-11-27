@@ -64,16 +64,58 @@ class Preparation:
             return recovered
         require(path.is_file(), '找不到文件夹准备批次')
         task = load_json(path)
-        if task['status'] in {'queued', 'running'} and not process_alive(task.get('worker_pid')):
-            if task['mode'] == 'merge':
+        record = path.parent / 'rename-record.json'
+        if task['mode'] == 'suffix' and task['status'] in {'renamed', 'prepare-failed'} and record.is_file():
+            return self._reconcile_suffix(path, task, record)
+        if task['mode'] == 'merge' and task['status'] == 'prepare-failed':
+            destination = Path(task['destination'])
+            if (destination.exists() or destination.is_symlink()) and path.with_name('merge-publication.json').is_file():
                 return self._recover_merge(path, task)
-            record = path.parent / 'rename-record.json'
-            status = load_json(record)['status'] if record.exists() else None
-            failed = dict(task, status='prepare-failed', error='上次执行中断，请按本批记录恢复或重新预览')
-            if status in {'moving', 'needs-recovery', 'applied'}:
-                failed['recovery_status'] = 'needs-recovery'
-            return task_journal.compare_and_write(path, task, failed, durable_json)[1]
+        if task['status'] in {'queued', 'running'}:
+            if task.get('preparation_worker_claim') == 1:
+                with task_journal.worker_claim(path, 'preparation') as claimed:
+                    if claimed:
+                        return self._recover_execution(path, task, record)
+            elif not process_alive(task.get('worker_pid')):
+                return self._recover_execution(path, task, record)
         return task
+
+    def _reconcile_suffix(self, path, task, record):
+        relevant = {'moving', 'needs-recovery', 'undone'}
+        try:
+            saved = load_json(record)
+        except (OSError, ValueError):
+            return task
+        if not isinstance(saved, dict) or saved.get('status') not in relevant:
+            return task
+        # Undo already holds the source locks across moving the originals
+        # and persisting the affected drafts, including in earlier versions.
+        with ExitStack() as leases:
+            for root in sorted(task_journal.rename_record_roots(saved), key=path_key):
+                if not leases.enter_context(self.sessions.lock_root(root, required=False)):
+                    latest = load_json(path)
+                    return dict(latest, status='running') if latest == task else latest
+            latest = load_json(path)
+            if latest != task:
+                return latest
+            saved = load_json(record)
+            if saved['status'] == 'undone':
+                recovered = self._undone_task(task, saved)
+            elif saved['status'] in relevant and task.get('recovery_status') != 'needs-recovery':
+                recovered = dict(task, status='prepare-failed', recovery_status='needs-recovery',
+                                 error='上次后缀改名或撤销中断，请恢复本批改名')
+            else:
+                return task
+            return task_journal.compare_and_write(path, task, recovered, durable_json)[1]
+
+    def _recover_execution(self, path, task, record):
+        if task['mode'] == 'merge':
+            return self._recover_merge(path, task)
+        status = load_json(record)['status'] if record.exists() else None
+        failed = dict(task, status='prepare-failed', error='上次执行中断，请按本批记录恢复或重新预览')
+        if status in {'moving', 'needs-recovery', 'applied'}:
+            failed['recovery_status'] = 'needs-recovery'
+        return task_journal.compare_and_write(path, task, failed, durable_json)[1]
 
     def _recover_merge(self, path, task):
         final = Path(task['destination'])
@@ -114,9 +156,12 @@ class Preparation:
                 states.append(self.sessions.load(file.parent.name))
         return sorted(states, key=lambda s: s.get('updated_at', ''), reverse=True)
 
-    def _scan(self, root, active_session=None):
+    def _source_root(self, root):
         root = Path(str(root).strip().strip('"')).resolve()
         require(root.is_dir() and not self.sessions.workspace.is_relative_to(root), '请选择有效的图片目录')
+        return root
+
+    def _scan(self, root, active_session=None):
         paths = sorted((p for p in root.rglob('*') if p.is_file()), key=lambda p: natural(p.relative_to(root).as_posix()))
         photos = [p for p in paths if p.suffix.lower() in image_zip.PHOTO_EXT]
         states = self._states(photos)
@@ -152,13 +197,16 @@ class Preparation:
         candidates = set()
         unresolved = []
         source_product = getattr(self.sessions, 'merge_source_product', None)
+        manual_claims = self.sessions.manual_source_claims(row for _, rows, _, _ in scans for row in rows)
 
-        def include(products):
+        def canonical(products):
+            result = set()
             for product in products:
                 try:
-                    candidates.add(resolve_product(catalog, product))
+                    result.add(resolve_product(catalog, product))
                 except InputError:
-                    candidates.add(product)
+                    result.add(product)
+            return result
 
         for root, rows, _, states in scans:
             if not rows:
@@ -181,38 +229,51 @@ class Preparation:
                       for state in considered]
             explicit_root = any(product and (state.get('product_proof') or {}).get('kind') == 'manual'
                                 for state, product in zip(considered, proofs))
+            verified_nested = {}
             if not explicit_root and source_product:
                 nested = {Path(state['root']) for state in states
                           if (state.get('product_proof') or {}).get('kind') == 'manual'
                           and state.get('input_mode') != 'selected-files' and Path(state['root']) != root
                           and Path(state['root']).is_relative_to(root)}
-                include(product for folder in nested
-                        if (product := self.sessions.supplement_source_product(folder, catalog)))
+                verified_nested = {path_key(folder): product for folder in nested
+                                   if (product := self.sessions.supplement_source_product(folder, catalog))}
+                candidates.update(canonical(verified_nested.values()))
             root_products = {product for product in proofs if product}
-            if root_products:
-                include(root_products)
-            elif '' in proofs:
+            if not root_products and '' in proofs:
                 unresolved.append(str(root))
-            else:
+            elif not root_products:
                 prepared = self.sessions.find_merge_products(root, rows)
                 if prepared == []:
                     unresolved.append(str(root))
                 if prepared is not None:
-                    include(prepared)
+                    root_products.update(prepared)
                 else:
                     product = infer_product(catalog, root.name)
                     if product:
-                        candidates.add(product)
+                        root_products.add(product)
+            canonical_root = canonical(root_products)
+            candidates.update(canonical_root)
+            if not explicit_root:
+                # A partial claim can expose a mismatch. Complete nested sources
+                # already contribute their product, as before.
+                partial = set()
+                for row in rows:
+                    claim = manual_claims.get(path_key(row['source']))
+                    if claim and not (claim['full_root'] and verified_nested.get(path_key(claim['root'])) == claim['product']):
+                        partial.add(claim['product'])
+                conflicting = canonical(partial) - canonical_root
+                if conflicting and str(root) not in unresolved:
+                    unresolved.append(str(root))
+                candidates.update(conflicting)
         return sorted(candidates, key=lambda product: (product.casefold(), product)), unresolved
 
     def prepare(self, mode, *, sources=None, root=None, output_root=None, suffix='-', session_id=None):
         require(mode in {'merge', 'suffix'}, '未知文件夹准备方式')
-        with self.sessions.lock:
+        with self.sessions.lock, ExitStack() as leases:
             require(not self.sessions.busy, '请等待当前任务完成')
             if mode == 'merge':
                 require(isinstance(sources, list) and len(sources) >= 2, '请添加至少两个源文件夹')
-                scans = [self._scan(p, session_id) for p in sources]
-                roots = [p for p, *_ in scans]
+                roots = [self._source_root(p) for p in sources]
                 require(len({path_key(p) for p in roots}) == len(roots), '源目录重复')
                 require(not any(a != b and (a.is_relative_to(b) or b.is_relative_to(a)) for a in roots for b in roots),
                         '源目录互相包含，请移除重复范围')
@@ -221,10 +282,12 @@ class Preparation:
                         '请选择源目录之外的已有保存位置')
             else:
                 require(isinstance(suffix, str) and suffix, '后缀不能为空')
-                scans = [self._scan(root, session_id)]
-                roots = [scans[0][0]]
-                self.sessions.require_recovered_sources(roots)
+                roots = [self._source_root(root)]
                 output = None
+            for source in sorted(roots, key=path_key):
+                leases.enter_context(self.sessions.lock_root(source))
+            self.sessions.require_recovered_sources(roots)
+            scans = [self._scan(source, session_id) for source in roots]
             rows = [r for _, items, _, _ in scans for r in items]
             require(rows, '源目录没有图片')
             job_id = 'prep-' + uuid.uuid4().hex[:24]
@@ -268,8 +331,7 @@ class Preparation:
 
     def _verify(self, plan):
         roots = [Path(value) for value in plan['sources']]
-        if plan['mode'] == 'suffix':
-            self.sessions.require_recovered_sources(roots, excluding=plan['task_id'])
+        self.sessions.require_recovered_sources(roots, excluding=plan['task_id'])
         if plan['mode'] == 'merge':
             catalog = self.sessions.catalog()
             require(catalog['version'] == plan.get('merge_catalog_version'), '商品报告已变化，请重新预览')
@@ -316,22 +378,34 @@ class Preparation:
             job.mkdir(exist_ok=True)
             task = {'task_id': plan['task_id'], 'mode': plan['mode'], 'version': self.pipeline.version, 'status': 'queued',
                     'output': str(job), 'destination': plan['destination'], 'worker_pid': os.getpid(),
-                    'progress': 0, 'total': len(plan['rows']), 'created_at': now()}
-            with task_journal.transaction(journal):
+                    'preparation_worker_claim': 1, 'progress': 0, 'total': len(plan['rows']), 'created_at': now()}
+            with ExitStack() as pending_worker, task_journal.transaction(journal):
                 if journal.is_file():
                     return load_json(journal)
+                require(pending_worker.enter_context(task_journal.worker_claim(journal, 'preparation')),
+                        '本批准备任务正在执行')
                 durable_json(job / 'plan.json', plan)
                 durable_json(journal, task)
+                activity = pending_worker.pop_all()
             self.sessions.busy.add('prep:' + plan['task_id'])
             self.sessions.busy.update(plan['session_revisions'])
             self.pipeline.running_roots.update(path_key(p) for p in plan['sources'])
             if background:
-                threading.Thread(target=self._execute, args=(plan, task), daemon=True).start()
+                try:
+                    threading.Thread(target=self._execute, args=(plan, task, activity), daemon=True).start()
+                except RuntimeError as exc:
+                    failed = dict(task, status='prepare-failed', error=f'启动准备线程失败，请重新预览后执行：{exc}')
+                    with activity:
+                        try:
+                            self.worker_startup.record_failure(journal, task, failed, durable_json)
+                        finally:
+                            self._release(plan)
+                    return self.task(plan['task_id'])
                 return task
-            self._execute(plan, task)
+            self._execute(plan, task, activity)
             return self.task(plan['task_id'])
 
-    def _execute(self, plan, queued):
+    def _execute(self, plan, queued, activity):
         job = self.task_dir(plan['task_id'])
         journal = job / 'task.json'
         task = dict(queued, status='running')
@@ -352,12 +426,16 @@ class Preparation:
                 task['recovery_status'] = 'needs-recovery'
             durable_json(journal, task)
         finally:
-            with self.pipeline.guard:
-                self.sessions.busy.discard('prep:' + plan['task_id'])
-                for sid in plan['session_revisions']:
-                    self.sessions.busy.discard(sid)
-                for root in plan['sources']:
-                    self.pipeline.running_roots.discard(path_key(root))
+            with activity:
+                self._release(plan)
+
+    def _release(self, plan):
+        with self.pipeline.guard:
+            self.sessions.busy.discard('prep:' + plan['task_id'])
+            for sid in plan['session_revisions']:
+                self.sessions.busy.discard(sid)
+            for root in plan['sources']:
+                self.pipeline.running_roots.discard(path_key(root))
 
     def _lock_sources(self, plan, leases):
         roots = set(plan['sources'])
@@ -388,7 +466,7 @@ class Preparation:
             checkpoint = {'directory_id': directory_id, 'files': merge_output_files, 'session_id': uuid.uuid4().hex}
             durable_json(job / 'merge-publication.json', checkpoint)
             with self.sessions.lock_root(final):
-                self.sessions.require_recovered_sources([final], excluding=plan['task_id'])
+                self.sessions.require_recovered_sources([*plan['sources'], final], excluding=plan['task_id'])
                 require(not final.exists() and not final.is_symlink(), '本批合并输出已被占用')
                 stage.rename(final)
                 published = True
@@ -425,11 +503,14 @@ class Preparation:
                 '合并草稿的图片已变化，请打开核对后继续')
         require({path.name for path in final.iterdir()} == {Path(row['source_path']).name for row in files},
                 '合并目录含有本批以外的内容')
-        return dict(task, status='merge-ready', session_id=session_id, image_count=len(files), merge_product=state['product'],
-                    merge_product_candidates=candidates, merge_output_files=files)
+        result = dict(task, status='merge-ready', session_id=session_id, image_count=len(files), merge_product=state['product'],
+                      merge_product_candidates=candidates, merge_output_files=files)
+        result.pop('error', None)
+        return result
 
     def _sync_paths(self, rows, destination):
         lookup = {tuple(r['file_id']): r for r in rows}
+        affected = []
 
         def matching_move(row):
             move = lookup.get(tuple(row['file_id']))
@@ -442,15 +523,20 @@ class Preparation:
             if not any(matching_move(row) for row in load_json(file)['files']):
                 continue
             state = self.sessions.load(file.parent.name)
-            changed = False
+            matched = changed = False
             for row in state['files']:
                 move = matching_move(row)
                 if move:
-                    row['source_path'] = move[destination]
-                    changed = True
+                    matched = True
+                    if row['source_path'] != move[destination]:
+                        row['source_path'] = move[destination]
+                        changed = True
             if changed:
                 state['revision'] += 1
                 self.sessions.persist(state)
+            if matched:
+                affected.append(state['session_id'])
+        return affected
 
     def _suffix(self, plan, task):
         job = self.task_dir(plan['task_id'])
@@ -483,27 +569,38 @@ class Preparation:
             durable_json(record_file, record)
             raise
 
+    @staticmethod
+    def _undone_task(task, record):
+        undone = dict(task, status='undone', recovery_status=None,
+                      affected_session_ids=record.get('affected_session_ids', task.get('affected_session_ids', [])))
+        undone.pop('error', None)
+        return undone
+
     def undo(self, job_id):
         with self.pipeline.guard, self.sessions.lock, ExitStack() as leases:
             require(not self.sessions.busy, '请等待当前任务完成')
             job = self.task_dir(job_id)
             task = self.task(job_id)
             require(task['mode'] == 'suffix', '合并只创建副本，无需撤销原件')
+            if task['status'] == 'undone':
+                return task
             require(task['status'] not in {'queued', 'running'}, '本批仍在执行')
             plan = load_json(job / 'plan.json')
             self._lock_sources(plan, leases)
             for state in self._states(row[key] for row in plan['rows'] for key in ('source', 'destination')):
                 leases.enter_context(self.sessions.lock_root(state['root']))
             task = self.task(job_id)
+            if task['status'] == 'undone':
+                return task
             record_file = job / 'rename-record.json'
             record = load_json(record_file)
             require(record['status'] in {'applied', 'moving', 'needs-recovery'}, '本批未改名或已经撤销')
             if record['status'] == 'applied':
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
             transition(record, record_file, 'old')
-            self._sync_paths(plan['rows'], 'source')
-            record['status'] = 'undone'
+            affected_session_ids = self._sync_paths(plan['rows'], 'source')
+            record.update(status='undone', affected_session_ids=affected_session_ids)
             durable_json(record_file, record)
-            task.update(status='undone', recovery_status=None)
+            task = self._undone_task(task, record)
             durable_json(job / 'task.json', task)
             return task

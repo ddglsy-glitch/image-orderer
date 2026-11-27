@@ -5,7 +5,7 @@
   "download": "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4314.35/microsoft.web.webview2.1.0.4314.35.nupkg",
   "bytes": 9818548,
   "sha256": "90778deb1b77e36292828b4b5833c9255c27533f40e0ddd55891ae718944edc4",
-  "license": "LICENSE.txt from the verified package is copied to .local/runtime/host/LICENSE-WebView2.txt",
+  "license": "LICENSE.txt from the verified package is copied to each host build directory under .local/runtime/host",
   "build": "Windows x64 .NET Framework csc.exe, host/build.py; --fetch only for explicit package restoration",
   "runtime": "Installed Microsoft Edge WebView2 Evergreen Runtime; application-specific profile",
   "runtime_artifacts": {

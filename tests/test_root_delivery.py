@@ -190,6 +190,24 @@ with transaction(sys.argv[2], required=False) as owned:
         self.assertEqual(self.sessions.load(later['session_id'])['files'][0]['source_path'], str(self.original))
         self.assertEqual(self.original.read_bytes(), self.bytes)
 
+    def test_suffix_undo_reports_drafts_opened_after_the_rename(self):
+        from preparation_v33 import Preparation
+
+        prep = Preparation(self.sessions, self.pipeline)
+        plan = prep.prepare('suffix', root=self.root)
+        renamed = prep.start(plan['preview_id'], background=False)
+        self.assertEqual(renamed['affected_session_ids'], [self.state['session_id']])
+        later = self.sessions.open_root(self.root)
+        self.assertEqual(later['files'][0]['source_path'], str(self.root / 'Red-10-.png'))
+
+        restored = prep.undo(renamed['task_id'])
+        self.assertEqual(restored['status'], 'undone')
+        self.assertCountEqual(restored['affected_session_ids'], [self.state['session_id'], later['session_id']])
+        state = self.sessions.load(later['session_id'])
+        self.assertEqual(state['revision'], later['revision'] + 1)
+        self.assertEqual(state['files'][0]['source_path'], str(self.original))
+        self.assertEqual(self.original.read_bytes(), self.bytes)
+
     def test_competing_report_activation_rechecks_the_baseline_after_waiting(self):
         from task_journal import transaction
 

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from openpyxl import Workbook
 from PIL import Image
 
 DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
@@ -18,7 +19,9 @@ SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).re
 sys.path.insert(0, str(SCRIPTS))
 
 from drops_v34 import Drops
-from image_zip import load_json, sha256
+import image_zip
+from image_validation import inspect_image
+from image_zip import InputError, load_json, sha256
 import pipeline_v3
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
@@ -103,6 +106,442 @@ class ConfirmedPreviewTests(unittest.TestCase):
             self.assertEqual(archive.read('B012345671.MAIN.jpg'), red)
         self.assertEqual(self.red.read_bytes(), red)
         self.assertTrue(self.blue.is_file())
+
+    def test_temporary_workbook_rejects_conflicting_asins_for_one_seller_sku(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in [('SKU', 'ASIN'), ('ME1-Red-S', 'B012345676'), ('ME1-Red-S', 'B012345678')]:
+            sheet.append(row)
+        source = self.root.parent / 'temporary mapping.xlsx'
+        workbook.save(source)
+        args = ('--session', self.session, '--color', 'Red', '--mapping', source, '--sku', 'ME1',
+                '--output-root', self.output)
+        before = self.source_inventory()
+        for command in ('run', 'slot-run'):
+            result = self.command(command, *args, expect=2)
+            self.assertIn('SKU 对应多个 ASIN：ME1-Red-S', result['error'])
+        self.assertFalse(list(self.output.iterdir()))
+        self.assertEqual(self.source_inventory(), before)
+
+        sheet['B3'] = 'b012345676'
+        sheet.append(('ME1-RED-M', 'B012345678'))
+        workbook.save(source)
+        workbook.close()
+        result = self.command('slot-run', *args)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(set(archive.namelist()), {'B012345676.MAIN.jpg', 'B012345678.MAIN.jpg'})
+
+    def test_temporary_workbook_validates_only_output_colors_and_checks_shared_asins(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in [('SKU', 'ASIN'), ('ME1-Red-S', 'B012345676'), ('ME1-Blue-S', None)]:
+            sheet.append(row)
+        source = self.root.parent / 'partial mapping.xlsx'
+        workbook.save(source)
+        args = ('--session', self.session, '--mapping', source, '--output-root', self.output)
+        for command in ('slot-preview', 'preview'):
+            with self.subTest(command=command):
+                allowed = self.command(command, *args, '--color', 'Red')
+                self.assertEqual(allowed['output_count'], 1)
+                refused = self.command(command, *args, expect=2)
+                self.assertIn('ASIN 为空', refused['error'])
+        sheet['B3'] = 'b012345676'
+        workbook.save(source)
+        workbook.close()
+        for command in ('slot-preview', 'preview'):
+            with self.subTest(command=command):
+                refused = self.command(command, *args, '--color', 'Red', expect=2)
+                self.assertIn('同时对应范围外颜色', refused['error'])
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_a_previous_preview_with_the_same_app_version_cannot_publish_an_old_mapping(self):
+        workbook = Workbook()
+        for row in [('SKU', 'ASIN'), ('ME1-Red-S', 'B012345676'), ('ME1-Red-S', 'B012345678')]:
+            workbook.active.append(row)
+        source = self.root.parent / 'unsafe previous mapping.xlsx'
+        workbook.save(source)
+        workbook.close()
+        pipeline = Pipeline(Sessions(self.workspace))
+        args = {'output_root': self.output, 'mapping_override': {'Red': ['B012345676', 'B012345678']},
+                'mapping_path': source}
+        ordinary = pipeline.prepare(self.session, scope={'mode': 'colors', 'colors': ['Red']}, **args)
+        by_slot = pipeline.exports.prepare(self.session, colors=['Red'], **args)
+        before = self.source_inventory()
+        for command, plan in [('run', ordinary), ('slot-run', by_slot)]:
+            self.assertEqual(plan['tool_version'], pipeline.version)
+            plan.pop('output_preview_revision')
+            saved = pipeline.previews / (plan['preview_id'] + '.json')
+            saved.write_text(json.dumps(plan), encoding='utf8')
+            refused = self.command(command, '--preview-id', plan['preview_id'], expect=2)
+            self.assertIn('重新预览并核对 ASIN', refused['error'])
+            self.assertFalse(pipeline.task_path(plan['job_id']).exists())
+        manifest = self.root.parent / 'old slot confirmation.json'
+        manifest.write_text(json.dumps(pipeline.exports.manifest(by_slot)), encoding='utf8')
+        refused = self.command('slot-run', '--order', manifest, expect=2)
+        self.assertIn('旧版确认单使用临时映射', refused['error'])
+        self.assertEqual(self.source_inventory(), before)
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_legacy_confirmed_package_decodes_only_selected_images(self):
+        self.blue.write_bytes(b'\xff\xd8truncated synthetic jpg')
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        manifest = self.root.parent / 'legacy confirmed images.json'
+        mapping = self.root.parent / 'legacy color mapping.json'
+        mapping.write_text(json.dumps({'Red': ['B012345671']}), encoding='utf8')
+        args = ('--root', self.root, '--mapping', mapping, '--order', manifest)
+        for version in (1, 2):
+            with self.subTest(version=version):
+                group = {'id': 'g1', 'label': 'Red', 'order': ['Red.jpg', 'Blue.jpg'], 'excluded': [],
+                         'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'}
+                data = {'format': 'glassbox-image-order', 'format_version': version, 'kind': 'confirmed',
+                        'folder_name': self.root.name, 'files': photos, 'groups': [group],
+                        'unassigned': [], 'untouched': [], 'unmarked_policy': 'keep'}
+                manifest.write_text(json.dumps(data), encoding='utf8')
+                refused = self.command('package', *args, expect=2)
+                self.assertIn('Blue.jpg', refused['error'])
+                group.update(order=['Red.jpg'], excluded=['Blue.jpg'])
+                manifest.write_text(json.dumps(data), encoding='utf8')
+                exported = self.command('package', *args)
+                with ZipFile(Path(exported['zip_output']) / exported['packages'][0]['name']) as archive:
+                    self.assertEqual(archive.namelist(), ['B012345671.MAIN.jpg'])
+                    self.assertEqual(archive.read('B012345671.MAIN.jpg'), self.red.read_bytes())
+                self.assertEqual(sha256(self.blue), photos[1]['sha256'])
+
+    def test_legacy_packages_reject_asins_claimed_by_an_unselected_color(self):
+        manifest = self.root.parent / 'legacy conflicting asins.json'
+        mapping = self.root.parent / 'legacy duplicate asin mapping.json'
+        mapping.write_text(json.dumps({'Red': ['B012345671'], 'Blue': 'b012345671'}), encoding='utf8')
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        for version in (1, 2):
+            with self.subTest(version=version):
+                manifest.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': version,
+                                   'kind': 'confirmed', 'folder_name': self.root.name, 'files': photos,
+                                   'unassigned': [], 'untouched': [], 'unmarked_policy': 'keep', 'groups': [
+                                       {'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'excluded': [],
+                                        'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'},
+                                       {'id': 'g2', 'label': 'Blue', 'order': [], 'excluded': ['Blue.jpg'],
+                                        'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'}]}), encoding='utf8')
+                refused = self.command('package', '--root', self.root, '--mapping', mapping, '--order', manifest, expect=2)
+                self.assertIn('所选 ASIN 同时对应本次未输出的颜色', refused['error'])
+        self.assertFalse(list(self.workspace.glob('tasks/**/*.zip')))
+
+    def test_legacy_package_cannot_override_the_confirmed_product_with_another_sku(self):
+        manifest = self.root.parent / 'legacy product-bound confirmation.json'
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        manifest.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': 2,
+                            'kind': 'confirmed', 'folder_name': self.root.name, 'product': 'ME1',
+                            'files': photos, 'untouched': ['Blue.jpg'], 'unmarked_policy': 'keep',
+                            'groups': [{'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'excluded': [],
+                                        'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'}]}), encoding='utf8')
+        mapping = self.root.parent / 'explicit mapping.json'
+        mapping.write_text(json.dumps({'Red': ['B012345673']}), encoding='utf8')
+        options = ('--root', self.root, '--order', manifest)
+        for override in ((), ('--mapping', mapping)):
+            refused = self.command('package', *options, *override, '--sku', 'ME2', expect=2)
+            self.assertIn('指定款号与确认清单不同', refused['error'])
+        self.assertFalse(list(self.workspace.glob('tasks/**/*.zip')))
+        packaged = self.command('package', *options, '--sku', 'ME1-Red-S')
+        self.assertEqual(packaged['product'], 'ME1')
+        with ZipFile(Path(packaged['zip_output']) / packaged['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['B012345671.MAIN.jpg'])
+
+    def test_legacy_xlsx_cannot_use_another_product_with_case_distinct_spelling(self):
+        report = self.root.parent / 'case-distinct products.tsv'
+        report.write_text('seller-sku\tasin1\nME1-Red-S\tB012345671\nme1-Red-S\tB012345674\n', encoding='utf8')
+        version = self.command('report-apply', '--preview-id', self.command('report-preview', '--source', report)['preview_id'])['version']
+        manifest = self.root.parent / 'legacy case-distinct confirmation.json'
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        manifest.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': 2,
+                            'kind': 'confirmed', 'folder_name': self.root.name, 'product': 'ME1', 'catalog_version': version,
+                            'files': photos, 'untouched': ['Blue.jpg'], 'unmarked_policy': 'keep',
+                            'groups': [{'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'excluded': [],
+                                        'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'}]}), encoding='utf8')
+        path = self.root.parent / 'temporary case-sensitive mapping.xlsx'
+        workbook = Workbook()
+        workbook.active.append(('SKU', 'ASIN'))
+        workbook.active.append(('me1-Red-M', 'B012345674'))
+        workbook.save(path)
+        args = ('--root', self.root, '--order', manifest, '--mapping', path)
+        rejected = self.command('package', *args, expect=2)
+        self.assertIn('未找到款号 ME1', rejected['error'])
+        self.assertFalse(list(self.workspace.glob('tasks/**/*.zip')))
+        workbook.active.append(('ME1-Red-M', 'B012345679'))
+        workbook.save(path)
+        workbook.close()
+        packaged = self.command('package', *args)
+        with ZipFile(Path(packaged['zip_output']) / packaged['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['B012345679.MAIN.jpg'])
+
+    def test_v5_manifest_cannot_omit_or_substitute_its_declared_sources(self):
+        pipeline = Pipeline(Sessions(self.workspace))
+        plan = pipeline.exports.prepare(self.session, output_root=self.output)
+        manifest = pipeline.exports.manifest(plan)
+        self.assertEqual(len(manifest['files']), 2)
+        variants = [
+            {'source_root': str(self.root.with_name('Other folder'))}, {'product': 'ME2'}, {'catalog_version': None},
+            {'files': manifest['files'][:1]},
+            {'files': [{**manifest['files'][0], 'file_id': [0, 0]}, manifest['files'][1]]},
+        ]
+        path = self.root.parent / 'tampered slot confirmation.json'
+        for variant in variants:
+            with self.subTest(keys=variant.keys()):
+                path.write_text(json.dumps({**manifest, **variant}), encoding='utf8')
+                refused = self.command('slot-run', '--order', path, expect=2)
+                self.assertIn('确认单与本机预览记录不一致', refused['error'])
+        self.assertFalse(list(self.output.iterdir()))
+        path.write_text(json.dumps(manifest), encoding='utf8')
+        packaged = self.command('slot-run', '--order', path)
+        with ZipFile(packaged['zip_files'][0]) as archive:
+            self.assertEqual(set(archive.namelist()), {'B012345671.MAIN.jpg', 'B012345672.MAIN.jpg'})
+
+    def test_legacy_commands_use_the_active_catalog_after_workspace_relocation(self):
+        old = self.workspace
+        pointer = load_json(old / 'catalog-current.json')
+        new = old.with_name('relocated workspace')
+        old.rename(new)
+        self.workspace = new
+        self.assertFalse(Path(pointer['catalog']).exists())
+        page = self.command('page', '--output', new / 'legacy page.html')
+        self.assertEqual(page['catalog_version'], pointer['version'])
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        manifest = self.root.parent / 'legacy package with active report.json'
+        manifest.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': 1,
+                           'kind': 'confirmed', 'folder_name': self.root.name, 'product': 'ME1',
+                           'files': photos, 'unassigned': [],
+                           'groups': [{'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'excluded': ['Blue.jpg'],
+                                       'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'}]}), encoding='utf8')
+        package = self.command('package', '--root', self.root, '--order', manifest)
+        with ZipFile(Path(package['zip_output']) / package['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['B012345671.MAIN.jpg'])
+
+        report = new.parent / 'incremental after relocation.tsv'
+        report.write_text('seller-sku\tasin1\nME1-Red-S\tB012345674\n', encoding='utf8')
+        update = self.command('catalog', '--incremental', '--source', report)
+        active = Sessions(new).catalog()
+        self.assertEqual(active['version'], update['version'])
+        self.assertEqual(active['products']['ME1']['colors']['Blue'], ['B012345672'])
+        self.assertEqual(active['products']['ME1']['colors']['Red'], ['B012345674'])
+
+    def test_legacy_zip_uses_the_hash_of_the_mapping_it_actually_parsed(self):
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        order = self.root.parent / 'legacy bound inputs.json'
+        order.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': 1,
+                        'kind': 'confirmed', 'folder_name': self.root.name, 'files': photos, 'unassigned': [],
+                        'groups': [{'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'excluded': ['Blue.jpg'],
+                                    'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'}]}), encoding='utf8')
+        mapping = self.root.parent / 'changing mapping.json'
+        mapping.write_text(json.dumps({'Red': ['B012345671']}), encoding='utf8')
+        args = ['package', '--root', str(self.root), '--order', str(order), '--mapping', str(mapping)]
+        argv = ['workflow_v34', '--workspace', str(self.workspace), *args]
+        new_mapping = json.dumps({'Red': ['B012345678']})
+        make_plan = image_zip.make_plan
+
+        def replace_after_parsing(*values, **kwargs):
+            mapping.write_text(new_mapping, encoding='utf8')
+            return make_plan(*values, **kwargs)
+
+        output = StringIO()
+        with (patch.object(sys, 'argv', argv), patch.object(image_zip, 'make_plan', side_effect=replace_after_parsing),
+              redirect_stdout(output)):
+            self.assertEqual(workflow_main(), 2)
+        self.assertIn('打包输入文件发生变化', json.loads(output.getvalue())['error'])
+        self.assertFalse(list(self.workspace.glob('tasks/**/*.zip')))
+
+        result = self.command(*args)
+        path = Path(result['zip_output'])
+        report = load_json(path / 'report.json')
+        self.assertEqual(report['input_sha256'], {'order': sha256(order), 'mapping': sha256(mapping), 'slots': None})
+        with ZipFile(path / report['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['B012345678.MAIN.jpg'])
+
+    def test_legacy_status_recovers_the_applied_rename_and_package_handoff_after_exit(self):
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        manifest = self.root.parent / 'legacy interrupted rename.json'
+        manifest.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': 2, 'product': 'ME1',
+                            'kind': 'confirmed', 'operation': 'order-and-rename', 'folder_name': self.root.name,
+                            'files': photos, 'untouched': ['Blue.jpg'], 'unmarked_policy': 'keep',
+                            'groups': [{'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'excluded': [],
+                                        'slots': {'Red.jpg': 'MAIN'}, 'confirmed': True,
+                                        'confirmed_at': '2026-11-01T00:00:00Z'}],
+                            'renames': [{'source': 'Red.jpg', 'target': 'Red-1.jpg'}]}), encoding='utf8')
+        code = '''
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+import rename_files
+from workflow_v34 import main
+from unittest.mock import patch
+write = rename_files.durable_json
+def interrupt(path, data):
+    write(path, data)
+    if path.name == 'rename-record.json' and data.get('status') == 'applied':
+        os._exit(73)
+with patch.object(rename_files, 'durable_json', interrupt):
+    sys.argv = ['workflow_v34', '--workspace', sys.argv[2], 'rename', '--root', sys.argv[3], '--order', sys.argv[4]]
+    raise SystemExit(main())
+'''
+        child = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', code, str(SCRIPTS),
+                                str(self.workspace), str(self.root), str(manifest)],
+                               capture_output=True, encoding='utf8', timeout=30)
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+        path, = (self.workspace / 'tasks').glob('*/rename-record.json')
+        order, task = path.with_name('order-after-rename.json'), path.with_name('task.json')
+        self.assertEqual(load_json(task)['status'], 'prepared')
+        self.assertFalse(order.exists())
+        renamed = self.root / 'Red-1.jpg'
+        identity = renamed.stat().st_ino, sha256(renamed)
+        result = self.command('status')['recent_tasks'][0]
+        self.assertEqual((result['status'], result['order']), ('renamed', str(order)))
+        self.assertEqual(load_json(task), result)
+        self.assertEqual(load_json(order)['groups'][0]['order'], ['Red-1.jpg'])
+        self.assertEqual((renamed.stat().st_ino, sha256(renamed)), identity)
+        csv = path.with_name('rename-map.csv')
+        complete_csv = csv.read_bytes()
+        csv.write_bytes(complete_csv.splitlines(keepends=True)[0])
+        self.assertEqual(self.command('status')['recent_tasks'][0]['status'], 'renamed')
+        self.assertEqual(csv.read_bytes(), complete_csv)
+        self.assertEqual((renamed.stat().st_ino, sha256(renamed)), identity)
+        exported = self.command('package', '--root', self.root, '--order', order)
+        with ZipFile(Path(exported['zip_output']) / exported['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['B012345671.MAIN.jpg'])
+            self.assertEqual(archive.read(archive.namelist()[0]), renamed.read_bytes())
+
+    def test_legacy_undo_finishes_metadata_after_a_hard_exit_without_moving_files_again(self):
+        original = self.source_inventory()
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        manifest = self.root.parent / 'legacy rename.json'
+        manifest.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': 2,
+                           'kind': 'confirmed', 'operation': 'rename-only', 'folder_name': self.root.name,
+                           'files': photos, 'renames': [{'source': 'Red.jpg', 'target': 'Red-custom.jpg'}]}),
+                            encoding='utf8')
+        renamed = self.command('rename', '--root', self.root, '--order', manifest)
+        path = Path(renamed['rename_record'])
+        self.assertFalse(self.red.exists())
+        code = '''
+import os
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import rename_files
+from workflow_v34 import main
+from unittest.mock import patch
+path = Path(sys.argv[3])
+write = rename_files.durable_json
+def interrupt(destination, data):
+    write(destination, data)
+    if destination == path and data.get('status') == 'undone':
+        os._exit(73)
+with patch.object(rename_files, 'durable_json', interrupt):
+    sys.argv = ['workflow_v34', 'undo', '--workspace', sys.argv[2], '--record', str(path)]
+    raise SystemExit(main())
+'''
+        child = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', code, str(SCRIPTS),
+                                str(self.workspace), str(path)], capture_output=True, encoding='utf8', timeout=30)
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+        restored, task_path = path.with_name('order-restored.json'), path.with_name('task.json')
+        self.assertEqual(load_json(path)['status'], 'undone')
+        self.assertEqual(load_json(task_path)['status'], 'renamed')
+        self.assertFalse(restored.exists())
+        self.assertEqual(self.source_inventory(), original)
+
+        recorded = path.read_bytes(), self.red.stat().st_ino, self.red.stat().st_mtime_ns
+        result = self.command('undo', '--record', path)
+        self.assertEqual(result['status'], 'undone')
+        self.assertEqual(load_json(task_path)['restored_order'], str(restored))
+        self.assertEqual({row['path']: row['sha256'] for row in load_json(restored)['files']}, original)
+        metadata = restored.read_bytes(), task_path.read_bytes(), restored.stat().st_mtime_ns, task_path.stat().st_mtime_ns
+        self.assertEqual(self.command('undo', '--record', path), result)
+        self.assertEqual((path.read_bytes(), self.red.stat().st_ino, self.red.stat().st_mtime_ns), recorded)
+        self.assertEqual((restored.read_bytes(), task_path.read_bytes(), restored.stat().st_mtime_ns,
+                          task_path.stat().st_mtime_ns), metadata)
+
+    def test_v1_draft_restores_waiting_excluded_and_unassigned_colors(self):
+        for name in ('Green.jpg', 'White.jpg'):
+            Image.new('RGB', (7, 5)).save(self.root / name)
+        sessions = Sessions(self.workspace)
+        current = sessions.open_root(self.root)
+        sid = current['session_id']
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in self.root.glob('*.jpg')]
+        manifest = {'format': 'glassbox-image-order', 'format_version': 1, 'kind': 'draft',
+                    'folder_name': self.root.name, 'files': photos,
+                    'groups': [{'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'excluded': ['Green.jpg']}],
+                    'unassigned': ['White.jpg'],
+                    'membership': {'Red.jpg': 'g1', 'Blue.jpg': 'g1', 'Green.jpg': 'g1', 'White.jpg': None}}
+        current = sessions.import_order(sid, manifest)
+        layout = {Path(row['source_path']).name: (row['color'], row['position']) for row in current['files']}
+        self.assertEqual(layout, {'Red.jpg': ('Red', 1), 'Blue.jpg': ('Red', None),
+                                  'Green.jpg': ('Red', None), 'White.jpg': (None, None)})
+
+        before = sessions.file(sid).read_bytes()
+        manifest['membership']['Green.jpg'] = None
+        with self.assertRaisesRegex(InputError, '图片分组冲突'):
+            sessions.import_order(sid, manifest)
+        self.assertEqual(sessions.file(sid).read_bytes(), before)
+
+    def test_v2_draft_restores_custom_palette_and_active_color(self):
+        sessions = Sessions(self.workspace)
+        photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                  for path in (self.red, self.blue)]
+        manifest = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'draft',
+                    'folder_name': self.root.name, 'files': photos,
+                    'groups': [{'id': 'g1', 'label': 'Red', 'order': ['Red.jpg'], 'slots': {'Red.jpg': 'MAIN'}}],
+                    'untouched': ['Blue.jpg'], 'ui': {'extra': ['Custard'], 'active': 'Custard', 'display': 'slots'}}
+        restored = sessions.import_order(self.session, manifest)
+        self.assertEqual(restored['extra_colors'], ['Custard'])
+        self.assertEqual(restored['active_color'], 'Custard')
+        self.assertEqual(restored['display'], 'slots')
+        self.assertEqual(sessions.load(self.session)['active_color'], 'Custard')
+
+    def test_v3_and_v4_confirmations_reject_a_same_byte_replacement_with_a_new_identity(self):
+        sessions = Sessions(self.workspace)
+        original = sessions.load(self.session)
+        manifests = []
+        for state in (original, {**original, 'scope': {'mode': 'colors', 'colors': ['Red']}}):
+            data = sessions.export(state, confirmed=True)
+            path = self.root.parent / f'identity-v{data["format_version"]}.json'
+            path.write_text(json.dumps(data), encoding='utf8')
+            manifests.append(path)
+        sessions.file(self.session).unlink()
+        preserved = self.red.rename(self.root.parent / 'original Red.jpg')
+        self.red.write_bytes(preserved.read_bytes())
+        self.assertNotEqual(preserved.stat().st_ino, self.red.stat().st_ino)
+        replacement = self.command('open', '--root', self.root)['session_id']
+        self.command('confirm-product', '--session', replacement, '--sku', 'ME1')
+        before = self.source_inventory()
+        for path in manifests:
+            refused = self.command('run', '--order', path, '--session', replacement, '--output-root', self.output, expect=2)
+            self.assertIn('原图身份已变化', refused['error'])
+        self.assertEqual(self.source_inventory(), before)
+        self.assertEqual(preserved.read_bytes(), self.red.read_bytes())
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_old_draft_cannot_publish_png_bytes_under_a_jpeg_extension(self):
+        sessions = Sessions(self.workspace)
+        state = sessions.load(self.session)
+        Image.new('RGB', (7, 5)).save(self.red, format='PNG')
+        info = inspect_image(self.red)
+        self.assertEqual(info['image_format'], 'PNG')
+        self.assertFalse(info['supported'])
+        row = next(row for row in state['files'] if Path(row['source_path']) == self.red)
+        row.update(sha256=sha256(self.red), size=self.red.stat().st_size)
+        self.assertTrue(row['supported'])  # A draft created before suffix checks.
+        sessions.persist(state)
+        before = self.source_inventory()
+        for command in ('preview', 'slot-preview'):
+            result = self.command(command, '--session', self.session, '--color', 'Red',
+                                  '--output-root', self.output, expect=2)
+            self.assertIn('扩展名与实际 PNG 图片格式不一致', result['error'])
+        self.assertFalse(list(self.output.iterdir()))
+        self.assertEqual(self.source_inventory(), before)
 
     def test_confirm_product_accepts_an_exact_seller_sku_without_moving_photos(self):
         state = self.command('confirm-product', '--session', self.session, '--sku', 'ME1-Red-S')
@@ -224,6 +663,31 @@ class ConfirmedPreviewTests(unittest.TestCase):
         self.assertEqual((draft.read_bytes(), self.source_inventory()), (before[0], inventory))
         self.assertEqual(list(self.output.iterdir()), [occupied])
 
+    def test_ordinary_output_revalidates_parent_and_delivery_before_renaming(self):
+        sessions = Sessions(self.workspace)
+        draft = sessions.file(self.session)
+        before = draft.read_bytes(), self.source_inventory()
+        moved_parent = self.output.with_name('moved output')
+        for action in ('package', 'images'):
+            with self.subTest(action=action):
+                approved = self.command('preview', '--session', self.session, '--action', action,
+                                        '--output-root', self.output)
+                self.output.rename(moved_parent)
+                try:
+                    result = self.command('run', '--preview-id', approved['preview_id'], expect=2)
+                    self.assertIn('输出目录已变化', result['error'])
+                    self.assertEqual((draft.read_bytes(), self.source_inventory()), before)
+                finally:
+                    moved_parent.rename(self.output)
+                approved = self.command('preview', '--session', self.session, '--action', action,
+                                        '--output-root', self.output)
+                occupied = Path(approved['delivery_root'])
+                occupied.mkdir()
+                result = self.command('run', '--preview-id', approved['preview_id'], expect=2)
+                self.assertIn('已变化或被占用', result['error'])
+                self.assertEqual((draft.read_bytes(), self.source_inventory()), before)
+                self.assertFalse(any(occupied.iterdir()))
+
     def test_changed_order_rollback_preserves_the_original_draft_and_photos(self):
         sessions = Sessions(self.workspace)
         pipeline = Pipeline(sessions)
@@ -344,6 +808,9 @@ class ConfirmedPreviewTests(unittest.TestCase):
     def test_named_replacement_requires_explicit_sku_and_keeps_saved_v4_scope(self):
         sessions = Sessions(self.workspace)
         original = sessions.load(self.session)
+        original = sessions.update(self.session, {'revision': original['revision'],
+                                  'layout': [{**row, 'position': 3} if row['color'] == 'Blue' else row
+                                             for row in original['files']]})
         scoped = sessions.update(self.session, {'revision': original['revision'], 'layout': original['files'],
                                                 'scope': {'mode': 'colors', 'colors': ['Red']}})
         manifest = self.root.parent / 'confirmed-v4.json'
@@ -376,6 +843,8 @@ class ConfirmedPreviewTests(unittest.TestCase):
         execution = self.command('run', '--preview-id', preview['preview_id'])
         self.assertEqual(execution['handled_colors'], ['Red'])
         self.assertEqual(self.blue.read_bytes(), blue)
+        updated = sessions.load(replacement['session_id'])
+        self.assertEqual(next(row['position'] for row in updated['files'] if row['color'] == 'Blue'), 1)
         with ZipFile(execution['zip_files'][0]) as package:
             self.assertEqual(package.namelist(), ['B012345671.MAIN.jpg'])
             self.assertEqual(package.read('B012345671.MAIN.jpg'), red)

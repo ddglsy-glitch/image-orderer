@@ -1,0 +1,269 @@
+"""CLI snapshot guards and restart recovery at a zero-rename draft commit."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from PIL import Image
+
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', Path(__file__).resolve().parents[1] / 'app/scripts')).resolve()
+sys.path.insert(0, str(SCRIPTS))
+
+from catalog_v31 import Reports
+from image_zip import InputError, load_json
+from pipeline_v3 import Pipeline as LegacyV30
+from pipeline_v31 import Pipeline as LegacyV31
+from pipeline_v34 import Pipeline
+from rename_files import durable_json
+from session_v34 import Sessions
+
+
+STOP_AT_DRAFT = r"""
+import importlib
+import os
+import sys
+from unittest.mock import patch
+
+scripts, workspace, module, token, boundary = sys.argv[1:]
+sys.path.insert(0, scripts)
+from image_zip import load_json
+import pipeline_v3
+from session_v34 import Sessions
+
+sessions = Sessions(workspace)
+pipeline = importlib.import_module(module).Pipeline(sessions)
+job_id = pipeline.preview(token)['job_id']
+record = pipeline.task_path(job_id) / 'organize-record.json'
+save, persist = pipeline_v3.durable_json, sessions.persist
+
+def before_or_after_commit(state):
+    if state.get('last_job') != job_id:
+        return persist(state)
+    assert load_json(record)['status'] == ('prepared' if boundary == 'old' else 'moving')
+    if boundary != 'before':
+        persist(state)
+    os._exit(73)
+
+def write_old(path, value):
+    if boundary == 'old' and path == record and value['status'] == 'moving':
+        assert value['entries'] == []
+        return
+    return save(path, value)
+
+with (patch.object(sessions, 'persist', side_effect=before_or_after_commit),
+      patch.object(pipeline_v3, 'durable_json', side_effect=write_old)):
+    pipeline.start(token, background=False)
+raise AssertionError('worker did not reach the draft commit')
+"""
+
+
+STOP_BEFORE_LEGACY_SIGNATURE = r"""
+import os
+import sys
+from unittest.mock import patch
+
+scripts, workspace, token = sys.argv[1:]
+sys.path.insert(0, scripts)
+import pipeline_v31
+from session_v31 import Sessions
+
+save = pipeline_v31.durable_json
+def stop_before_signature(path, value):
+    if path.name == 'task.json' and value.get('stage') == 'packaging' and value.get('export_signature'):
+        os._exit(73)
+    return save(path, value)
+
+with patch.object(pipeline_v31, 'durable_json', stop_before_signature):
+    pipeline_v31.Pipeline(Sessions(workspace)).start(token, background=False)
+raise AssertionError('output worker did not reach the first packaging receipt')
+"""
+
+
+class OrganizeSnapshotRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory(prefix='image-orderer-organize-snapshot-')
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'coordination')))
+        self.photos, self.output, self.workspace = [self.base / name for name in ('ME42 photos', 'output', 'workspace')]
+        self.photos.mkdir()
+        self.output.mkdir()
+        self.photo = self.photos / 'Red-1.png'
+        Image.new('RGB', (8, 6), 'red').save(self.photo)
+        self.content = self.photo.read_bytes()
+        report = self.base / 'report.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tSYNTH00001\n', encoding='utf8')
+        self.sessions = Sessions(self.workspace)
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+        self.sid = self.sessions.open_root(self.photos)['session_id']
+        self.pipeline = Pipeline(self.sessions)
+
+    def command(self, script, *args, expect=0):
+        result = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / script), *map(str, args),
+             '--workspace', str(self.workspace)],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def stop_at_draft(self, runner, plan, boundary):
+        child = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', STOP_AT_DRAFT, str(SCRIPTS), str(self.workspace),
+             type(runner).__module__, plan['preview_id'], boundary],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+
+    def test_post_rename_snapshot_is_not_an_executable_confirmation(self):
+        state = self.sessions.load(self.sid)
+        first = self.pipeline.prepare(self.sid, 'organize', operation='rename-only',
+                                      targets=[{'id': state['files'][0]['id'], 'name': 'Red-approved.png'}])
+        completed = self.pipeline.start(first['preview_id'], background=False)
+        self.assertEqual(completed['status'], 'organized')
+        archive = Path(completed['order'])
+        snapshot = load_json(archive)
+        self.assertEqual(snapshot['batch_snapshot'], completed['task_id'])
+        renamed = self.photos / 'Red-approved.png'
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+        old_copy = self.base / 'old-confirmed.json'
+        legacy = dict(snapshot)
+        legacy.pop('batch_snapshot')
+        self.assertNotIn('operation', legacy)
+        self.assertNotIn('action', legacy)
+
+        current_copy = self.base / 'current-record-copy.json'
+        durable_json(current_copy, snapshot)
+        for script in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v34.py'):
+            with self.subTest(script=script):
+                refused = self.command(script, 'run', '--order', current_copy, expect=2)
+                self.assertIn('记录快照，不能执行', refused['error'])
+
+        durable_json(archive, legacy)
+        durable_json(old_copy, legacy)
+        for path in (archive, old_copy):
+            with self.subTest(path=path):
+                refused = self.command('workflow_v34.py', 'run', '--order', path, '--output-root', self.output, expect=2)
+                self.assertIn('记录快照，不能执行', refused['error'])
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertEqual(renamed.read_bytes(), self.content)
+        self.assertFalse(list(self.output.iterdir()))
+
+        official = self.base / 'approved-rename.json'
+        state = self.sessions.load(self.sid)
+        approved = dict(self.sessions.export(state, confirmed=True), operation='rename-only', action='organize',
+                        rename_targets=[{'id': state['files'][0]['id'], 'name': 'Red-second.png'}])
+        durable_json(official, approved)
+        result = self.command('workflow_v34.py', 'run', '--order', official)
+        self.assertEqual(result['status'], 'organized')
+        self.assertEqual(result['zip_files'], [])
+        self.assertEqual((self.photos / 'Red-second.png').read_bytes(), self.content)
+
+    def test_v31_retry_rebuilds_a_committed_signature_after_display_changes(self):
+        legacy = LegacyV31(self.sessions)
+        for script in ('workflow_v34.py', 'workflow_v31.py'):
+            with self.subTest(script=script):
+                plan = legacy.prepare(self.sid, 'package', output_root=self.output)
+                child = subprocess.run(
+                    [sys.executable, '-B', '-X', 'utf8', '-c', STOP_BEFORE_LEGACY_SIGNATURE, str(SCRIPTS),
+                     str(self.workspace), plan['preview_id']],
+                    capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+                )
+                self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+                job_id = plan['job_id']
+                job = legacy.task_path(job_id)
+                interrupted = load_json(job / 'task.json')
+                self.assertEqual(interrupted['status'], 'organized')
+                self.assertNotIn('export_signature', interrupted)
+                state = self.sessions.load(self.sid)
+                changed = self.sessions.update(self.sid, {'revision': state['revision'],
+                                                'layout': [{**row, 'position': 2} for row in state['files']]})
+                self.assertIsNone(self.pipeline.session_batch_links(self.sid)['retry_job'])
+                with self.assertRaisesRegex(InputError, '请重新预览'):
+                    legacy.retry_package(job_id, background=False)
+                displayed = self.sessions.update(self.sid, {'revision': changed['revision'], 'layout': state['files'],
+                                                  'display': 'slots', 'drag_behavior': 'swap'})
+                self.assertGreater(displayed['revision'], interrupted['revision_after'])
+                archive = job / 'order-after-organize-v3.json'
+                original_archive = archive.read_bytes()
+                durable_json(archive, dict(load_json(archive), revision=displayed['revision']))
+                self.assertIsNone(self.pipeline.session_batch_links(self.sid)['retry_job'])
+                with self.assertRaisesRegex(InputError, '清单不匹配'):
+                    legacy.retry_package(job_id, background=False)
+                archive.write_bytes(original_archive)
+
+                self.assertEqual(self.pipeline.session_batch_links(self.sid)['retry_job'], job_id)
+                original_identity = self.photo.stat().st_ino
+                finished = self.command(script, 'retry', '--task', job_id)
+                self.assertEqual(finished['status'], 'packaged')
+                self.assertTrue(finished['export_signature'])
+                self.assertEqual(finished['revision_after'], interrupted['revision_after'])
+                self.assertEqual(self.photo.stat().st_ino, original_identity)
+                self.assertEqual(self.photo.read_bytes(), self.content)
+                latest = self.sessions.load(self.sid)
+                self.assertEqual((latest['display'], latest['drag_behavior']), ('slots', 'swap'))
+                self.assertEqual(latest['history'], displayed['history'])
+                self.assertEqual(latest['revision'], displayed['revision'])
+
+    def test_zero_rename_already_committed_can_retry_without_duplicate_revision(self):
+        for runner in (LegacyV30(self.sessions), LegacyV31(self.sessions), self.pipeline):
+            for boundary in ('after', 'old'):
+                with self.subTest(runner=type(runner).__module__, boundary=boundary):
+                    before = self.sessions.load(self.sid)['revision']
+                    kwargs = {} if type(runner) is LegacyV30 else {'output_root': self.output}
+                    plan = runner.prepare(self.sid, 'package', **kwargs)
+                    self.assertEqual(plan['entries'], [])
+                    self.stop_at_draft(runner, plan, boundary)
+                    job = plan['job_id']
+                    journal = runner.task_path(job) / 'task.json'
+                    record = journal.with_name('organize-record.json')
+                    self.assertEqual(load_json(record)['status'], 'prepared' if boundary == 'old' else 'moving')
+                    self.assertEqual(self.sessions.load(self.sid)['revision'], before + 1)
+                    if boundary == 'old':
+                        # Previous builds could already have misclassified this interrupted record.
+                        stale = load_json(journal)
+                        durable_json(journal, dict(stale, status='organize-failed', recovery_status='prepared'))
+                    found = runner.task(job)
+                    self.assertEqual(found['status'], 'package-failed', found)
+                    self.assertEqual(found['revision_after'], before + 1)
+                    self.assertEqual(load_json(record)['status'], 'applied')
+                    self.assertEqual(runner.task(job), found)
+                    finished = runner.retry_package(job, background=False)
+                    self.assertEqual(finished['status'], 'packaged', finished)
+                    self.assertEqual(self.sessions.load(self.sid)['revision'], before + 1)
+                    with ZipFile(finished['zip_files'][0]) as archive:
+                        self.assertEqual(archive.read('SYNTH00001.MAIN.png'), self.content)
+                    undone = runner.undo(job)
+                    self.assertEqual(undone['revision'], before + 2)
+                    self.assertEqual(self.photo.read_bytes(), self.content)
+
+    def test_zero_rename_not_committed_clears_pending_without_touching_draft(self):
+        plan = self.pipeline.prepare(self.sid, 'organize')
+        self.assertEqual(plan['entries'], [])
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+        self.stop_at_draft(self.pipeline, plan, 'before')
+        job = self.pipeline.task_path(plan['job_id'])
+        record = job / 'organize-record.json'
+        self.assertEqual(load_json(record)['status'], 'moving')
+        result = self.pipeline.task(plan['job_id'])
+        self.assertEqual((result['status'], result['recovery_status']), ('organize-failed', 'rolled-back'))
+        self.assertEqual(load_json(record)['status'], 'rolled-back')
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertIsNone(self.pipeline.pending_job(self.sid))
+        with self.assertRaises(InputError):
+            self.pipeline.undo(plan['job_id'])
+        fresh = self.pipeline.prepare(self.sid, 'organize')
+        self.assertEqual(self.pipeline.start(fresh['preview_id'], background=False)['status'], 'organized')
+        self.assertEqual(self.photo.read_bytes(), self.content)
+
+
+if __name__ == '__main__':
+    unittest.main()

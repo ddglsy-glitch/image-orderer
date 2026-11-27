@@ -30,6 +30,8 @@ const natural=(a,b)=>a.localeCompare(b,"zh-CN",{numeric:true,sensitivity:"base"}
 const slot=n=>n===1?"MAIN":`PT${String(n-1).padStart(2,"0")}`;
 const position=s=>s==="MAIN"?1:Number(s.slice(2))+1;
 const catalog=$("catalog-data")?JSON.parse($("catalog-data").textContent):{version:null,source:{},products:{},sku_lookup:{},all_colors:[]};
+const blockedSkuExact = new Set(catalog.blocked_skus?.exact);
+const blockedSkuFallback = new Set(catalog.blocked_skus?.fallback);
 const basics=[["Black","黑色"],["White","白色"],["Grey","灰色"],["Lightgrey","浅灰"],["Darkgrey","深灰"],["Apricot","杏色"],["Beige","米色"],["Khaki","卡其"],["Brown","棕色"],["Coffee","咖啡"],["Camel","驼色"],["Chocolate","巧克力"],["Red","红色"],["Winered","酒红"],["Burgundy","勃艮第红"],["Pink","粉色"],["Hotpink","玫红"],["Dustypink","灰粉"],["Purple","紫色"],["Lavender","淡紫"],["Blue","蓝色"],["Navy","藏蓝"],["Royalblue","宝蓝"],["Lightblue","浅蓝"],["Dustyblue","雾霾蓝"],["Skyblue","天蓝"],["Green","绿色"],["Armygreen","军绿"],["Forestgreen","森林绿"],["Sagegreen","鼠尾草绿"],["Olive","橄榄绿"],["Teal","蓝绿"],["Mint","薄荷绿"],["Orange","橙色"],["Yellow","黄色"],["Mustard","芥末黄"],["Cream","奶油色"],["Ivory","象牙白"],["Rust","铁锈红"],["Coral","珊瑚色"]];
 const state={folder:"",files:new Map(),marks:new Map(),checked:new Set(),product:"",colors:{},extra:[],active:null,display:"numbers",history:[],busy:false,dirty:false,pin:null,preview:null};
 let timer,skuTimer;
@@ -41,7 +43,18 @@ function marked(color){return [...state.marks].filter(([p,m])=>m.color===color).
 function next(color){return Math.max(0,...marked(color).map(([p,m])=>m.position))+1}
 function remember(){state.history.push({marks:structuredClone([...state.marks]),extra:[...state.extra],product:state.product,colors:structuredClone(state.colors),pin:structuredClone(state.pin),active:state.active,display:state.display});if(state.history.length>50)state.history.shift();state.dirty=true;state.preview=null}
 function undo(){const old=state.history.pop();if(!old)return;state.marks=new Map(old.marks);for(const field of ["extra","product","colors","pin","active","display"])state[field]=old[field];$("sku-input").value=state.product;$("display-mode").value=state.display;state.dirty=true;state.preview=null;render();notice("已撤销上一次标记操作。")}
-function resolve(raw){if(catalog.products[raw])return raw;if(catalog.sku_lookup[raw]?.spu)return catalog.sku_lookup[raw].spu;const hits=new Set(Object.keys(catalog.products).filter(p=>p.toLowerCase()===raw.toLowerCase()));for(const [sku,row] of Object.entries(catalog.sku_lookup))if(sku.toLowerCase()===raw.toLowerCase()&&row.spu)hits.add(row.spu);return hits.size===1?[...hits][0]:null}
+function resolve(raw) {
+  if (Object.hasOwn(catalog.products, raw)) return raw;
+  if (blockedSkuExact.has(raw)) return null;
+  if (Object.hasOwn(catalog.sku_lookup, raw)) return catalog.sku_lookup[raw].spu || null;
+  const folded = raw.toLowerCase();
+  if (blockedSkuFallback.has(folded)) return null;
+  const hits = new Set(Object.keys(catalog.products).filter(product => product.toLowerCase() === folded));
+  for (const [sku, row] of Object.entries(catalog.sku_lookup)) {
+    if (sku.toLowerCase() === folded && row.spu) hits.add(row.spu);
+  }
+  return hits.size === 1 ? [...hits][0] : null;
+}
 function applyProduct(showError=true){const raw=$("sku-input").value.trim(),product=resolve(raw);if(!product){if(showError)notice("没有找到唯一商品。请输入完整款号或 seller SKU，也可直接手动添加颜色。",true);return}if(state.product===product)return;if(state.marks.size){if(showError)notice("请先保存草稿并清空标记，再切换商品，避免混用颜色和 ASIN。",true);return}state.product=product;state.colors=catalog.products[product].colors;state.pin={version:catalog.version,source:catalog.source,product,colors:structuredClone(state.colors)};state.extra=[];state.active=Object.keys(state.colors)[0]||null;$("sku-input").value=product;render()}
 function addColor(label){label=label.trim();if(!key(label)){notice("请输入颜色名称。",true);return}const existing=palette().find(c=>key(c)===key(label));if(existing)state.active=existing;else{state.extra.push(label);state.active=label;state.dirty=true}render();$("color-dialog").close()}
 function library(){const search=$("color-search").value.trim().toLowerCase(),names=[...new Set([...basics.map(c=>c[0]),...catalog.all_colors])];const hits=names.filter(name=>name.toLowerCase().includes(search)||(basics.find(c=>c[0]===name)?.[1]||"").includes(search));$("color-library").innerHTML=hits.slice(0,120).map(name=>`<button data-color="${esc(name)}">${esc(name)}${basics.find(c=>c[0]===name)?.[1]?` <small>${esc(basics.find(c=>c[0]===name)[1])}</small>`:""}</button>`).join("")||"没有匹配项，可直接使用输入的新名称。"}

@@ -4,42 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import unicodedata
 import uuid
-from collections import defaultdict
+from itertools import chain
 from pathlib import Path
 
 import catalog_data as base
 import task_journal
 from image_zip import InputError, load_json, require, sha256
 from rename_files import durable_json
-from scope_v32 import mapping_for_colors
-
-
-def header_key(value):
-    return "".join(c for c in unicodedata.normalize("NFKC", str(value)).casefold() if c.isalnum())
-
-
-SKU = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
-ASIN = {"asin", "asin1", "子asin", "子体asin", "商品asin"}
-
-
-def usable_mapping_count(records, products):
-    rows_by_product = defaultdict(list)
-    for row in records:
-        rows_by_product[row["spu"]].append(row)
-    count = 0
-    for product, info in products.items():
-        if not info["blocked"]:
-            count += len(info["colors"])
-            continue
-        for color in info["colors"]:
-            try:
-                mapping_for_colors(rows_by_product[product], product, [color])
-            except InputError:
-                continue
-            count += 1
-    return count
 
 
 class Reports:
@@ -48,49 +20,41 @@ class Reports:
         self.workspace = sessions.workspace
         self.staging = self.workspace / "report-previews-v31"
 
-    def rows(self, source, sheet=None):
-        if source.suffix.lower() != ".xlsx":
-            return list(base.numbered_report_rows(source)), []
-        import openpyxl
-        book = openpyxl.load_workbook(source, read_only=True, data_only=True)
-        try:
-            names = book.sheetnames
-            require(sheet is None or sheet in names, "工作表不存在")
-            chosen = book[sheet or names[0]]
-            return list(base.sheet_rows(chosen)), names
-        finally:
-            book.close()
-
     def preview(self, source, *, sheet=None, sku_column=None, asin_column=None):
         source = Path(str(source).strip().strip('"')).resolve()
         require(source.is_file() and source.suffix.lower() in {".txt", ".tsv", ".csv", ".xlsx"}, "请选择 TXT、TSV、CSV 或 XLSX 商品报告")
         source_hash = sha256(source)
-        rows, sheets = self.rows(source, sheet)
+        rows, sheets = base.report_rows_with_sheets(source, sheet)
         rows = iter(rows)
         headers = base.report_header(rows)
+        if sheets:
+            first_row = next((item for item in rows if any(cell.strip() for cell in item[1])), None)
+            if first_row is None:
+                chosen = sheet or sheets[0]
+                return {"source": str(source), "source_name": source.name, "headers": headers, "sheets": sheets,
+                        "sheet": chosen, "sku_column": None, "asin_column": None, "needs_columns": True,
+                        "empty_sheet": True, "message": f"工作表「{chosen}」没有数据行，请选择含商品数据的工作表后重新预览。"}
+            rows = chain((first_row,), rows)
         require(headers, "报告为空")
-        sku_candidates = [i for i, h in enumerate(headers) if header_key(h) in SKU]
-        asin_candidates = [i for i, h in enumerate(headers) if header_key(h) in ASIN]
-        if sku_column is None and len(sku_candidates) == 1:
-            sku_column = sku_candidates[0]
-        if asin_column is None and len(asin_candidates) == 1:
-            asin_column = asin_candidates[0]
+        sku_column, asin_column = base.report_columns(headers, sku_column, asin_column)
         info = {"source": str(source), "source_name": source.name, "headers": headers, "sheets": sheets,
                 "sheet": sheet or (sheets[0] if sheets else None), "sku_column": sku_column, "asin_column": asin_column}
         if sku_column is None or asin_column is None:
             return {**info, "needs_columns": True}
-        require(type(sku_column) is int and type(asin_column) is int and sku_column != asin_column
-                and all(0 <= i < len(headers) for i in (sku_column, asin_column)), "SKU 与子 ASIN 必须选择两个不同的有效列")
-        require("parent" not in header_key(headers[asin_column]) and "父" not in headers[asin_column], "不能选择父 ASIN 列，请选择子 ASIN")
-        selected = ((number, [row[i] if i < len(row) else "" for i in (sku_column, asin_column)]) for number, row in rows)
-        records, issues = base.clean_rows(["seller-sku", "asin1"], selected)
+        try:
+            records, issues = base.clean_selected_rows(headers, rows, sku_column, asin_column)
+            index = base.build_index(records)
+            require(index["products"], "未识别到款号与颜色，请核对 SKU 列和内容")
+        except InputError as exc:
+            if not sheets:
+                raise
+            return {**info, "needs_columns": True,
+                    "message": f"工作表「{info['sheet']}」：{exc}。请调整列或更换工作表后重新预览。"}
         self.staging.mkdir(parents=True, exist_ok=True)
         preview_id = uuid.uuid4().hex
         require(sha256(source) == source_hash, "报告读取期间发生变化，请重新预览")
         for row in records:
             row.update(source_sha256=source_hash, source_path=str(source))
-        index = base.build_index(records)
-        require(index["products"], "未识别到款号与颜色，请核对 SKU 列和内容")
         old = self.sessions.catalog()
         selection = {"sheet": info["sheet"], "sku_column": sku_column, "asin_column": asin_column}
         identity = f"{source_hash}|cleaner:{base.CLEANER_SCHEMA}|" + json.dumps(selection, sort_keys=True)
@@ -101,7 +65,7 @@ class Reports:
         changes = base.diff_catalog(old, index)
         public = {**info, "needs_columns": False, "preview_id": preview_id, "version": version,
                   "records": len(records), "usable": sum(row["usable"] for row in records),
-                  "usable_mappings": usable_mapping_count(records, index["products"]),
+                  "usable_mappings": base.usable_mapping_count(records, index["products"]),
                   "products": len(index["products"]), "issues": len(issues),
                   "conflicts": sum(bool(p["blocked"]) for p in index["products"].values()),
                   "changes": {k: len(v) for k, v in changes.items()},
@@ -118,8 +82,8 @@ class Reports:
             require(not self.sessions.busy, "请等待当前文件操作完成后更新报告")
             saved = load_json(self.staging / (preview_id + ".json"))
             data = saved["data"]
-            usable_mappings = usable_mapping_count(data["records"], data["products"])
-            require(usable_mappings, "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留")
+            usable_mappings = base.usable_mapping_count(data["records"], data["products"])
+            require(usable_mappings, base.NO_USABLE_MAPPINGS)
             require(sha256(data["source"]["path"]) == data["source"]["sha256"], "报告在预览后发生变化，请重新预览")
             current = self.sessions.catalog()
             require(current["version"] in {saved["previous_version"], data["version"]}, "已有其他报告更新，请重新查看差异")

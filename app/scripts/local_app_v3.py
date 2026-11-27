@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from contextlib import contextmanager
 from hashlib import file_digest
 import hmac
 import json
@@ -36,6 +37,8 @@ def native_picker():
 
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
+    stopping = False
+    active_requests = 0
 
     def __init__(self, workspace, *, port=0, picker=None, token=None):
         self.sessions = Sessions(workspace)
@@ -49,6 +52,22 @@ class LocalServer(ThreadingHTTPServer):
     @property
     def start_url(self):
         return self.origin + "/?key=" + self.token
+
+    def accept_operation(self, operation, *args):
+        with self.pipeline.guard:
+            require(not self.stopping, '本机服务正在退出，请重新启动后执行')
+            return operation(*args)
+
+    @contextmanager
+    def shutdown_protected_request(self):
+        with self.pipeline.guard:
+            require(not self.stopping, '本机服务正在退出，请重新启动后执行')
+            self.active_requests += 1
+        try:
+            yield
+        finally:
+            with self.pipeline.guard:
+                self.active_requests -= 1
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -77,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(value)
 
-    def send_file(self, path, *, download=False, expected=None):
+    def send_file(self, path, *, download=False, expected=None, on_started=None):
         path = Path(path)
         require(path.is_file(), "文件找不到")
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -96,6 +115,8 @@ class Handler(BaseHTTPRequestHandler):
             if download:
                 self.send_header("Content-Disposition", "attachment; filename=images.zip; filename*=UTF-8''" + quote(path.name))
             self.end_headers()
+            if on_started is not None:
+                on_started()
             while chunk := stream.read(1024 * 1024):
                 self.wfile.write(chunk)
 
@@ -121,6 +142,24 @@ class Handler(BaseHTTPRequestHandler):
         require(isinstance(value, dict), "请求格式无效")
         return value
 
+    def send_persistent(self, operation, *args):
+        with self.server.shutdown_protected_request():
+            self.send_data(operation(*args))
+
+    def save_draft(self, data):
+        result = self.server.sessions.update(data["session_id"], data)
+        if data.get("include_retry_job") is True:
+            try:
+                links = self.server.pipeline.session_batch_links(result["session_id"])
+                if links.get("retry_status_unavailable"):
+                    result["retry_status_unavailable"] = True
+                else:
+                    result["retry_job"] = links["retry_job"]
+            except (OSError, ValueError, KeyError, TypeError):
+                # Draft persistence has succeeded even if a batch record cannot be read.
+                result["retry_status_unavailable"] = True
+        return result
+
     def do_GET(self):
         try:
             url = urlsplit(self.path)
@@ -142,7 +181,9 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/catalog":
                 self.send_data(self.server.sessions.catalog_public(parse_qs(url.query).get("version", [None])[0]))
             elif url.path == "/api/recent":
-                self.send_data(self.server.sessions.recent())
+                warnings = []
+                drafts = self.server.sessions.recent(warnings=warnings)
+                self.send_data({'drafts': drafts, 'warnings': warnings} if parse_qs(url.query).get('details') == ['1'] else drafts)
             elif url.path.startswith("/api/session/"):
                 state = self.server.sessions.load(url.path.split("/")[-1])
                 state.update(self.server.pipeline.session_batch_links(state["session_id"]))
@@ -162,18 +203,19 @@ class Handler(BaseHTTPRequestHandler):
                     require(path.is_file() and identity(path) == row["file_id"], "图片缺失或被替换")
                     self.send_file(path)
             elif url.path.startswith("/api/download/"):
-                parts = url.path.split("/")
-                require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
-                task = self.server.pipeline.task(parts[3])
-                require(task["status"] == "packaged", "这个批次没有可用的当前 ZIP")
-                index = int(parts[4])
-                require(0 <= index < len(task["zip_files"]), "ZIP 不存在")
-                path = Path(task["zip_files"][index])
-                require(path.resolve().is_relative_to(self.server.pipeline.task_path(task["task_id"]).resolve()), "ZIP 超出任务输出目录")
-                self.send_file(path, download=True)
+                with self.server.shutdown_protected_request():
+                    parts = url.path.split("/")
+                    require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
+                    task = self.server.pipeline.task(parts[3])
+                    require(task["status"] == "packaged", "这个批次没有可用的当前 ZIP")
+                    index = int(parts[4])
+                    require(0 <= index < len(task["zip_files"]), "ZIP 不存在")
+                    path = Path(task["zip_files"][index])
+                    require(path.resolve().is_relative_to(self.server.pipeline.task_path(task["task_id"]).resolve()), "ZIP 超出任务输出目录")
+                    self.send_file(path, download=True)
             else:
                 self.send_data({"error": "找不到此入口"}, 404)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
         except (InputError, KeyError, ValueError, OSError, TypeError) as exc:
             self.send_data({"error": str(exc)}, 403 if isinstance(exc, InputError) else 400)
@@ -188,23 +230,15 @@ class Handler(BaseHTTPRequestHandler):
                 require(self.server.picker_lock.acquire(blocking=False), "目录选择窗口已经打开")
                 try:
                     root = self.server.picker()
-                    result = self.server.sessions.open_root(root) if root else {"cancelled": True}
+                    if root:
+                        return self.send_persistent(self.server.sessions.open_root, root)
+                    result = {"cancelled": True}
                 finally:
                     self.server.picker_lock.release()
             elif path == "/api/save":
-                result = self.server.sessions.update(data["session_id"], data)
-                if data.get("include_retry_job") is True:
-                    try:
-                        links = self.server.pipeline.session_batch_links(result["session_id"])
-                        if links.get("retry_status_unavailable"):
-                            result["retry_status_unavailable"] = True
-                        else:
-                            result["retry_job"] = links["retry_job"]
-                    except (OSError, ValueError, KeyError, TypeError):
-                        # Draft persistence has succeeded even if a batch record cannot be read.
-                        result["retry_status_unavailable"] = True
+                return self.send_persistent(self.save_draft, data)
             elif path == "/api/import":
-                result = self.server.sessions.import_order(data["session_id"], data["order"])
+                return self.send_persistent(self.server.sessions.import_order, data["session_id"], data["order"])
             elif path == "/api/preview":
                 plan = self.server.pipeline.prepare(data["session_id"], data.get("action", "package"),
                                                     operation=data.get("operation", "organize"), targets=data.get("targets"))
@@ -227,11 +261,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_data(result, filename=name)
                 return
             elif path == "/api/run":
-                result = self.server.pipeline.start(data["preview_id"])
+                result = self.server.accept_operation(self.server.pipeline.start, data["preview_id"])
             elif path == "/api/retry":
-                result = self.server.pipeline.retry_package(data["job_id"])
+                result = self.server.accept_operation(self.server.pipeline.retry_package, data["job_id"])
             elif path == "/api/undo":
-                result = self.server.pipeline.undo(data["job_id"])
+                result = self.server.accept_operation(self.server.pipeline.undo, data["job_id"])
             elif path == "/api/open-output":
                 task = self.server.pipeline.task(data["job_id"])
                 job_root = self.server.pipeline.task_path(task["task_id"])
@@ -242,9 +276,18 @@ class Handler(BaseHTTPRequestHandler):
                     os.startfile(str(directory))
                 result = {"path": str(directory)}
             elif path == "/api/exit":
-                require(not self.server.sessions.busy, "任务正在运行，结束后再退出")
-                self.send_data({"status": "stopping"})
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                guard = self.server.pipeline.guard
+                busy_message = '任务正在运行，结束后再退出'
+                require(guard.acquire(blocking=False), busy_message)
+                try:
+                    require(not self.server.active_requests and not self.server.sessions.busy and not self.server.pipeline.reviewed_pack_jobs,
+                            busy_message)
+                    self.send_data({"status": "stopping"})
+                    self.server.stopping = True
+                finally:
+                    guard.release()
+                # This handler runs on its own HTTP request thread.
+                self.server.shutdown()
                 return
             else:
                 self.send_data({"error": "不支持的操作"}, 404)

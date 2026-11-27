@@ -7,9 +7,10 @@ import os
 import re
 import threading
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
+import archive_stage
 import catalog_data
 import image_zip
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
@@ -48,13 +49,31 @@ def batch_is_running(task):
 
 
 def batch_blocks_edits(task):
-    return batch_is_running(task) or undo_work_running(task) or task.get('naming_undo_status') in {'moving', 'needs-recovery'} or (
+    return batch_is_running(task) or undo_blocks_edits(task) or (
         task['status'] != 'undone' and task.get('recovery_status') == 'needs-recovery')
 
 
+def undo_blocks_edits(task):
+    return (bool(task.get('undo_worker_lock') or task.get('undo_worker_pid') or task.get('undo_recovery_pending'))
+            or task.get('naming_undo_status') in {'moving', 'needs-recovery'})
+
+
 def undo_work_running(task):
-    return process_alive(task.get('undo_worker_pid')) or (
+    # Raw snapshots continue to block edits until the lock and recovery evidence
+    # can be checked by the pipeline; legacy receipts only have a PID.
+    return bool(task.get('undo_worker_lock')) or process_alive(task.get('undo_worker_pid')) or (
         task.get('naming_undo_status') == 'moving' and process_alive(task.get('naming_undo_worker_pid')))
+
+
+def undo_claim(task, state, operation, *, committed=False):
+    return dict(task, undo_worker_lock=operation, undo_started_revision=state['revision'],
+                undo_started_committed=committed)
+
+
+def clear_undo_claim(task):
+    for key in ('undo_worker_lock', 'undo_started_revision', 'undo_started_committed',
+                'undo_worker_pid', 'naming_undo_worker_pid', 'undo_recovery_pending'):
+        task.pop(key, None)
 
 
 def matches(path, entry):
@@ -127,6 +146,8 @@ class Pipeline:
         self.previews.mkdir(parents=True, exist_ok=True)
         self.guard = threading.RLock()
         self.running_roots = set()
+        self.reviewed_pack_jobs = set()
+        self.organize_startup = task_journal.WorkerStartup()
 
     def task_path(self, job_id):
         require(isinstance(job_id, str) and re.fullmatch(r"v3-[0-9a-f]{24}", job_id), "无效批次标识")
@@ -134,32 +155,189 @@ class Pipeline:
 
     def task(self, job_id):
         path = self.task_path(job_id) / "task.json"
+        recovered = self.organize_startup.reconcile(path, durable_json)
+        if recovered is not None:
+            return recovered
         require(path.is_file(), "找不到该执行批次")
         task = load_json(path)
-        if batch_is_running(task) and not process_alive(task.get("worker_pid")):
-            interrupted = task.copy()
-            record_path = path.parent / "organize-record.json"
-            record = load_json(record_path) if record_path.exists() else {"status": "prepared"}
-            state = self.sessions.load(task["session_id"])
-            if record["status"] == "applied" and state["last_job"] == job_id:
-                task.update(status="package-failed" if task["action"] == "package" else "organized",
-                            revision_after=state["revision"], stage="packaging" if task["action"] == "package" else "organized")
-            else:
-                task.update(status="organize-failed", recovery_status="needs-recovery" if record["status"] in {"moving", "needs-recovery", "applied"} else record["status"])
-            task["error"] = "上次执行意外中断；请按本批记录恢复，或在整理成功后只重试 ZIP"
-            return task_journal.compare_and_write(path, interrupted, task, durable_json)[1]
+        if task.get('undo_worker_lock') == 'organize':
+            return self._reconcile_organize_undo(path, task)
+        if (task['status'] == 'organize-failed' and task.get('stage') == 'organizing'
+                and task.get('recovery_status') == 'prepared'):
+            return self._recover_ordinary_batch(path, task)
+        failed_output = task['status'] == 'package-failed' and task.get('stage') == 'packaging'
+        if not (batch_is_running(task) or failed_output) or task.get('stage') == 'reviewed-packaging':
+            return task
+        if task.get('ordinary_worker_claim') and task.get('operation') != 'export-only':
+            with task_journal.transaction(path):
+                current = load_json(path)
+                if current != task or task_journal.worker_active(path, 'ordinary'):
+                    return current
+            return self._recover_ordinary_batch(path, current)
+        if failed_output or not process_alive(task.get("worker_pid")):
+            return self._recover_ordinary_batch(path, task)
         return task
 
-    def session_batches(self, session_id):
-        paths = sorted(self.tasks.glob("v3-*/task.json"), key=lambda p:p.stat().st_mtime, reverse=True)
-        for path in paths:
-            if load_json(path).get("session_id") == session_id:
-                yield self.task(path.parent.name)
+    def _recover_ordinary_batch(self, path, observed):
+        task = dict(observed)
+        record_path = path.parent / "organize-record.json"
+        record = load_json(record_path) if record_path.exists() else {"status": "prepared"}
+        running = batch_is_running(task)
+        empty_commit = (task.get('stage') == 'organizing' and record.get('entries') == []
+                        and record['status'] in ({'prepared', 'moving'} if running else {'prepared', 'applied'}))
+        organized = (record['status'] == 'applied' and record.get('session_id') == task['session_id']
+                     and record.get('root') == task['root'])
+        if organized and task.get('stage') == 'packaging':
+            completed = self._read_ordinary_completion(path.parent, task)
+            if completed:
+                task.update(completed, recovery_status='applied')
+                task.pop('error', None)
+                changed, recovered = task_journal.compare_and_write(path, observed, task, durable_json)
+                return self._finish_ordinary_recovery(path, recovered) if changed else recovered
+        if not (running or empty_commit):
+            return observed
+        state = load_json(self.sessions.file(task['session_id']))
+        if empty_commit:
+            recovered = self._reconcile_empty_organize(path, observed, record, state)
+            if recovered is not None:
+                return recovered
+        if not running:
+            return observed
+        if (organized and task['task_id'] in state['history'] and state.get('session_id') == task['session_id']
+                and state.get('root') == task['root']):
+            if 'revision_after' not in task:
+                task['revision_after'] = load_json(path.with_name('plan-v3.json'))['revision'] + 1
+            task.update(status="package-failed" if task["action"] == "package" else "organized",
+                        recovery_status='applied', stage="packaging" if task["action"] == "package" else "organized")
+        else:
+            task.update(status="organize-failed", recovery_status="needs-recovery" if record["status"] in {"moving", "needs-recovery", "applied"} else record["status"])
+        task["error"] = "上次执行意外中断；请按本批记录恢复，或在整理成功后只重试输出"
+        return task_journal.compare_and_write(path, observed, task, durable_json)[1]
+
+    def _reconcile_empty_organize(self, journal, task, record, state):
+        job = journal.parent
+        job_id, sid, root = task['task_id'], task['session_id'], task['root']
+        plan = load_json(job / 'plan-v3.json')
+        if (plan.get('entries') != [] or plan.get('job_id') != job_id
+                or record.get('session_id') != sid or plan.get('session_id') != sid or state.get('session_id') != sid
+                or record.get('root') != root or plan.get('root') != root or state.get('root') != root):
+            return None
+        replacement = dict(task)
+        order_path = job / 'order-after-organize-v3.json'
+        if job_id in state['history']:
+            if 'draft_before' in plan:
+                # A changed imported manifest must remain eligible to restore its prior draft.
+                return None
+            if state['revision'] < plan['revision'] + 1 or not order_path.is_file():
+                return None
+            order = load_json(order_path)
+            if (order.get('kind') != 'confirmed' or order.get('task_id') != sid or order.get('source_root') != root
+                    or order.get('revision') != plan['revision'] + 1
+                    or any(order.get(key) != plan['before'].get(key) for key in ('files', 'product', 'catalog_version'))
+                    or (state['revision'] == order['revision'] and
+                        (state['last_job'] != job_id or
+                         any(state.get(key) != order.get(key) for key in ('files', 'product', 'catalog_version', 'archive_roots'))))):
+                return None
+            record_status = 'applied'
+            replacement.update(status='organized', stage='organized', recovery_status='applied',
+                               revision_after=order['revision'], archive_roots=order['archive_roots'], order=str(order_path))
+            replacement.pop('error', None)
+            if task['action'] == 'package':
+                replacement.update(status='package-failed', stage='packaging',
+                                   error='整理已提交，输出意外中断；可以按原范围重试输出')
+        elif record['status'] == 'moving':
+            record_status = 'rolled-back'
+            replacement.update(status='organize-failed', recovery_status='rolled-back',
+                               error='上次执行在保存草稿前中断；原图保留，请重新预览')
+        else:
+            return None
+        record_path = job / 'organize-record.json'
+        with task_journal.transaction(journal):
+            latest = load_json(journal)
+            if latest != task or load_json(record_path) != record:
+                return latest
+            if record['status'] != record_status:
+                durable_json(record_path, dict(record, status=record_status))
+            durable_json(journal, replacement)
+        return replacement
+
+    def _read_ordinary_completion(self, job, task):
+        if task.get('output_root') or task.get('action') != 'package':
+            return None
+        try:
+            plan = load_json(job / 'plan-v3.json')
+            require(plan['job_id'] == task['task_id'] and plan['session_id'] == task['session_id']
+                    and plan['root'] == task['root'], '内部 ZIP 与本批不一致')
+            order_digest = sha256(job / 'package-order-v2.json')
+            storage = job / 'packages'
+            require(storage.resolve() == storage, '内部 ZIP 路径越界')
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        for folder in sorted(storage.glob('image-zip-*')):
+            try:
+                report = load_json(folder / 'report.json')
+                require(report['status'] == 'passed' and report['input_sha256']['order'] == order_digest
+                        and report['input_sha256']['mapping'] == plan['mapping_sha256'], '内部 ZIP 回执与本批不一致')
+                common = load_json(folder / 'plan.json')
+                require(common['root'] == task['root'], '内部 ZIP 原图目录不一致')
+                batches = image_zip.split_entries(common['entries'])
+                names = archive_stage.archive_names(task['product'], len(batches))
+                expected = dict(zip(names, batches))
+                packages = report['packages']
+                members = {path.name for path in archive_stage.direct_children(folder)}
+                require(len(packages) == len(names) and members == {*names, 'mapping.json', 'order.json', 'plan.json', 'report.json'},
+                        '内部 ZIP 尚未完整发布')
+                for name, entry in zip(names, packages):
+                    archive_stage.verify_zip(folder / name, expected[name])
+                    require((folder / name).stat().st_size == entry['bytes'] and sha256(folder / name) == entry['sha256'],
+                            '内部 ZIP 与回执摘要不一致')
+                packages = archive_stage.archive_report(folder, expected)
+                return {'status': 'packaged', 'stage': 'done', 'zip_output': str(folder), 'packages': packages,
+                        'zip_files': [str(folder / name) for name in names], 'image_count': report['image_count'],
+                        'ordinary_output_recovered': True}
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
+
+    def _finish_ordinary_recovery(self, path, task):
+        return task
+
+    def session_batches(self, session_id, *, unreadable=None):
+        paths = []
+        for path in self.tasks.glob("v3-*/task.json"):
+            try:
+                paths.append((path.stat().st_mtime, path))
+            except OSError:
+                if unreadable is None:
+                    raise
+                unreadable.append(path.parent.name)
+        for _, path in sorted(paths, reverse=True):
+            try:
+                owner = load_json(path)
+                require(isinstance(owner, dict) and isinstance(owner.get('session_id'), str), '任务日志缺少草稿标识')
+                if owner['session_id'] != session_id:
+                    continue
+                task = self.task(path.parent.name)
+                require(isinstance(task, dict) and task.get('task_id') == path.parent.name
+                        and isinstance(task.get('status'), str), '任务日志与本批不符')
+            except (OSError, ValueError, KeyError, TypeError):
+                if unreadable is None:
+                    raise
+                unreadable.append(path.parent.name)
+                continue
+            yield task
 
     def pending_job(self, session_id):
-        for task in self.session_batches(session_id):
+        unreadable = []
+        for task in self.session_batches(session_id, unreadable=unreadable):
             if batch_blocks_edits(task):
                 return task["task_id"]
+        if unreadable:
+            state = self.sessions.load(session_id)
+            known = {*state['history'], state.get('last_job'), state.get('last_output_job')}
+            for job_id in unreadable:
+                if job_id in known or task_journal.planned_session(self.tasks / job_id) == session_id:
+                    return job_id
         return None
 
     def output_started_at(self, task):
@@ -180,7 +358,8 @@ class Pipeline:
                     exported_at = order.get("exported_at")
                     if isinstance(exported_at, str) and exported_at:
                         return exported_at
-        return task.get("created_at") or ""
+        created_at = task.get('created_at')
+        return created_at if isinstance(created_at, str) else ''
 
     def session_batch_links(self, session_id):
         """Prefer active recovery, otherwise show the latest executed batch."""
@@ -189,7 +368,8 @@ class Pipeline:
         newest_start = ""
         latest_output = None
         latest_start = ""
-        for task in self.session_batches(session_id):
+        unreadable = []
+        for task in self.session_batches(session_id, unreadable=unreadable):
             if pending is None and batch_blocks_edits(task):
                 pending = task["task_id"]
             started = self.output_started_at(task)
@@ -201,7 +381,10 @@ class Pipeline:
                     latest_output = task
                     latest_start = started
         retry = latest_output["task_id"] if latest_output and latest_output["status"] == "package-failed" else None
-        return {"pending_job": pending, "retry_job": retry, "visible_job": pending or newest}
+        links = {"pending_job": pending, "retry_job": retry, "visible_job": pending or newest}
+        if unreadable:
+            links['batch_status_warnings'] = unreadable
+        return links
 
     def prepare(self, session_id, action="package", *, operation="organize", targets=None, mapping_override=None, mapping_path=None):
         require(action in {"organize", "package"} and operation in {"organize", "rename-only"}, "未知执行方式")
@@ -325,37 +508,124 @@ class Pipeline:
                     "record": str(job / "organize-record.json"), "zip_files": []}
             task["worker_pid"] = os.getpid()
             confirmed = self.sessions.export(state, confirmed=True)
-            journal = job / 'task.json'
+            return self._queue_ordinary_batch(plan, task, confirmed, background=background)
+
+    def _queue_ordinary_batch(self, plan, task, confirmed, *, background):
+        job = self.task_path(task['task_id'])
+        journal = job / 'task.json'
+        with ExitStack() as lease:
             with task_journal.transaction(journal):
                 if journal.is_file():
                     return load_json(journal)
-                durable_json(job / "plan-v3.json", plan)
-                durable_json(job / "input-order-v3.json", confirmed)
+                require(lease.enter_context(task_journal.worker_claim(journal, 'ordinary')), '本批文件任务正在执行')
+                task['ordinary_worker_claim'] = True
+                durable_json(job / 'plan-v3.json', plan)
+                durable_json(job / 'input-order-v3.json', confirmed)
                 durable_json(journal, task)
-            self.sessions.busy.add(plan["session_id"])
-            self.running_roots.add(path_key(plan["root"]))
-            if background:
-                threading.Thread(target=self._execute, args=(plan,), daemon=True).start()
-            else:
-                self._execute(plan)
-            return self.task(plan["job_id"])
+            self.sessions.busy.add(plan['session_id'])
+            self.running_roots.add(path_key(plan['root']))
+            return self._start_organize_worker(plan, task, lease.pop_all(), background=background)
+
+    def _start_organize_worker(self, plan, task, lease, *, background):
+        def run():
+            with lease:
+                self._execute(plan, task)
+
+        if not background:
+            run()
+            return self.task(plan['job_id'])
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            with lease:
+                try:
+                    self._fail_before_organizing(plan, task, f'启动整理线程失败，请重新预览后执行：{exc}')
+                finally:
+                    self._release(plan)
+            return self.task(plan['job_id'])
+        return task
+
+    def _start_reviewed_pack_worker(self, task, worker, *, background, lease=None):
+        job_id, preview_id = task['task_id'], task['pack_preview_id']
+        self.reviewed_pack_jobs.add(preview_id)
+        activity = lease if lease is not None else nullcontext()
+
+        def run():
+            try:
+                with activity:
+                    worker()
+            finally:
+                with self.guard:
+                    self.reviewed_pack_jobs.discard(preview_id)
+
+        if background:
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except RuntimeError as exc:
+                with activity:
+                    self.reviewed_pack_jobs.discard(preview_id)
+                    failed = dict(task, status='review-pack-failed', stage='done', error=f'无法启动成品打包：{exc}')
+                    task_journal.compare_and_write(self.task_path(job_id) / 'task.json', task, failed, durable_json)
+        else:
+            run()
+        return self.task(job_id)
+
+    def _start_retry_worker(self, plan, task, observed, worker, *, background):
+        job_id = task['task_id']
+        journal = self.task_path(job_id) / 'task.json'
+        with ExitStack() as admission:
+            require(admission.enter_context(task_journal.worker_claim(journal, 'ordinary')), '本批文件任务正在执行')
+            task['ordinary_worker_claim'] = True
+            task_journal.claim_transition(journal, observed, task, durable_json)
+            self.sessions.busy.add(plan['session_id'])
+            self.running_roots.add(path_key(plan['root']))
+            lease = admission.pop_all()
+
+        def run():
+            with lease:
+                worker()
+
+        if not background:
+            run()
+            return self.task(job_id)
+        accepted = dict(task)
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            failed = dict(task, status='package-failed', error=f'启动输出线程失败，可以按原范围重试：{exc}')
+            with lease:
+                try:
+                    self.organize_startup.record_failure(journal, task, failed, durable_json)
+                finally:
+                    self._release(plan)
+            return self.task(job_id)
+        return accepted
 
     def _release(self, plan):
         with self.guard:
             self.sessions.busy.discard(plan["session_id"])
             self.running_roots.discard(path_key(plan["root"]))
 
-    def _execute(self, plan, *, fault_after=None):
+    def _execute(self, plan, queued=None, *, fault_after=None):
         try:
             # Image streaming uses this same lock, so our own previews cannot hold
             # Windows file handles open while the transaction renames a picture.
             with self.sessions.lock:
-                return self._execute_transaction(plan, fault_after=fault_after)
+                return self._execute_transaction(plan, queued=queued, fault_after=fault_after)
         finally:
             self._release(plan)
 
-    def _execute_transaction(self, plan, **kwargs):
+    def _fail_before_organizing(self, plan, task, error):
         journal = self.task_path(plan['job_id']) / 'task.json'
+        failed = dict(task, status='organize-failed', error=str(error), recovery_status='prepared')
+        self.organize_startup.record_failure(journal, task, failed, durable_json)
+
+    def _execute_transaction(self, plan, *, queued=None, **kwargs):
+        journal = self.task_path(plan['job_id']) / 'task.json'
+        queued = queued if queued is not None else self.task(plan['job_id'])
+        task = dict(queued, status='running', stage='organizing')
+        if not self.organize_startup.begin(journal, queued, task, 'organize-failed', '请重新预览后执行。', durable_json):
+            return
         with ExitStack() as leases:
             try:
                 for root in dict.fromkeys([plan['root'], *plan['allowed_roots']]):
@@ -365,34 +635,31 @@ class Pipeline:
                 require(current['revision'] == plan['revision'], '预览之后布局已变更，请重新预览')
                 if plan.get('catalog_file'):
                     require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '映射文件在预览后已变化，请重新预览')
+                if plan['action'] == 'package' and plan.get('output_root'):
+                    output = Path(plan['output_root'])
+                    delivery = Path(plan['delivery_root'])
+                    require(output.is_dir() and output.resolve() == output, '输出目录已变化，请重新预览')
+                    require(delivery.parent == output and not delivery.is_symlink() and not delivery.exists()
+                            and delivery.resolve() == delivery,
+                            '本批输出目录已变化或被占用，请重新预览')
                 if 'draft_before' in plan:
                     require(current['root'] == plan['root'], '预览之后原图目录已变更，请重新预览')
-                    if plan['action'] == 'package':
-                        output = Path(plan['output_root'])
-                        delivery = Path(plan['delivery_root'])
-                        require(output.is_dir() and output.resolve() == output, '输出目录已变化，请重新预览')
-                        require(delivery.parent == output and not delivery.is_symlink() and not delivery.exists()
-                                and delivery.resolve() == delivery,
-                                '本批输出目录已变化或被占用，请重新预览')
                     before = dict(plan['before'])
                     if 'last_output_job' in current:
                         before['last_output_job'] = current['last_output_job']
                     plan = {**plan, 'draft_before': current, 'before': before}
             except (OSError, ValueError) as exc:
-                task = load_json(journal)
-                failed = dict(task, status='organize-failed', error=str(exc), recovery_status='prepared')
-                task_journal.compare_and_write(journal, task, failed, durable_json)
+                self._fail_before_organizing(plan, task, exc)
                 return
-            return self._execute_locked(plan, **kwargs)
+            return self._execute_locked(plan, task=task, **kwargs)
 
     def _export_confirmed_order(self, state, plan):
         if 'scope' in plan:
             state = {**state, 'scope': plan['scope']}
         return self.sessions.export(state, confirmed=True)
 
-    def _execute_locked(self, plan, *, fault_after=None):
+    def _execute_locked(self, plan, *, task, fault_after=None):
         job = self.task_path(plan["job_id"])
-        task = self.task(plan["job_id"])
         record_path = job / "organize-record.json"
         record = {"format": "glassbox-organize-record", "format_version": 3, "status": "prepared", "created_at": now(),
                   "session_id": plan["session_id"], "root": plan["root"], "allowed_roots": plan["allowed_roots"],
@@ -401,14 +668,14 @@ class Pipeline:
         committed = False
         try:
             durable_json(record_path, record)
-            task.update(status="running", stage="organizing")
-            durable_json(job / "task.json", task)
+            self.sessions.verify(plan['before'])
+            check_product = getattr(self.sessions, 'check_product', None)
+            if check_product and plan['action'] == 'package':
+                check_product(plan['before'])
+            transitioned = False
             try:
-                self.sessions.verify(plan["before"])
-                check_product = getattr(self.sessions, 'check_product', None)
-                if check_product and plan['action'] == 'package':
-                    check_product(plan['before'])
                 transition(record, record_path, "new", fault_after=fault_after)
+                transitioned = True
                 state = copy.deepcopy(plan["before"])
                 for row in state["files"]:
                     row["source_path"] = plan["desired"].get(row["id"], row["source_path"])
@@ -417,13 +684,15 @@ class Pipeline:
                 state["history"].append(plan["job_id"])
                 state.update(revision=state["revision"] + 1, last_job=plan["job_id"])
                 self.sessions.verify(state)
-                durable_json(job / "order-after-organize-v3.json", self._export_confirmed_order(state, plan))
+                snapshot = self._export_confirmed_order(state, plan)
+                snapshot['batch_snapshot'] = plan['job_id']
+                durable_json(job / "order-after-organize-v3.json", snapshot)
                 with (job / "file-changes.csv").open("w", encoding="utf-8-sig", newline="") as stream:
                     writer = csv.DictWriter(stream, fieldnames=["old", "new", "sha256", "size"], extrasaction="ignore")
                     writer.writeheader()
                     writer.writerows(record["entries"])
-                if draft_before is not None and record['status'] == 'prepared':
-                    # Even without a rename, interruption before recording the draft commit needs a recovery path.
+                if record['status'] == 'prepared':
+                    # Record the start of the draft commit even when there are no files to rename.
                     record['status'] = 'moving'
                     durable_json(record_path, record)
                 self.sessions.persist(state)
@@ -439,6 +708,8 @@ class Pipeline:
                             order=str(job / "order-after-organize-v3.json"))
                 durable_json(job / "task.json", task)
             except Exception as exc:
+                if not transitioned and record['status'] == 'prepared':
+                    raise
                 record["error"] = str(exc)
                 try:
                     transition(record, record_path, "old")
@@ -470,7 +741,8 @@ class Pipeline:
         order = package_order(state)
         write_json(job / "package-order-v2.json", order)
         output, report = image_zip.build(state["root"], order, plan["mapping"], job / "packages",
-                                        order_path=job / "package-order-v2.json", mapping_path=plan["catalog_file"])
+                                        order_path=job / "package-order-v2.json", mapping_path=plan["catalog_file"],
+                                        input_hashes={"mapping": plan["mapping_sha256"]})
         for index, item in enumerate(report["packages"], 1):
             old = output / item["name"]
             name = f"{state['product']}_ASIN_{index:02d}.zip"
@@ -487,6 +759,8 @@ class Pipeline:
     def retry_package(self, job_id, *, background=True):
         with self.guard, self.sessions.lock:
             task = self.task(job_id)
+            if task['status'] in {'packaged', 'images-ready'} and task.get('ordinary_output_recovered'):
+                return task
             require(task["status"] == "package-failed", "只有打包失败的批次可以重试 ZIP")
             require(not undo_work_running(task), '本批正在恢复命名')
             job = self.task_path(job_id)
@@ -498,9 +772,6 @@ class Pipeline:
             self.sessions.verify(state)
             observed = dict(task)
             task.update(status="queued", stage="packaging", worker_pid=os.getpid(), started_at=now())
-            task_journal.claim_transition(job / 'task.json', observed, task, durable_json)
-            self.sessions.busy.add(state["session_id"])
-            self.running_roots.add(path_key(state["root"]))
             def run():
                 try:
                     with self.sessions.lock, self.sessions.lock_session(state['session_id']):
@@ -515,11 +786,7 @@ class Pipeline:
                     durable_json(job / "task.json", latest)
                 finally:
                     self._release(plan)
-            if background:
-                threading.Thread(target=run, daemon=True).start()
-            else:
-                run()
-            return self.task(job_id)
+            return self._start_retry_worker(plan, task, observed, run, background=background)
 
     def _check_retry_product(self, state, plan, task):
         check = getattr(self.sessions, 'check_retry_product', None)
@@ -529,18 +796,74 @@ class Pipeline:
         if self.retry_mapping_guard:
             self.retry_mapping_guard(plan, state)
 
-    def _claim_undo_work(self, task):
-        require(not undo_work_running(task), '本批正在恢复命名')
+    def _committed_undo_state(self, task):
+        state = load_json(self.sessions.file(task['session_id']))
+        if (task['task_id'] not in state['history'] and
+                (task.get('undo_started_committed') or state['revision'] > task['undo_started_revision'])):
+            return state
+        return None
+
+    def _reconcile_organize_undo(self, journal, observed):
+        with task_journal.worker_claim(journal, 'undo') as available:
+            if not available:
+                return observed
+            current = load_json(journal)
+            if current != observed:
+                return current
+            record_path = journal.with_name('organize-record.json')
+            record = load_json(record_path)
+            state = self._committed_undo_state(current)
+            committed = False
+            if state is not None and record.get('session_id') == current['session_id'] and record.get('root') == state['root']:
+                try:
+                    allowed = self.sessions.allowed(state)
+                    by_id = {row['id']: row for row in state['files']}
+                    for entry in record['entries']:
+                        old = Path(entry['old'])
+                        in_scope(old, allowed)
+                        require(by_id[entry['id']]['source_path'] == str(old) and matches(old, entry),
+                                '恢复后的原图与整理记录不一致')
+                    self.sessions.verify_recorded_files(state)
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                else:
+                    committed = True
+            replacement = dict(current)
+            clear_undo_claim(replacement)
+            with task_journal.transaction(journal):
+                latest = load_json(journal)
+                if latest != current:
+                    return latest
+                if committed:
+                    if record['status'] != 'undone':
+                        record.update(status='undone', undone_at=now())
+                        durable_json(record_path, record)
+                    replacement.update(status='undone', stage='undone', recovery_status='undone')
+                else:
+                    if record['status'] == 'undone':
+                        record['status'] = 'needs-recovery'
+                        durable_json(record_path, record)
+                    replacement.update(recovery_status='needs-recovery', undo_recovery_pending=True)
+                durable_json(journal, replacement)
+                return replacement
+
+    @contextmanager
+    def _claim_undo_work(self, task, state):
         journal = self.task_path(task['task_id']) / 'task.json'
-        task_journal.claim_transition(journal, task, dict(task, undo_worker_pid=os.getpid()), durable_json)
-        return journal
+        with task_journal.worker_claim(journal, 'undo') as claimed:
+            require(claimed and not undo_work_running(task), '本批正在恢复命名')
+            replacement = undo_claim(task, state, 'organize')
+            replacement['undo_worker_pid'] = os.getpid()
+            task_journal.claim_transition(journal, task, replacement, durable_json)
+            yield journal
 
     @staticmethod
     def _finish_undo_work(journal, **changes):
         with task_journal.transaction(journal):
             latest = load_json(journal)
-            require(latest.get('undo_worker_pid') == os.getpid(), '本批恢复状态已变化，请刷新后重试')
-            latest.pop('undo_worker_pid')
+            require(latest.get('undo_worker_pid') == os.getpid() and latest.get('undo_worker_lock') == 'organize',
+                    '本批恢复状态已变化，请刷新后重试')
+            clear_undo_claim(latest)
             latest.update(changes)
             durable_json(journal, latest)
 
@@ -563,28 +886,32 @@ class Pipeline:
             if record["status"] == "applied":
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
                 self.sessions.verify(state)
-            journal = self._claim_undo_work(task)
-            changes = {}
-            try:
+                by_id = {row['id']: row for row in state['files']}
+                for item in record['entries']:
+                    require(Path(by_id[item['id']]['source_path']).name == Path(item['new']).name,
+                            '本批整理后图片名称已有变化，请先撤销较新的改名')
+            with self._claim_undo_work(task, state) as journal:
+                changes = {}
                 try:
                     transition(record, record_path, "old")
+                    before = load_json(self.task_path(job_id) / "plan-v3.json")["before"]
+                    before["revision"] = state["revision"] + 1
+                    before["last_job"] = before["history"][-1] if before["history"] else None
+                    self.sessions.verify_recorded_files(before)
+                    self.sessions.persist(before)
+                    record.update(status="undone", undone_at=now())
+                    durable_json(record_path, record)
+                    changes.update(status='undone', stage='undone', recovery_status='undone')
+                    return before
                 except Exception as exc:
                     record["undo_error"] = str(exc)
                     if record["status"] == "moving":
                         record["status"] = "needs-recovery"
+                    changes.update(recovery_status='needs-recovery', undo_recovery_pending=True)
                     durable_json(record_path, record)
                     raise
-                record.update(status="undone", undone_at=now())
-                durable_json(record_path, record)
-                before = load_json(self.task_path(job_id) / "plan-v3.json")["before"]
-                before["revision"] = state["revision"] + 1
-                before["last_job"] = before["history"][-1] if before["history"] else None
-                self.sessions.verify(before)
-                self.sessions.persist(before)
-                changes.update(status='undone', stage='undone')
-                return before
-            finally:
-                self._finish_undo_work(journal, **changes)
+                finally:
+                    self._finish_undo_work(journal, **changes)
 
 
 def package_order(state):

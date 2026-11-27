@@ -15,6 +15,14 @@ namespace GlassBox.ImageOrderer
         private readonly string profile;
         private readonly WebView2 view = new WebView2();
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
+        private const int CloseReplyTimeout = 10000;
+        private const int CloseSaveTimeout = 20000;
+        private enum ClosePhase { Acknowledgement, Save, Choice }
+        private readonly Timer closeWatchdog = new Timer();
+        private CoreWebView2 mainCore;
+        private string closeRequest;
+        private ClosePhase closePhase;
+        private bool closeApproved;
 
         public OrderWindow(Uri entryPoint, string profileDirectory)
         {
@@ -31,6 +39,12 @@ namespace GlassBox.ImageOrderer
             view.Dock = DockStyle.Fill;
             Controls.Add(view);
             Shown += Initialize;
+            FormClosing += CheckWindowClose;
+            FormClosed += (sender, args) => closeWatchdog.Dispose();
+            closeWatchdog.Tick += (sender, args) => {
+                if (closeWatchdog.Enabled)
+                    CloseCheckUnavailable();
+            };
         }
 
         private bool IsLocal(string url)
@@ -41,6 +55,94 @@ namespace GlassBox.ImageOrderer
                 candidate.Port == entry.Port && candidate.UserInfo.Length == 0;
         }
 
+        private bool IsHome(string url)
+        {
+            return IsLocal(url) && new Uri(url).AbsolutePath == "/";
+        }
+
+        private void CheckWindowClose(object sender, FormClosingEventArgs args)
+        {
+            var core = mainCore;
+            if (closeApproved || core == null || !IsHome(core.Source) ||
+                (args.CloseReason != CloseReason.UserClosing && args.CloseReason != CloseReason.None))
+                return;
+
+            args.Cancel = true;
+            if (closeRequest != null)
+                return;
+
+            closeRequest = Guid.NewGuid().ToString("N");
+            try
+            {
+                closePhase = ClosePhase.Acknowledgement;
+                PostCloseMessage(core, "glassbox-close-request", closeRequest);
+                closeWatchdog.Interval = CloseReplyTimeout;
+                closeWatchdog.Start();
+            }
+            catch (Exception)
+            {
+                CloseCheckUnavailable();
+            }
+        }
+
+        private void PostCloseMessage(CoreWebView2 core, string kind, string request)
+        {
+            core.PostWebMessageAsJson(json.Serialize(new { kind, request_id = request }));
+        }
+
+        private void CloseCheckUnavailable()
+        {
+            closeWatchdog.Stop();
+            var request = closeRequest;
+            closeRequest = null;
+            try
+            {
+                var core = mainCore;
+                if (request != null && core != null && IsHome(core.Source))
+                    PostCloseMessage(core, "glassbox-close-canceled", request);
+            }
+            catch (Exception) { }
+            MessageBox.Show(this, "暂时无法确认当前排图已保存。请在窗口内核对后再关闭。", "图序窗口",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private void ReceiveCloseReply(object kind, Dictionary<string, object> message)
+        {
+            object request;
+            if (closeRequest == null || !message.TryGetValue("request_id", out request) ||
+                !Object.Equals(request, closeRequest))
+                return;
+            if (Object.Equals(kind, "glassbox-close-started"))
+            {
+                if (closePhase == ClosePhase.Acknowledgement)
+                {
+                    closePhase = ClosePhase.Save;
+                    closeWatchdog.Stop();
+                    closeWatchdog.Interval = CloseSaveTimeout;
+                    closeWatchdog.Start();
+                }
+                return;
+            }
+            if (Object.Equals(kind, "glassbox-close-choice"))
+            {
+                if (closePhase == ClosePhase.Save)
+                {
+                    closePhase = ClosePhase.Choice;
+                    closeWatchdog.Stop();
+                }
+                return;
+            }
+
+            closeWatchdog.Stop();
+            closeRequest = null;
+            object approved;
+            if (message.TryGetValue("approved", out approved) && Object.Equals(approved, true))
+            {
+                closeApproved = true;
+                BeginInvoke(new Action(Close));
+            }
+        }
+
         private async void Initialize(object sender, EventArgs args)
         {
             try
@@ -49,6 +151,7 @@ namespace GlassBox.ImageOrderer
                 var environment = await CoreWebView2Environment.CreateAsync(null, profile, options);
                 await view.EnsureCoreWebView2Async(environment);
                 var core = view.CoreWebView2;
+                mainCore = core;
                 core.Settings.AreDevToolsEnabled = false;
                 core.Settings.AreHostObjectsAllowed = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
@@ -75,6 +178,7 @@ namespace GlassBox.ImageOrderer
             catch (Exception ex)
             {
                 MessageBox.Show(this, ex.Message, "图序窗口启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                closeApproved = true;
                 Close();
             }
         }
@@ -86,14 +190,22 @@ namespace GlassBox.ImageOrderer
 
         private void HandleDropMessage(CoreWebView2 core, CoreWebView2WebMessageReceivedEventArgs args)
         {
-            if (!IsLocal(args.Source) || new Uri(args.Source).AbsolutePath != "/" ||
-                !IsLocal(core.Source) || new Uri(core.Source).AbsolutePath != "/")
+            if (!IsHome(args.Source) || !IsHome(core.Source))
                 return;
             try
             {
                 var message = json.DeserializeObject(args.WebMessageAsJson) as Dictionary<string, object>;
                 object kind;
-                if (message == null || !message.TryGetValue("kind", out kind) || !Object.Equals(kind, "glassbox-drop"))
+                if (message == null || !message.TryGetValue("kind", out kind))
+                    return;
+                if (Object.Equals(kind, "glassbox-close-started") || Object.Equals(kind, "glassbox-close-choice") ||
+                    Object.Equals(kind, "glassbox-close-result"))
+                {
+                    if (ReferenceEquals(core, mainCore))
+                        ReceiveCloseReply(kind, message);
+                    return;
+                }
+                if (!Object.Equals(kind, "glassbox-drop"))
                     return;
                 var paths = new List<string>();
                 foreach (var item in args.AdditionalObjects)

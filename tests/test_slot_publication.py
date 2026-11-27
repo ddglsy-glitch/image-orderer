@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
 import unittest
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from PIL import Image
@@ -22,9 +24,12 @@ LEGACY_SCRIPTS = Path(os.environ.get(
 sys.path.insert(0, str(SCRIPTS))
 
 from catalog_v31 import Reports
-from image_zip import sha256
+from export_v33 import COMPLETION_RECEIPT, SLOT_WORKER
+from image_zip import InputError, load_json, sha256
 from pipeline_v34 import Pipeline
+from rename_files import durable_json
 from session_v34 import Sessions
+from task_journal import worker_claim
 
 
 WORKER = r"""
@@ -101,6 +106,7 @@ class SlotPublicationTests(unittest.TestCase):
         directory = TemporaryDirectory(prefix='image-orderer-commit-')
         self.addCleanup(directory.cleanup)
         base = Path(directory.name).resolve()
+        self.enterContext(patch.dict(os.environ, {'IMAGE_ORDERER_TEST_STATE_ROOT': str(base / 'coordination')}))
         self.photos = base / 'ME42 photos'
         self.output = base / 'out'
         self.workspace = base / 'workspace'
@@ -163,14 +169,107 @@ class SlotPublicationTests(unittest.TestCase):
 
     def test_interruption_after_image_publication_adopts_exact_output(self):
         plan = self.plan('images')
-        stage = self.interrupt(plan, 'after-publication')
+        run = self.worker(plan['preview_id'], 'after-publication')
+        self.assertEqual(run.returncode, 73, run.stderr)
+        stage = self.stage(plan)
         final = Path(plan['delivery_root'])
         self.assertEqual({p.name for p in final.iterdir()}, {'ASIN图片'})
         files = {p.name: (sha256(p), p.stat().st_mtime_ns) for p in (final / 'ASIN图片').iterdir()}
-        task = self.retry(plan, 'images-ready')
+        old_source = self.photos / 'Red (1).png'
+        old_source.rename(self.photos.parent / 'moved.png')
+        Image.new('RGB', (2, 2), 'blue').save(old_source)
+        with patch.object(self.sessions, 'load', side_effect=AssertionError('recovery must not load the live draft')):
+            task = self.pipeline.task(plan['job_id'])
+            self.assertEqual(task['status'], 'images-ready', task)
+            self.assertTrue(task['recovered_slot_publication'])
+            self.assertEqual(self.retry(plan, 'images-ready'), task)
         self.assertEqual(Path(task['images_dir']), final / 'ASIN图片')
         self.assertEqual({p.name: (sha256(p), p.stat().st_mtime_ns) for p in (final / 'ASIN图片').iterdir()}, files)
         self.assertFalse(stage.exists())
+
+    def test_published_zip_survives_a_draft_edit_and_an_older_failed_status(self):
+        plan = self.plan()
+        run = self.worker(plan['preview_id'], 'after-publication')
+        self.assertEqual(run.returncode, 73, run.stderr)
+        job = self.pipeline.task_path(plan['job_id'])
+        task_file = job / 'task.json'
+        observed = load_json(task_file)
+        self.assertEqual(observed['status'], 'running')
+        with worker_claim(task_file, SLOT_WORKER) as active:
+            self.assertTrue(active)
+            self.assertEqual(self.pipeline.task(plan['job_id']), observed)
+        durable_json(task_file, {**observed, 'status': 'package-failed', 'error': 'older interrupted status'})
+        draft = self.sessions.file(self.session)
+        state = load_json(draft)
+        for row in state['files']:
+            row['position'] = None
+        state['revision'] += 1
+        durable_json(draft, state)
+        previous = draft.read_bytes()
+        package, = Path(plan['delivery_root']).glob('*.zip')
+        fingerprint = sha256(package), package.stat().st_ino, package.stat().st_mtime_ns
+
+        with patch.object(self.sessions, 'load', side_effect=AssertionError('recovery must not load the live draft')):
+            task = self.pipeline.task(plan['job_id'])
+        self.assertEqual(task['status'], 'packaged', task)
+        self.assertTrue(task['recovered_slot_publication'])
+        self.assertNotIn('error', task)
+        self.assertEqual(draft.read_bytes(), previous)
+        self.assertEqual((sha256(package), package.stat().st_ino, package.stat().st_mtime_ns), fingerprint)
+        self.assert_zip_matches(task, plan)
+
+    def test_recovery_preserves_a_moved_delivery_and_rejects_a_replacement_folder(self):
+        plan = self.plan()
+        run = self.worker(plan['preview_id'], 'after-publication')
+        self.assertEqual(run.returncode, 73, run.stderr)
+        final = Path(plan['delivery_root'])
+        moved = self.output / 'separately moved output'
+        final.rename(moved)
+        final.mkdir()
+        old_package, = moved.glob('*.zip')
+        new_package = final / old_package.name
+        copyfile(old_package, new_package)
+        self.assertEqual(sha256(old_package), sha256(new_package))
+        task = self.pipeline.task(plan['job_id'])
+        self.assertEqual(task['status'], 'package-failed')
+        self.assertIn('交付凭据不一致', task['error'])
+        self.assertTrue(old_package.is_file())
+        self.assertTrue(new_package.is_file())
+
+    def test_published_legacy_slot_can_be_recovered_without_the_new_receipt(self):
+        plan = self.plan()
+        plan.pop('completion_receipt_format')
+        plan.pop('zip_writer')
+        durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
+        run = self.worker(plan['preview_id'], 'after-publication')
+        self.assertEqual(run.returncode, 73, run.stderr)
+        receipt = self.pipeline.task_path(plan['job_id']) / COMPLETION_RECEIPT
+        receipt.unlink()
+        (self.photos / 'Red (1).png').unlink()
+        task = self.pipeline.task(plan['job_id'])
+        self.assertEqual(task['status'], 'packaged', task)
+        self.assert_zip_matches(task, plan)
+
+    def test_slot_preview_and_retry_recheck_unsupported_legacy_file_bytes(self):
+        source = self.photos / 'Red (1).png'
+        Image.new('RGB', (2, 2), 'blue').save(source, format='JPEG')
+        state = self.sessions.open_root(self.photos)
+        self.session = state['session_id']
+        rows = state['files']
+        legacy = next(row for row in rows if row['source_path'] == str(source))
+        still_valid = next(row for row in rows if row is not legacy)
+        legacy.update(supported=True, preview_error=None, position=1)
+        still_valid['position'] = 2
+        durable_json(self.sessions.file(self.session), state)
+        with self.assertRaisesRegex(InputError, '扩展名与实际 JPEG'):
+            self.plan()
+        with (patch('export_v33.require_image'), patch('export_v33.SlotExport._write_archives', side_effect=OSError('synthetic failure'))):
+            plan = self.plan()
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed', failed)
+        with self.assertRaisesRegex(InputError, '扩展名与实际 JPEG'):
+            self.retry(plan)
+        self.assertFalse(Path(plan['delivery_root']).exists())
 
     def test_interruption_before_marker_cannot_leave_canonical_stage_unowned(self):
         plan = self.plan()
@@ -180,6 +279,8 @@ class SlotPublicationTests(unittest.TestCase):
 
     def test_pre_change_unmarked_exact_output_is_adopted_without_rewrite(self):
         plan = self.plan()
+        plan.pop('completion_receipt_format')
+        durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
         stage = self.stage(plan)
         stage.mkdir()
         old_package = stage / 'ME42_ASIN_01.zip'
@@ -198,6 +299,9 @@ class SlotPublicationTests(unittest.TestCase):
         if not (LEGACY_SCRIPTS / 'pipeline_v33.py').is_file():
             self.skipTest('Set IMAGE_ORDERER_LEGACY_SCRIPTS to the frozen 3.3.1 scripts directory')
         plan = self.plan()
+        plan.pop('completion_receipt_format')
+        plan.pop('zip_writer')
+        durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
         stage = self.interrupt(plan, 'legacy-publication', scripts=LEGACY_SCRIPTS)
         self.assertFalse((stage / '.owner-v33.json').exists())
         old_package = stage / 'ME42_ASIN_01.zip'

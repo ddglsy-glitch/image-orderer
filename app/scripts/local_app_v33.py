@@ -34,6 +34,7 @@ class LocalServer(previous.LocalServer):
         self.picker = lambda: self.pick('images')
         self.token = token or secrets.token_hex(32)
         self.picker_lock = threading.Lock()
+        self.zip_downloads = previous.ZipDownloadStatus()
         legacy.ThreadingHTTPServer.__init__(self, ('127.0.0.1', port), Handler)
         self.origin = f'http://127.0.0.1:{self.server_port}'
 
@@ -41,6 +42,28 @@ class LocalServer(previous.LocalServer):
 def export_public(plan):
     return {k: plan[k] for k in ('preview_id', 'job_id', 'session_id', 'operation', 'root', 'colors', 'slots',
                                  'action', 'output_mode', 'missing', 'source_files', 'entries', 'output_count', 'asin_count', 'delivery_root')}
+
+
+def preparation_history(preparation):
+    tasks, warnings, dated = [], [], []
+    for path in preparation.tasks.glob('*/task.json'):
+        try:
+            dated.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            warnings.append(path.parent.name)
+    for _, path in sorted(dated, reverse=True):
+        task_id = path.parent.name
+        try:
+            task = preparation.task(task_id)
+            require(task['task_id'] == task_id and task['mode'] in {'merge', 'suffix'}
+                    and isinstance(task['status'], str), '本机准备批次记录不完整')
+        except (OSError, ValueError, KeyError, TypeError):
+            warnings.append(task_id)
+            continue
+        tasks.append(task)
+        if len(tasks) == 15:
+            break
+    return tasks, warnings
 
 
 class Handler(previous.Handler):
@@ -65,8 +88,9 @@ class Handler(previous.Handler):
             elif url.path == '/assets/addons-v33.js':
                 self.send_data((ASSETS / 'addons-v33.js').read_bytes(), content_type='text/javascript; charset=utf-8')
             elif url.path == '/api/prep-recent':
-                paths = sorted(self.server.preparation.tasks.glob('*/task.json'), key=lambda p:p.stat().st_mtime, reverse=True)[:15]
-                self.send_data([self.server.preparation.task(p.parent.name) for p in paths])
+                tasks, warnings = preparation_history(self.server.preparation)
+                details = parse_qs(url.query).get('details') == ['1']
+                self.send_data({'tasks': tasks, 'warnings': warnings} if details else tasks)
             else:
                 self.send_data(self.server.preparation.task(url.path.split('/')[-1]))
         except (BrokenPipeError, ConnectionResetError):
@@ -87,9 +111,9 @@ class Handler(previous.Handler):
                 result = self.server.preparation.prepare(data['mode'], sources=data.get('sources'), root=data.get('root'),
                     output_root=data.get('output_root'), suffix=data.get('suffix', '-'), session_id=data.get('session_id'))
             elif path == '/api/prep-run':
-                result = self.server.preparation.start(data['preview_id'])
+                result = self.server.accept_operation(self.server.preparation.start, data['preview_id'])
             elif path == '/api/prep-undo':
-                result = self.server.preparation.undo(data['job_id'])
+                result = self.server.accept_operation(self.server.preparation.undo, data['job_id'])
             elif path == '/api/prep-open':
                 task = self.server.preparation.task(data['job_id'])
                 plan = load_json(self.server.preparation.task_dir(task['task_id']) / 'plan.json')

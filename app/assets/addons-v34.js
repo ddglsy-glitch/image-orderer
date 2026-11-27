@@ -1,6 +1,9 @@
 'use strict';
 
 const nativeDrop = {busy: false, plan: null, depth: 0};
+const nativeCloseSaveTimeout = 10000;
+let nativeCloseRequest, nativeCloseSave, nativeCloseLocked = false;
+let serviceExitState = 'idle';
 const fileName = path => String(path || '').split(/[\\/]/).pop();
 
 const colorSwatches = {
@@ -30,23 +33,35 @@ function prettyTime(value) {
   return Number.isNaN(+date) ? '' : date.toLocaleString('zh-CN', {hour12:false, timeZone:'Asia/Shanghai'});
 }
 
-recent = async function() {
-  const values = await api('/api/recent');
-  $('recent').innerHTML = values.map(row => {
+recent = function() {
+  return renderRecentDrafts(row => {
     const name = fileName(row.root), sku = row.product && name !== row.product ? row.product + ' · ' : '';
     return `<button class="recent" data-session="${esc(row.session_id)}" title="${esc(row.root)}"><b>${esc(name)}</b><br><small>${esc(sku + prettyTime(row.updated_at))}</small></button>`;
-  }).join('') || '<small>还没有排图记录。</small>';
+  });
 };
 
 const previousRender34 = render;
 render = function() {
   previousRender34();
   $('task-heading').hidden = $('task-sidebar').hidden = !S.session;
-  const navigationLocked = (S.working && !canLeaveFailedSync()) || nativeDrop.busy;
+  const navigationLocked = (S.batchWorking && !canLeaveFailedSync()) || nativeDrop.busy || serviceExitState !== 'idle';
   $('end-session').disabled = navigationLocked;
   for (const button of $('recent').querySelectorAll('button')) button.disabled = navigationLocked;
+  const conflict = Boolean(S.session?.save_conflict);
+  $('draft-save-conflict').hidden = !conflict;
+  if (conflict) {
+    const unsaved = S.saved !== S.dirty;
+    $('draft-conflict-message').textContent = unsaved ? '本机草稿已有新版本。这个窗口里的排图修改尚未保存。' : '本机草稿已有新版本，请重新载入任务。';
+    $('draft-backup').hidden = !unsaved;
+    $('draft-backup').disabled = navigationLocked;
+    $('draft-reload').disabled = navigationLocked;
+    for (const id of ['open-folder','open-path']) $(id).disabled = navigationLocked;
+  }
   const recovery = $('drop-recovery-warning');
-  recovery.textContent = S.session?.drop_recovery_warning || '';
+  recovery.textContent = [
+    S.session?.drop_recovery_warning,
+    S.session?.preparation_sync_pending && '这个草稿的图片名称待同步。请在「文件夹准备」继续核对本批，再编辑草稿。',
+  ].filter(Boolean).join(' ');
   recovery.hidden = !recovery.textContent;
   if (S.session) {
     $('folder-title').textContent = S.session.product || fileName(S.session.root);
@@ -251,7 +266,7 @@ renderResult = function() {
     primary.push(button('retry-output','重试上一次失败输出'));
   const version = outputVersion(job);
   const query = version ? '?version=' + encodeURIComponent(version) : '';
-  const links = zips.map((p,i) => `<a href="/api/download/${esc(job.task_id)}/${i}${esc(query)}">${esc(fileName(p))}</a>`);
+  const links = zips.map((p,i) => `<a data-zip-download download href="/api/download/${esc(job.task_id)}/${i}${esc(query)}">${esc(fileName(p))}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
   if (job.operation !== 'export-only' && ['organized','packaged','images-ready','package-failed'].includes(status)
       && job.naming_undo_status !== 'undone' && job.recovery_status !== 'needs-recovery') links.push(button('undo','撤销本批命名'));
@@ -265,6 +280,32 @@ renderResult = function() {
       `<details class="result-info"${isOpen ? ' open':''}><summary>本批详情</summary><p>${esc(scope)}</p>${path?`<p class="path">${esc(path)}</p>`:''}<div class="actions">${links.join('')}</div></details>`);
 };
 
+async function downloadZip(link) {
+  const request = crypto.randomUUID().replaceAll('-', '');
+  const url = new URL(link.href);
+  url.searchParams.set('request', request);
+  const nativeLink = document.createElement('a');
+  nativeLink.href = url.href;
+  nativeLink.download = '';
+  document.body.append(nativeLink);
+  try { nativeLink.click(); }
+  finally { nativeLink.remove(); }
+  const deadline = Date.now() + 180000;
+  while (Date.now() < deadline) {
+    const result = await api('/api/download-status/' + request);
+    if (result.status === 'started') return;
+    if (result.status === 'failed') throw Error(result.error || 'ZIP 无法下载');
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  throw Error('等待 ZIP 校验超时，请检查本机服务或从输出目录打开。');
+}
+$('result').addEventListener('click', event => {
+  const link = event.target.closest('[data-zip-download]');
+  if (!link) return;
+  event.preventDefault();
+  downloadZip(link).catch(error => notice('下载 ZIP 失败：' + error.message, true));
+});
+
 function hideDropHint() {
   nativeDrop.depth = 0;
   $('external-drop-hint').hidden = true;
@@ -274,11 +315,14 @@ function externalFiles(event) {
   return types.includes('Files') && !types.includes('application/x-glassbox-image') && !dragId;
 }
 function mayReceiveDrop() {
-  return !S.working && !nativeDrop.busy && $('busy').hidden && !document.querySelector('dialog[open]');
+  return serviceExitState === 'idle' && !S.working && !nativeDrop.busy && $('busy').hidden && !document.querySelector('dialog[open]');
 }
 function mayLeaveSession() {
-  return mayReceiveDrop() || (canLeaveFailedSync() && !nativeDrop.busy &&
-    $('busy').hidden && !document.querySelector('dialog[open]'));
+  return serviceExitState === 'idle' && (!S.batchWorking || canLeaveFailedSync()) && !nativeDrop.busy &&
+    $('busy').hidden && !document.querySelector('dialog[open]');
+}
+function mayOpenFolder() {
+  return S.session?.save_conflict ? mayLeaveSession() : mayReceiveDrop();
 }
 document.addEventListener('dragenter', event => {
   if (!externalFiles(event)) return;
@@ -325,6 +369,7 @@ async function installDropSession(plan, state) {
     S.checked = checked;
     S.failed = failed;
     render();
+    refreshRetryStatus(state, true);
   } else {
     await installSession(state);
     window.scrollTo({top:0});
@@ -381,13 +426,14 @@ function describeDrop(plan) {
 }
 
 async function receivePaths(paths, append=true) {
-  if (!mayReceiveDrop()) return;
+  if (!(append ? mayReceiveDrop() : mayOpenFolder())) return;
   if (!Array.isArray(paths) || !paths.length || paths.some(p=>typeof p !== 'string' || !p.trim())) throw Error('请拖入本地图片或文件夹。');
   nativeDrop.busy = true;
   busy(true,'正在读取拖入的素材…');
   try {
     await scopeQueue.catch(()=>{});
-    await flush();
+    if (append) await flush();
+    else if (!await flushBeforeLeaving()) return;
     const plan = await api('/api/drop/preview',{paths,session_id:append ? S.session?.session_id : undefined});
     if (plan.kind === 'merge') {
       if (showPendingPreparation()) return;
@@ -397,8 +443,8 @@ async function receivePaths(paths, append=true) {
       $('prep-table').hidden = true;
       T33.prepTask = null;
       prepMode(); renderPrepTask();
-      await prepHistory();
       $('prep-dialog').showModal();
+      await prepHistory();
     } else if (plan.kind === 'resume' || plan.copy_count > 0) {
       describeDrop(plan);
     } else if (plan.kind === 'append' && !plan.added_count) {
@@ -422,14 +468,114 @@ for (const [id,choice] of [['drop-new','new'],['drop-resume','resume'],['drop-ap
 }
 $('drop-dialog').addEventListener('cancel', e => { if (nativeDrop.busy) e.preventDefault(); });
 $('drop-dialog').addEventListener('close', () => { nativeDrop.plan = null; });
+function releaseNativeCloseControls() {
+  if (nativeCloseRequest || nativeCloseSave || !nativeCloseLocked) return;
+  nativeCloseLocked = false;
+  S.working = false;
+  busy(false);
+  render();
+}
+
+function beginNativeCloseSave() {
+  if (nativeCloseSave) return nativeCloseSave;
+  nativeCloseLocked = true;
+  busy(true, '正在保存当前排图…');
+  const save = {timedOut:false};
+  nativeCloseSave = save;
+  save.outcome = scopeQueue.catch(()=>{}).then(async () => {
+    S.working = true;
+    render();
+    await flush();
+  }).then(
+    () => ({saved:true}),
+    error => ({error}),
+  ).then(outcome => {
+    nativeCloseSave = null;
+    releaseNativeCloseControls();
+    return outcome;
+  });
+  return save;
+}
+
+function cancelNativeClose(request) {
+  const attempt = nativeCloseRequest;
+  if (!attempt || attempt.id !== request) return;
+  nativeCloseRequest = null;
+  attempt.cancel({canceled:true});
+  const dialog = $('draft-discard-dialog');
+  if (attempt.choosing && dialog?.open) dialog.close();
+  releaseNativeCloseControls();
+}
+
+async function requestNativeClose(request, bridge) {
+  if (typeof request !== 'string' || nativeCloseRequest) return;
+  const attempt = {id:request, choosing:false};
+  const canceled = new Promise(resolve => { attempt.cancel = resolve; });
+  nativeCloseRequest = attempt;
+  let approved = false, timer;
+  try {
+    bridge.postMessage({kind:'glassbox-close-started', request_id:request});
+    if (serviceExitState === 'confirmed') {
+      approved = true;
+      return;
+    }
+    if (!nativeCloseSave && !mayLeaveSession()) {
+      notice('请完成或关闭当前操作后，再关闭图序窗口。', true);
+      return;
+    }
+    const save = beginNativeCloseSave();
+    const outcome = save.timedOut ? {timedOut:true} : await Promise.race([
+      save.outcome,
+      canceled,
+      new Promise(resolve => { timer = setTimeout(() => {
+        save.timedOut = true;
+        resolve({timedOut:true});
+      }, nativeCloseSaveTimeout); }),
+    ]);
+    clearTimeout(timer);
+    if (outcome.canceled || nativeCloseRequest !== attempt) return;
+    const conflict = S.session?.save_conflict && outcome.error?.message === DRAFT_REVISION_CONFLICT;
+    if (outcome.saved || (conflict && S.saved === S.dirty)) {
+      approved = true;
+      return;
+    }
+    let message;
+    if (outcome.timedOut) {
+      busy(true, '保存仍在等待回执。可再次点击关闭窗口。');
+      message = '保存尚未收到回执。你可以保留当前排图并稍后再关闭，或停止等待并关闭窗口。已发出的保存请求仍可能完成。';
+    } else if (!conflict) {
+      if (S.saved === S.dirty) throw outcome.error;
+      message = '保存失败（' + outcome.error.message + '）。可以保留当前排图稍后重试，或放弃尚未保存的修改并关闭窗口。';
+    }
+    attempt.choosing = true;
+    const choice = confirmDraftDiscard(message);
+    bridge.postMessage({kind:'glassbox-close-choice', request_id:request});
+    approved = await Promise.race([choice, canceled]) === true;
+  } catch (error) {
+    notice('当前排图保存失败，窗口保持打开：' + error.message, true);
+  } finally {
+    clearTimeout(timer);
+    if (nativeCloseRequest === attempt) {
+      try {
+        bridge.postMessage({kind:'glassbox-close-result', request_id:request, approved});
+      } catch (error) {
+        approved = false;
+        notice('暂时无法关闭图序窗口：' + error.message, true);
+      }
+      if (!approved) cancelNativeClose(request);
+    }
+  }
+}
 window.chrome?.webview?.addEventListener('message', event => {
   const message = event.data;
+  if (message?.kind === 'glassbox-close-request') void requestNativeClose(message.request_id, window.chrome.webview);
+  if (message?.kind === 'glassbox-close-canceled') cancelNativeClose(message.request_id);
   if (message?.kind === 'glassbox-paths') receivePaths(message.paths).catch(e=>notice(e.message,true));
   if (message?.kind === 'glassbox-drop-error') notice(message.error,true);
 });
 
 async function pickFolder34() {
-  if (!mayReceiveDrop()) return;
+  if (!mayOpenFolder()) return;
   busy(true,'请选择商品图片目录…');
   let selection;
   try { selection = await api('/api/select',{kind:'images'}); }
@@ -440,7 +586,63 @@ $('open-folder').onclick = $('open-empty').onclick = guarded(pickFolder34);
 $('open-path').onclick = guarded(() => receivePaths([$('input-path').value.trim().replace(/^"|"$/g,'')],false));
 $('recent').onclick = guarded(e => {
   const button = e.target.closest('[data-session]');
-  if (button && mayLeaveSession()) return loadSession(button.dataset.session);
+  if (!button || !mayLeaveSession()) return;
+  if (S.session?.preparation_sync_pending && button.dataset.session === S.session.session_id) return showPendingPreparation();
+  return loadSession(button.dataset.session);
+});
+$('draft-discard-confirm').onclick = () => $('draft-discard-dialog').close('discard');
+$('draft-reload').onclick = guarded(() => {
+  if (S.session?.save_conflict && mayLeaveSession()) return loadSession(S.session.session_id);
+});
+$('draft-backup').onclick = guarded(() => {
+  const session = S.session;
+  if (!session?.save_conflict || S.saved === S.dirty) return;
+  const backup = {
+    format: 'glassbox-layout-reference',
+    purpose: '未保存排图查看备份，供手工对照',
+    exported_at: new Date().toISOString(),
+    task_id: session.session_id,
+    source_root: session.root,
+    draft_revision: session.revision,
+    product: session.product,
+    scope: S.scope,
+    extra_colors: S.extra,
+    files: S.files.map(f => ({
+      source_path: f.source_path, color: f.color, slot: f.position === null ? null : M.slot(f.position),
+    })),
+  };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], {type:'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName(session.root) + '-未保存排图-查看备份.json';
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  notice('已下载排图查看备份，供手工对照。');
+});
+
+$('exit-button').onclick = guarded(async () => {
+  if (!mayLeaveSession()) return;
+  serviceExitState = 'pending';
+  busy(true, '正在保存排图并退出本机服务…');
+  let locked = false;
+  try {
+    await scopeQueue.catch(()=>{});
+    S.working = locked = true;
+    render();
+    await flush();
+    const result = await api('/api/exit', {});
+    if (result.status !== 'stopping') throw Error('本机服务没有确认退出。');
+    serviceExitState = 'confirmed';
+    busy(true, '本机工具已退出，可以关闭窗口。');
+  } finally {
+    if (serviceExitState !== 'confirmed') {
+      serviceExitState = 'idle';
+      busy(false);
+      if (locked) { S.working = false; render(); }
+    }
+  }
 });
 
 $('end-session').onclick = guarded(async () => {
@@ -449,7 +651,8 @@ $('end-session').onclick = guarded(async () => {
   busy(true,'正在保存本次排图…');
   try {
     await scopeQueue.catch(()=>{});
-    await flush();
+    if (!await flushBeforeLeaving()) return;
+    const conflict = S.session.save_conflict;
     localStorage.removeItem('glassbox-v32-last');
     S.session = null;
     S.files = []; S.extra = []; S.history = [];
@@ -459,7 +662,7 @@ $('end-session').onclick = guarded(async () => {
     $('more-actions').open = false;
     renderResult(); render();
     window.scrollTo({top:0});
-    await recent(); notice('本次已保存，可以拖入下一款。');
+    await recent(); notice(conflict ? '本次已结束，可以拖入下一款。' : '本次已保存，可以拖入下一款。');
   } finally { nativeDrop.busy = false; busy(false); render(); }
 });
 

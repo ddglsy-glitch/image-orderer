@@ -80,15 +80,5 @@ def mapping_for_colors(rows, product, colors):
 def normalize_mapping(mapping, groups, scope):
     require(len({color_key(group['label']) for group in groups}) == len(groups),
             '所选颜色标准化后冲突，请先核对颜色，再生成图片或 ZIP')
-    result = image_zip.normalize_mapping(mapping, groups)
-    asins = {asin for values in result.values() for asin in values}
     other = '范围外颜色' if scope['mode'] == 'colors' else '本次未输出的颜色'
-    for color, values in mapping.items():
-        if color_key(color) in result:
-            continue
-        if isinstance(values, str):
-            values = [values]
-        if isinstance(values, list):
-            require(not any(isinstance(asin, str) and asin.strip().upper() in asins for asin in values),
-                    f'所选 ASIN 同时对应{other}，须先核对冲突')
-    return result
+    return image_zip.normalize_mapping(mapping, groups, other=other)

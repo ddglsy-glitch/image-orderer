@@ -2,6 +2,7 @@
 import argparse
 import hmac
 import json
+import os
 import secrets
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -11,8 +12,9 @@ from catalog_data import color_spelling
 from catalog_v31 import Reports
 from drops_v34 import Drops
 from image_zip import InputError, color_key, require
+from launch_support import SAFE_EXIT_PROTOCOL, source_fingerprint
 from local_app_v3 import ThreadingHTTPServer
-from local_app_v32 import native_picker
+from local_app_v32 import ZipDownloadStatus, native_picker
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
 from session_v34 import Sessions, VERSION
@@ -32,8 +34,11 @@ def session_color_keys(state):
 
 class LocalServer(previous.LocalServer):
     version = VERSION
+    # The inherited exit route and batch admission share the pipeline guard.
+    shutdown_protocol = SAFE_EXIT_PROTOCOL
 
     def __init__(self, workspace, *, port=0, picker=None, token=None):
+        self.source_fingerprint = source_fingerprint()
         self.sessions = Sessions(workspace)
         self.pipeline = Pipeline(self.sessions)
         self.preparation = Preparation(self.sessions, self.pipeline)
@@ -43,6 +48,7 @@ class LocalServer(previous.LocalServer):
         self.picker = lambda: self.pick('images')
         self.token = token or secrets.token_hex(32)
         self.picker_lock = threading.Lock()
+        self.zip_downloads = ZipDownloadStatus()
         ThreadingHTTPServer.__init__(self, ('127.0.0.1', port), Handler)
         self.origin = f'http://127.0.0.1:{self.server_port}'
 
@@ -90,7 +96,9 @@ class Handler(previous.Handler):
                     self.send_data((previous.ASSETS / url.path.split('/')[-1]).read_bytes(),
                                    content_type=assets[url.path] + '; charset=utf-8')
                 else:
-                    self.send_data(dict(version=VERSION, workspace=str(self.server.sessions.workspace), status='ok'))
+                    self.send_data(dict(version=VERSION, workspace=str(self.server.sessions.workspace), status='ok',
+                                        source_fingerprint=self.server.source_fingerprint, pid=os.getpid(),
+                                        shutdown_protocol=self.server.shutdown_protocol))
         except (InputError, ValueError, OSError) as exc:
             self.send_data({'error': str(exc)}, 400)
 
@@ -108,7 +116,7 @@ class Handler(previous.Handler):
             elif path == '/api/drop/preview':
                 result = self.server.drops.preview(data['paths'], data.get('session_id'))
             else:
-                result = self.server.drops.apply(data['preview_id'], data.get('choice'))
+                result = self.server.accept_operation(self.server.drops.apply, data['preview_id'], data.get('choice'))
             self.send_data(result)
         except (InputError, ValueError, KeyError, TypeError, OSError) as exc:
             self.send_data({'error': str(exc)}, 400)

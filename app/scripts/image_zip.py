@@ -9,6 +9,8 @@ import threading
 import unicodedata
 import uuid
 import zipfile
+import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -45,25 +47,51 @@ def write_json(path, value):
         Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def read_verified_input(path, read, *args, **kwargs):
+    digest = sha256(path)
+    value = read(path, *args, **kwargs)
+    require(sha256(path) == digest, f"读取期间输入文件发生变化：{Path(path).name}")
+    return value, digest
+
+
+def verify_inputs(paths, digests):
+    for key, path in paths.items():
+        if path:
+            require(sha256(path) == digests[key], f"打包输入文件发生变化，请重新核对：{Path(path).name}")
+
+
 def color_key(value):
     return "".join(c for c in unicodedata.normalize("NFKC", str(value)).casefold() if c.isalnum())
 
 
-def safe_source(root, relative):
+def color_spelling(value):
+    """Compare cosmetic spelling differences while preserving punctuation."""
+    return "".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _relative_source_path(root, relative):
     require(isinstance(relative, str) and relative and "\\" not in relative and ":" not in relative,
             f"无效相对路径：{relative!r}")
     posix = PurePosixPath(relative)
     require(not posix.is_absolute() and all(p not in {".", ".."} for p in relative.split("/"))
             and str(posix) == relative, f"无效相对路径：{relative}")
-    path = root.joinpath(*posix.parts)
+    return root.joinpath(*posix.parts)
+
+
+def safe_source(root, relative):
+    path = _relative_source_path(root, relative)
     require(path.resolve().is_relative_to(root), f"文件超出图片目录：{relative}")
     require(path.is_file(), f"源文件缺失：{relative}")
     return path
 
 
 def validate_order(root, order, *, selected_files=False):
-    root = Path(root).resolve()
-    require(root.is_dir(), "图片目录不存在")
+    return _order_inputs(Path(root).resolve(), order, selected_files=selected_files, verify_files=True)
+
+
+def _order_inputs(root, order, *, selected_files=False, verify_files):
+    if verify_files:
+        require(root.is_dir(), "图片目录不存在")
     require(isinstance(order, dict) and order.get("format") == "glassbox-image-order"
             and type(order.get("format_version")) is int and order["format_version"] in {1, 2},
             "不支持的排序单格式或版本")
@@ -80,16 +108,16 @@ def validate_order(root, order, *, selected_files=False):
     for record in records:
         require(isinstance(record, dict), "无效的图片记录")
         relative = record.get("path")
-        path = safe_source(root, relative)
+        path = safe_source(root, relative) if verify_files else _relative_source_path(root, relative)
         require(relative not in files, f"排序单重复源文件：{relative}")
         require(path.suffix.lower() in PHOTO_EXT, f"非图片文件：{relative}")
-        require(type(record.get("size")) is int and path.stat().st_size == record["size"],
-                f"源文件大小已变化：{relative}")
+        require(type(record.get("size")) is int and record["size"] >= 0
+                and (not verify_files or path.stat().st_size == record["size"]), f"源文件大小已变化：{relative}")
         require(isinstance(record.get("sha256"), str)
                 and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]), f"缺少有效 SHA-256：{relative}")
-        require(sha256(path) == record["sha256"], f"源文件内容已变化：{relative}")
+        require(not verify_files or sha256(path) == record["sha256"], f"源文件内容已变化：{relative}")
         files[relative] = {**record, "source": path}
-    if not selected_files:
+    if verify_files and not selected_files:
         current = {p.relative_to(root).as_posix() for p in root.rglob("*")
                    if p.is_file() and p.suffix.lower() in PHOTO_EXT}
         require(current == set(files), "目录图片清单变化，请重新选目录并确认。新增："
@@ -150,7 +178,29 @@ def sku_color(sku, spu):
     return "-".join(segments)
 
 
-def read_mapping(path, spu=None, sheet=None, *, exact_product=False):
+@contextmanager
+def xlsx_workbook(path):
+    """Open a local workbook and translate corrupt workbook data into an input error."""
+    try:
+        import openpyxl
+        from openpyxl.utils.exceptions import InvalidFileException
+    except (ImportError, OSError) as exc:
+        raise InputError("无法载入 Excel 读取组件，请重新运行「安装图序.cmd」。") from exc
+    try:
+        with Path(path).open("rb") as stream:
+            workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+            try:
+                yield workbook
+            finally:
+                workbook.close()
+    except InputError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, InvalidFileException, EOFError, IndexError, KeyError, RuntimeError,
+            SyntaxError, TypeError, ValueError) as exc:
+        raise InputError(f"无法读取 XLSX 文件「{Path(path).name}」。请确认文件完整，或在 Excel 中重新另存为 .xlsx。") from exc
+
+
+def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None):
     path = Path(path)
     if path.suffix.lower() == ".json":
         value = load_json(path)
@@ -158,15 +208,12 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False):
         return value
     require(path.suffix.lower() == ".xlsx", "映射只支持 JSON 或 .xlsx（旧 .xls 请另存为 .xlsx）")
     require(isinstance(spu, str) and spu.strip(), "Excel 映射必须明确提供 --spu，不能猜测款号")
-    try:
-        import openpyxl
-    except ImportError as exc:
-        raise InputError("读取 Excel 需要独立环境中的 openpyxl==3.1.5，见 Skill 用法") from exc
-    workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    try:
+    with xlsx_workbook(path) as workbook:
+        worksheets = workbook.worksheets
+        require(worksheets, "Excel 没有可读取的工作表")
         if sheet:
-            require(sheet in workbook.sheetnames, f"工作表不存在：{sheet}")
-        ws = workbook[sheet] if sheet else workbook.worksheets[0]
+            require(sheet in {worksheet.title for worksheet in worksheets}, f"工作表不存在：{sheet}")
+        ws = workbook[sheet] if sheet else worksheets[0]
         rows = ws.iter_rows(values_only=True)
         headers = [str(x or "").strip().casefold() for x in next(rows, ())]
         for key in ("asin", "sku", "msku"):
@@ -183,24 +230,40 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False):
             spellings.update(prefixes)
             matches.append((n, sku, msku, cell("asin"), prefixes))
         exact_product = exact_product or len(spellings) > 1
-        output = {}
+        wanted = None if colors is None else {color_key(color) for color in colors}
+        output, asin_by_sku, color_labels = {}, {}, {}
+
+        def add_asin(label, asin):
+            spelling = color_spelling(label)
+            output.setdefault(color_labels.setdefault(spelling, label), []).append(asin)
+
         for n, sku, msku, asin, prefixes in matches:
             if exact_product and spu not in prefixes:
                 continue
+            if wanted is not None:
+                labels = dict.fromkeys(sku_color(value, spu) for value in (sku, msku) if value)
+                if not any(label and color_key(label) in wanted for label in labels):
+                    # Keep other colors' ASINs available for cross-color conflict checks.
+                    for label in labels:
+                        if label is not None and asin:
+                            add_asin(label, asin)
+                    continue
             require(not (sku and msku and sku != msku), f"第 {n} 行 SKU 与 MSKU 冲突")
-            label = sku_color(sku or msku, spu)
+            seller_sku = sku or msku
+            label = sku_color(seller_sku, spu)
             require(label, f"第 {n} 行无法从 SKU 提取颜色")
             require(asin, f"第 {n} 行 ASIN 为空")
-            output.setdefault(label, []).append(asin)
+            canonical_asin = asin.upper()
+            require(asin_by_sku.setdefault(seller_sku, canonical_asin) == canonical_asin,
+                    f"第 {n} 行 SKU 对应多个 ASIN：{seller_sku}")
+            add_asin(label, asin)
         require(output, f"未找到款号 {spu} 的映射")
         return output
-    finally:
-        workbook.close()
 
 
-def normalize_mapping(mapping, groups):
+def normalize_mapping(mapping, groups, *, other="本次未输出的颜色"):
     require(isinstance(mapping, dict), "无效 ASIN 映射")
-    wanted = {color_key(g["label"]): g["label"] for g in groups}
+    wanted = {color_key(group["label"]) for group in groups if group["order"]}
     result, source_keys, asin_colors = {}, {}, {}
     for label, values in mapping.items():
         key = color_key(label)
@@ -224,11 +287,28 @@ def normalize_mapping(mapping, groups):
     for group in groups:
         if group["order"]:
             require(color_key(group["label"]) in result, f"缺少颜色 ASIN：{group['label']}")
+    for label, values in mapping.items():
+        if color_key(label) in wanted:
+            continue
+        if isinstance(values, str):
+            values = [values]
+        if isinstance(values, list):
+            require(not any(isinstance(value, str) and value.strip().upper() in asin_colors for value in values),
+                    f"所选 ASIN 同时对应{other}，须先核对冲突")
     return result
 
 
 def make_plan(root, order, mapping, mode="full", slots=None, numbering="sequential", *, selected_files=False):
+    from image_validation import require_image
+
     root, files, groups = validate_order(root, order, selected_files=selected_files)
+    for group in groups:
+        for relative in group["order"]:
+            require_image(files[relative]["source"])
+    return _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering)
+
+
+def _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering):
     mapping = normalize_mapping(mapping, groups)
     require(mode in {"full", "aux"}, "无效图包模式")
     require(numbering in {"sequential", "source-minus-one"}, "无效编号模式")
@@ -333,12 +413,20 @@ def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, m
 
 
 def build(root, order, mapping, output, *, mode="full", slots=None, numbering="sequential",
-          max_files=MAX_FILES, max_bytes=MAX_BYTES, order_path=None, mapping_path=None, slots_path=None, selected_files=False):
+          max_files=MAX_FILES, max_bytes=MAX_BYTES, order_path=None, mapping_path=None, slots_path=None,
+          selected_files=False, input_hashes=None):
+    paths = {"order": order_path, "mapping": mapping_path, "slots": slots_path}
+    digests = dict(input_hashes or {})
+    for key, path in paths.items():
+        if key not in digests:
+            digests[key] = sha256(path) if path else None
+    verify_inputs(paths, digests)
     plan = make_plan(root, order, mapping, mode, slots, numbering, selected_files=selected_files)
     batches = split_entries(plan["entries"], max_files, max_bytes)
     output = Path(output).resolve()
     source_root = Path(plan["root"])
     require(not output.is_relative_to(source_root), "输出目录必须位于原图片目录之外")
+    verify_inputs(paths, digests)
     output.mkdir(parents=True, exist_ok=True)
     job = output / (datetime.now().strftime("image-zip-%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
     job.mkdir(exist_ok=False)
@@ -348,11 +436,7 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
         write_json(job / "slots.json", slots)
     write_json(job / "plan.json", plan)
     report = {"status": "building", "tool_version": VERSION, "created_at": datetime.now(timezone.utc).isoformat(),
-              "image_count": plan["image_count"], "packages": [], "input_sha256": {
-                  "order": sha256(order_path) if order_path else None,
-                  "mapping": sha256(mapping_path) if mapping_path else None,
-                  "slots": sha256(slots_path) if slots_path else None,
-              }}
+              "image_count": plan["image_count"], "packages": [], "input_sha256": digests}
     report_path = job / "report.json"
     write_json(report_path, report)
     completed = []
@@ -360,6 +444,7 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
         report["packages"] = write_archives(plan["entries"], job, lambda entry: safe_source(source_root, entry["source"]),
                                               max_files=max_files, max_bytes=max_bytes)
         completed = [job / p['name'] for p in report['packages']]
+        verify_inputs(paths, digests)
         report["status"] = "passed"
         write_json(report_path, report)
     except Exception as exc:
@@ -370,6 +455,75 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
         write_json(report_path, report)
         raise
     return job, report
+
+
+def legacy_package_confirmation(order, plan, input_hashes):
+    def digest(value):
+        data = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        return hashlib.sha256(data).hexdigest()
+
+    return {'order_sha256': digest(order), 'plan_sha256': digest(plan), 'input_sha256': dict(input_hashes)}
+
+
+def recover_legacy_package(job, task):
+    """Verify a committed legacy package without accessing its original inputs."""
+    from archive_stage import direct_children, file_fingerprint, verify_zip
+
+    job = Path(job)
+    try:
+        root = Path(task['root'])
+        require(task['task_id'] == job.name and task['output'] == str(job) and job.resolve() == job
+                and root.is_absolute() and re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{8}', job.name),
+                '打包记录与批次目录不一致')
+        folders = direct_children(job / 'packages')
+        require(len(folders) == 1 and re.fullmatch(r'image-zip-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}', folders[0].name),
+                '无法确定本批唯一的打包结果')
+        folder = folders[0]
+        members = {path.name for path in direct_children(folder)}
+        order_path = job / 'input-order.json'
+        require(order_path.resolve() == order_path, '打包清单路径不一致')
+        order = load_json(order_path)
+        require(order == load_json(folder / 'order.json') and task.get('product') == order.get('product')
+                and task.get('catalog_version') == order.get('catalog_version'), '打包清单与批次确认记录不一致')
+        report = load_json(folder / 'report.json')
+        hashes = report['input_sha256']
+        require(report['status'] == 'passed' and report['tool_version'] == VERSION
+                and datetime.fromisoformat(report['created_at']) >= datetime.fromisoformat(task['created_at'])
+                and set(hashes) == {'order', 'mapping', 'slots'}
+                and all(isinstance(hashes[key], str) and re.fullmatch('[0-9a-f]{64}', hashes[key])
+                        for key in ('order', 'mapping'))
+                and (hashes['slots'] is None or isinstance(hashes['slots'], str)
+                     and re.fullmatch('[0-9a-f]{64}', hashes['slots'])), '打包报告未完成或与输入记录不一致')
+        slots = load_json(folder / 'slots.json') if hashes['slots'] is not None else None
+        mapping = load_json(folder / 'mapping.json')
+        plan = load_json(folder / 'plan.json')
+        _, files, groups = _order_inputs(root, order, verify_files=False)
+        expected = _assemble_plan(root, files, groups, order, mapping, plan['mode'], slots, 'sequential')
+        require(plan == expected and report['image_count'] == plan['image_count'], '打包计划与确认清单不一致')
+        if 'package_confirmation' in task:
+            require(task['package_confirmation'] == legacy_package_confirmation(order, plan, hashes),
+                    '打包报告与批次确认记录不一致')
+        batches = split_entries(plan['entries'])
+        packages = report['packages']
+        names = [f'images-{index:03d}.zip' for index in range(1, len(batches) + 1)]
+        metadata = {'order.json', 'mapping.json', 'plan.json', 'report.json'}
+        if hashes['slots'] is not None:
+            metadata.add('slots.json')
+        require(batches and len(packages) == len(batches) and members == {*metadata, *names},
+                '打包目录不完整或包含其他文件')
+        for name, batch, item in zip(names, batches, packages):
+            archive = folder / name
+            before = file_fingerprint(archive)
+            require(item['name'] == name and item['images'] == len(batch)
+                    and item['bytes'] == archive.stat().st_size and item['sha256'] == sha256(archive),
+                    'ZIP 文件与打包报告不一致')
+            verify_zip(archive, batch)
+            require(file_fingerprint(archive) == before, '核验期间 ZIP 文件发生变化')
+        return folder, report, order
+    except PermissionError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def main():
@@ -388,19 +542,27 @@ def main():
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES)
     args = parser.parse_args()
     try:
-        order = load_json(args.order)
-        mapping = read_mapping(args.mapping, args.spu, args.sheet)
-        slots = load_json(args.slots) if args.slots else None
+        order, order_sha256 = read_verified_input(args.order, load_json)
+        bound = order.get('product')
+        require(bound is None or isinstance(bound, str), '确认清单款号无效')
+        if bound and bound.strip() and args.spu is not None:
+            require(args.spu == bound, '指定款号与确认清单不同，请重新确认清单')
+        colors = [group['label'] for group in order.get('groups', []) if isinstance(group, dict) and group.get('order')]
+        mapping, mapping_sha256 = read_verified_input(args.mapping, read_mapping, args.spu or bound, args.sheet, colors=colors)
+        slots, slots_sha256 = read_verified_input(args.slots, load_json) if args.slots else (None, None)
+        paths = {"order": args.order, "mapping": args.mapping, "slots": args.slots}
+        digests = {"order": order_sha256, "mapping": mapping_sha256, "slots": slots_sha256}
         if args.command == "check":
             plan = make_plan(args.root, order, mapping, args.mode, slots, args.numbering)
             batches = split_entries(plan["entries"], args.max_files, args.max_bytes)
+            verify_inputs(paths, digests)
             result = {"status": "passed", "image_count": plan["image_count"], "package_count": len(batches),
                       "entries": plan["entries"]}
         else:
             require(args.output, "build 必须指定 --output")
             job, report = build(args.root, order, mapping, args.output, mode=args.mode, slots=slots,
                                 numbering=args.numbering, max_files=args.max_files, max_bytes=args.max_bytes,
-                                order_path=args.order, mapping_path=args.mapping, slots_path=args.slots)
+                                order_path=args.order, mapping_path=args.mapping, slots_path=args.slots, input_hashes=digests)
             result = {"output": str(job), **report}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0

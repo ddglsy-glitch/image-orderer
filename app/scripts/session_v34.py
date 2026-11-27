@@ -5,9 +5,10 @@ import re
 
 from catalog_data import color_spelling
 from image_zip import load_json, require
-from pipeline_v3 import batch_blocks_edits
-from session_v3 import path_key
+from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
+from session_v3 import DraftUnavailable, path_key, read_draft_record
 from session_v33 import Sessions as PreviousSessions
+from task_journal import planned_session
 
 VERSION = '3.4.9'
 
@@ -58,7 +59,10 @@ class Sessions(PreviousSessions):
         key = path_key(root)
         # A subset and a whole-folder task in the same location are different inputs.
         for path in sorted(self.directory.glob('*/session.json'), key=lambda p: p.stat().st_mtime_ns, reverse=True):
-            state = load_json(path)
+            try:
+                state = read_draft_record(path)
+            except DraftUnavailable:
+                continue
             if path_key(state['root']) == key:
                 return {k: state[k] for k in ('session_id', 'product', 'updated_at')}
         return None
@@ -100,12 +104,23 @@ class Sessions(PreviousSessions):
                     state['drop_recovery_warning'] = drop_warning
                 return state
 
-    def has_unfinished_batch(self, session_id):
+    def has_unfinished_batch(self, session_id, *, undo_only=False):
         # Keep an unfinished batch's recorded layout usable for recovery.
+        blocked = undo_blocks_edits if undo_only else batch_blocks_edits
+        known = None
         for path in (self.workspace / 'tasks').glob('v3-*/task.json'):
-            job = load_json(path)
-            if job.get('session_id') == session_id and batch_blocks_edits(job):
-                return True
+            try:
+                job = load_json(path)
+                require(isinstance(job, dict) and isinstance(job.get('session_id'), str), '任务日志缺少草稿标识')
+                if job['session_id'] == session_id and blocked(job):
+                    return True
+            except (OSError, ValueError, KeyError, TypeError):
+                if known is None:
+                    file = self.file(session_id)
+                    state = load_json(file) if file.is_file() else {}
+                    known = {*state.get('history', []), state.get('last_job'), state.get('last_output_job')}
+                if path.parent.name in known or planned_session(path.parent) == session_id:
+                    return True
         return False
 
     def _can_normalize(self, session_id):
@@ -166,6 +181,8 @@ class Sessions(PreviousSessions):
             row['color'] = _label(row['color'], names)
 
     def layout_payload(self, state, payload):
+        require(not self.has_unfinished_batch(state['session_id'], undo_only=True),
+                '本次撤销尚未完成，请先恢复撤销再保存排图')
         self.require_color_editable(state)
         rows = payload.get('layout')
         extras = payload.get('extra_colors', [])

@@ -44,6 +44,23 @@ def file_claim(path):
         yield True
 
 
+def worker_lock_path(journal, purpose):
+    require(isinstance(purpose, str) and re.fullmatch(r'[a-z]+(?:-[a-z]+)*', purpose), '无效任务活动锁')
+    return Path(journal).with_name(f'.{purpose}-worker.lock')
+
+
+@contextmanager
+def worker_claim(journal, purpose):
+    """Hold this job's nonblocking OS worker lock across active state and writes."""
+    with file_claim(worker_lock_path(journal, purpose)) as claimed:
+        yield claimed
+
+
+def worker_active(journal, purpose):
+    with worker_claim(journal, purpose) as claimed:
+        return not claimed
+
+
 @contextmanager
 def transaction(path):
     lock_path = Path(path).parent.resolve() / '.task-journal.lock'
@@ -81,6 +98,17 @@ def claim_transition(path, observed, replacement, save):
     require(changed, '本批状态已变化，请刷新后重试')
 
 
+def planned_session(directory):
+    for name in ('plan-v3.json', 'plan-v33.json'):
+        try:
+            plan = load_json(directory / name)
+        except (OSError, ValueError):
+            continue
+        if isinstance(plan, dict) and plan.get('job_id') == directory.name and isinstance(plan.get('session_id'), str):
+            return plan['session_id']
+    return None
+
+
 class WorkerStartup:
     """Keep startup failures available until the original queued receipt can be checked."""
 
@@ -100,6 +128,10 @@ class WorkerStartup:
             return changed
         except Exception as exc:
             failed = dict(queued, status=failed_status, error=f'启动时无法读取或更新本批日志：{exc}。{next_step}')
+        self.record_failure(path, queued, failed, save)
+        return False
+
+    def record_failure(self, path, queued, failed, save):
         with self._lock:
             self._failures[path] = (queued, failed)
         try:
@@ -107,7 +139,6 @@ class WorkerStartup:
         except InputError:
             # Status can still report the cause and reconcile when access returns.
             pass
-        return False
 
     def reconcile(self, path, save):
         with self._lock:

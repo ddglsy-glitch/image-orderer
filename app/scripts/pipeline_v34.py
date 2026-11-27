@@ -6,6 +6,7 @@ import scope_v32 as scopes
 from catalog_data import color_spelling
 from export_v33 import SlotExport
 from image_zip import InputError, load_json, require, sha256
+from pipeline_v31 import legacy_retry_signature
 from pipeline_v33 import Pipeline as PreviousPipeline
 from scope_v32 import includes, signature
 from session_v31 import content_signature as legacy_signature
@@ -13,6 +14,7 @@ from session_v34 import VERSION
 
 
 COLOR_RETRY_VERSIONS = {'3.3.1', '3.4.0', '3.4.1'}
+OUTPUT_PREVIEW_REVISION = 1
 
 
 class CompatibleSlotExport(SlotExport):
@@ -20,6 +22,8 @@ class CompatibleSlotExport(SlotExport):
         state = super().validate(plan, retry=retry)
         if retry:
             self.pipeline.validate_previous_mapping(plan, state)
+        else:
+            self.pipeline.require_current_output_preview(plan)
         return state
 
     def retry_state(self, state, plan):
@@ -37,6 +41,7 @@ class CompatibleSlotExport(SlotExport):
 
 class Pipeline(PreviousPipeline):
     version = VERSION
+    output_preview_revision = OUTPUT_PREVIEW_REVISION
     supported_versions = PreviousPipeline.supported_versions | COLOR_RETRY_VERSIONS | {
         '3.4.2', '3.4.3', '3.4.4', '3.4.5', '3.4.6', '3.4.7', '3.4.8', VERSION,
     }
@@ -76,10 +81,9 @@ class Pipeline(PreviousPipeline):
             plan = load_json(job / 'plan-v3.json')
             if task.get('version') in self.supported_versions:
                 candidate, expected = self.retry_inputs(state, plan, task)
-                if expected:
-                    return signature(candidate, plan['scope']) == expected
-            elif task.get('export_signature'):
-                return legacy_signature(state) == task['export_signature']
+                return signature(candidate, plan['scope']) == expected
+            elif task.get('version') == '3.1.0' or task.get('export_signature'):
+                return legacy_signature(state) == legacy_retry_signature(job, state, plan, task)
             return state['last_job'] == task['task_id'] and state['revision'] == task['revision_after']
         except (FileNotFoundError, ValueError, KeyError, TypeError):
             return False
@@ -88,15 +92,21 @@ class Pipeline(PreviousPipeline):
         with self.guard, self.sessions.lock:
             plan = self.preview(preview_id)
             if plan['action'] != 'organize' and not (self.task_path(plan['job_id']) / 'task.json').exists():
-                require(plan.get('tool_version') == self.version,
-                        '旧版本的输出预览尚未执行，请用当前版本重新预览并核对 ASIN')
+                self.require_current_output_preview(plan)
                 if plan.get('operation') != 'export-only':
                     state = plan['before'] if 'draft_before' in plan else self.sessions.load(plan['session_id'])
                     self.sessions.check_product(state)
             return super().start(preview_id, background=background)
 
+    def current_output_preview(self, plan):
+        return (plan.get('tool_version') == self.version
+                and plan.get('output_preview_revision') == self.output_preview_revision)
+
+    def require_current_output_preview(self, plan):
+        require(self.current_output_preview(plan), '旧版本的输出预览尚未执行，请用当前版本重新预览并核对 ASIN')
+
     def validate_previous_mapping(self, plan, state):
-        if plan.get('tool_version') == self.version:
+        if self.current_output_preview(plan):
             return
         try:
             slot_export = plan.get('operation') == 'export-only'
@@ -118,7 +128,7 @@ class Pipeline(PreviousPipeline):
                 catalog = self.sessions.catalog(version)
                 product = catalog_data.resolve_product(catalog, product)
                 contested = any(other != product and other.casefold() == product.casefold() for other in catalog['products'])
-                mapping = image_zip.read_mapping(path, product, exact_product=contested)
+                mapping = image_zip.read_mapping(path, product, exact_product=contested, colors=colors)
                 source = '临时映射'
             else:
                 mapping = image_zip.read_mapping(path)
@@ -139,7 +149,7 @@ class Pipeline(PreviousPipeline):
 
     def retry_inputs(self, state, plan, task):
         self._check_retry_product(state, plan, task)
-        expected = task.get('export_signature')
+        state, expected = super().retry_inputs(state, plan, task)
         if task.get('version') not in COLOR_RETRY_VERSIONS:
             return state, expected
         scope = plan['scope']
@@ -156,17 +166,6 @@ class Pipeline(PreviousPipeline):
             snapshot = load_json(order)
             require(snapshot.get('kind') == 'confirmed' and snapshot.get('task_id') == plan['session_id']
                     and snapshot.get('source_root') == plan['root'], '本批整理后的清单不匹配，请重新预览')
-            if not expected:
-                record = load_json(job / 'organize-record.json')
-                require(state['last_job'] == task['task_id'] and record.get('status') == 'applied'
-                        and record.get('session_id') == plan['session_id'] and record.get('root') == plan['root'],
-                        '本批没有可确认的整理结果，请重新预览')
-                before = plan['before']
-                expected_rows = [
-                    {**row, 'source_path': plan['desired'].get(row['id'], row['source_path'])}
-                    for row in before['files']
-                ]
-                expected = signature({**before, 'files': expected_rows}, scope)
         require(signature(snapshot, scope) == expected, '本批原有输出记录不匹配，请重新预览')
         prior_labels = {
             row['id']: row['color'] for row in snapshot['files']

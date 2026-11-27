@@ -109,6 +109,7 @@ class Sessions(LegacySessions):
                 "change_details": {k: v[:50] for k, v in changes.items()}}
 
     def switch_catalog(self, session_id, version, revision):
+        require(isinstance(version, str) and version, "确认切换时必须指定预览返回的数据版本")
         with self.lock:
             self.switch_preview(session_id, version)
             state = self.load(session_id)

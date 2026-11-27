@@ -1,0 +1,210 @@
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+const app = readFileSync(path.join(__dirname, '../app/assets/app-v32.js'), 'utf8');
+const source = app.slice(app.indexOf('const reportDialog ='), app.indexOf("$('switch-catalog').onclick"));
+
+function dialogFixture() {
+  const controls = ['report-path', 'report-sheet', 'report-sku', 'report-asin', 'report-select',
+    'report-preview', 'report-apply', 'report-close'];
+  const elements = new Map();
+  function $(id) {
+    if (!elements.has(id)) {
+      elements.set(id, {
+        value: '', disabled: false, open: false,
+        set innerHTML(content) { this.markup = content; this.value = ''; },
+        get innerHTML() { return this.markup; },
+      });
+    }
+    return elements.get(id);
+  }
+  const events = new Map();
+  const dialog = $('report-dialog');
+  dialog.addEventListener = (name, fn) => events.set(name, fn);
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; events.get('close')(); };
+  dialog.querySelectorAll = () => controls.map($);
+
+  const calls = [];
+  const notices = [];
+  const context = vm.createContext({
+    $, S: {}, guarded: fn => fn, render() {}, notice: message => notices.push(message),
+    esc: value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;'),
+    api(route, body) {
+      return new Promise((resolve, reject) => calls.push({route, body, resolve, reject}));
+    },
+  });
+  vm.runInContext(source, context);
+  return {$, dialog, controls, events, calls, notices};
+}
+
+function report(id, extra = {}) {
+  return {source_name: id + '.xlsx', preview_id: id, headers: ['SKU', 'ASIN', 'Other'],
+    sheets: ['First', 'Second'], sheet: 'First', sku_column: 0, asin_column: 1,
+    records: 1, usable_mappings: 1, products: 1, issues: 0, conflicts: 0,
+    changes: {added: 1, removed: 0, changed: 0}, change_details: {}, issue_details: [], conflict_details: {},
+    ...extra};
+}
+
+test('only the newest preview for the current path can enable confirmation', async () => {
+  const {$, calls} = dialogFixture();
+  $('report-button').onclick();
+  $('report-path').value = 'Old.xlsx';
+  const old = $('report-preview').onclick();
+  $('report-path').value = 'New.xlsx';
+  $('report-path').oninput();
+  const pendingNew = $('report-preview').onclick();
+  const newest = $('report-preview').onclick();
+  assert.deepEqual(calls.map(call => call.body.path), ['Old.xlsx', 'New.xlsx', 'New.xlsx']);
+  assert.equal($('report-apply').disabled, true);
+
+  calls[2].resolve(report('newest'));
+  await newest;
+  calls[1].resolve(report('earlier'));
+  calls[0].resolve(report('old'));
+  await Promise.all([old, pendingNew]);
+  assert.match($('report-summary').textContent, /newest/);
+  assert.equal($('report-apply').disabled, false);
+
+  $('report-path').value = 'Changed without an input event.xlsx';
+  await assert.rejects($('report-apply').onclick(), /重新识别/);
+  assert.equal(calls.length, 3);
+});
+
+test('a sheet or column change invalidates its pending response and the reopened dialog', async () => {
+  const {$, dialog, calls} = dialogFixture();
+  $('report-button').onclick();
+  $('report-path').value = 'Multiple.xlsx';
+  const initial = $('report-preview').onclick();
+  calls[0].resolve(report('initial'));
+  await initial;
+
+  $('report-sheet').value = 'Second';
+  $('report-sheet').onchange();
+  assert.equal($('report-sku').value, '');
+  assert.equal($('report-asin').value, '');
+  const second = $('report-preview').onclick();
+  assert.equal(calls[1].body.sheet, 'Second');
+  $('report-sku').value = '2';
+  $('report-sku').onchange();
+  calls[1].resolve(report('wrong-columns', {sheet: 'Second'}));
+  await second;
+  assert.equal($('report-sku').value, '2');
+  assert.equal($('report-apply').disabled, true);
+
+  const closing = $('report-preview').onclick();
+  assert.equal(calls[2].body.sku_column, 2);
+  dialog.close();
+  $('report-button').onclick();
+  calls[2].resolve(report('closed-dialog', {sheet: 'Second', sku_column: 2}));
+  await closing;
+  assert.equal($('report-sheet').value, '');
+  assert.equal($('report-apply').disabled, true);
+  assert.doesNotMatch($('report-summary').textContent, /closed-dialog/);
+});
+
+test('a blank worksheet exposes available sheets without arming the confirmation', async () => {
+  const {$, calls} = dialogFixture();
+  $('report-button').onclick();
+  $('report-path').value = 'Multiple.xlsx';
+  const empty = $('report-preview').onclick();
+  calls[0].resolve({needs_columns: true, empty_sheet: true, message: '工作表没有数据行',
+    sheets: ['Blank', ' Report '], sheet: 'Blank', headers: [], sku_column: null, asin_column: null});
+  await empty;
+  assert.match($('report-summary').textContent, /没有数据行/);
+  assert.match($('report-sheet').innerHTML, /value=" Report "/);
+  assert.equal($('report-apply').disabled, true);
+  $('report-sheet').value = ' Report ';
+  $('report-sheet').onchange();
+  const valid = $('report-preview').onclick();
+  assert.equal(calls[1].body.sheet, ' Report ');
+  calls[1].resolve(report('valid', {sheet: ' Report ', sheets: ['Blank', ' Report ']}));
+  await valid;
+  assert.equal($('report-apply').disabled, false);
+});
+
+test('an invalid worksheet keeps its headers visible and lets a different sheet be approved', async () => {
+  const {$, calls} = dialogFixture();
+  $('report-button').onclick();
+  $('report-path').value = 'Multiple.xlsx';
+  const invalid = $('report-preview').onclick();
+  calls[0].resolve({needs_columns: true, message: '未识别到款号与颜色',
+    sheets: ['Invalid','Second'], sheet: 'Invalid', headers: ['SKU','ASIN','Notes'], sku_column: 0, asin_column: 1});
+  await invalid;
+  assert.match($('report-summary').textContent, /未识别到款号与颜色/);
+  assert.match($('report-asin').innerHTML, /ASIN/);
+  assert.match($('report-sheet').innerHTML, /Second/);
+  assert.equal($('report-apply').disabled, true);
+  await assert.rejects($('report-apply').onclick(), /重新识别/);
+  assert.equal(calls.length, 1);
+
+  $('report-sheet').value = 'Second';
+  $('report-sheet').onchange();
+  const next = $('report-preview').onclick();
+  assert.equal(calls[1].body.sheet, 'Second');
+  assert.equal(calls[1].body.asin_column, undefined);
+  calls[1].resolve(report('valid-report', {sheet: 'Second', sheets: ['Invalid','Second']}));
+  await next;
+  assert.equal($('report-apply').disabled, false);
+});
+
+test('apply locks the approved selection and submits its preview exactly once', async () => {
+  const {$, dialog, controls, events, calls, notices} = dialogFixture();
+  $('report-button').onclick();
+  $('report-path').value = 'Report.xlsx';
+  const found = $('report-preview').onclick();
+  calls[0].resolve(report('confirmed'));
+  await found;
+
+  const apply = $('report-apply').onclick();
+  assert.equal(calls[1].route, '/api/report/apply');
+  assert.equal(calls[1].body.preview_id, 'confirmed');
+  assert(controls.every(id => $(id).disabled));
+  let prevented = false;
+  events.get('cancel')({preventDefault() { prevented = true; }});
+  assert.equal(prevented, true);
+  await Promise.all([$('report-apply').onclick(), $('report-preview').onclick(), $('report-select').onclick()]);
+  assert.equal(calls.length, 2);
+
+  calls[1].resolve({});
+  await new Promise(setImmediate);
+  assert.equal(calls[2].route, '/api/catalog');
+  calls[2].resolve({version: 'published'});
+  await apply;
+  assert.equal(dialog.open, false);
+  assert.equal($('report-apply').disabled, true);
+  assert.equal($('report-path').disabled, false);
+  assert.match(notices[0], /新报告已启用/);
+});
+
+test('an old picker response cannot replace a newer manually entered path', async () => {
+  const {$, calls} = dialogFixture();
+  $('report-button').onclick();
+  const selecting = $('report-select').onclick();
+  $('report-path').value = 'Manually selected.xlsx';
+  $('report-path').oninput();
+  calls[0].resolve({path: 'Older selection.xlsx'});
+  await selecting;
+  assert.equal($('report-path').value, 'Manually selected.xlsx');
+  assert.equal($('report-apply').disabled, true);
+});
+
+test('a failed apply requires a fresh report preview', async () => {
+  const {$, dialog, calls} = dialogFixture();
+  $('report-button').onclick();
+  $('report-path').value = 'Report.xlsx';
+  const found = $('report-preview').onclick();
+  calls[0].resolve(report('now-stale'));
+  await found;
+  const apply = $('report-apply').onclick();
+  calls[1].reject(Error('报告在预览后发生变化'));
+  await assert.rejects(apply, /发生变化/);
+  assert.equal(dialog.open, true);
+  assert.equal($('report-apply').disabled, true);
+  assert.equal($('report-preview').disabled, false);
+  await assert.rejects($('report-apply').onclick(), /重新识别/);
+  assert.equal(calls.length, 2);
+});

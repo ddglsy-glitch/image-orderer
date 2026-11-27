@@ -69,18 +69,19 @@ class Handler(legacy.Handler):
             elif url.path == "/api/settings":
                 self.send_data(self.server.sessions.settings())
             else:
-                parts = url.path.split("/")
-                require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
-                task = self.server.pipeline.task(parts[3])
-                index = int(parts[4])
-                require(0 <= index < len(task.get("zip_files", [])), "本批没有该 ZIP")
-                path = Path(task["zip_files"][index]).resolve()
-                roots = [self.server.pipeline.task_path(task["task_id"]).resolve()]
-                if task.get("delivery_root"):
-                    roots.append(Path(task["delivery_root"]).resolve())
-                require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")
-                self.send_file(path, download=True)
-        except (BrokenPipeError, ConnectionResetError):
+                with self.server.shutdown_protected_request():
+                    parts = url.path.split("/")
+                    require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
+                    task = self.server.pipeline.task(parts[3])
+                    index = int(parts[4])
+                    require(0 <= index < len(task.get("zip_files", [])), "本批没有该 ZIP")
+                    path = Path(task["zip_files"][index]).resolve()
+                    roots = [self.server.pipeline.task_path(task["task_id"]).resolve()]
+                    if task.get("delivery_root"):
+                        roots.append(Path(task["delivery_root"]).resolve())
+                    require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")
+                    self.send_file(path, download=True)
+        except ConnectionError:
             pass
         except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
             self.send_data({"error": str(exc)}, 400)
@@ -120,7 +121,7 @@ class Handler(legacy.Handler):
                 require(not self.server.sessions.busy, "请等待文件操作完成")
                 root = str(data["path"]).strip().strip('"')
                 require(root, "请输入图片文件夹的完整路径")
-                result = self.server.sessions.open_root(root)
+                return self.send_persistent(self.server.sessions.open_root, root)
             elif path == "/api/select":
                 kind = data.get("kind")
                 require(kind in {"images", "output", "report"}, "选择类型无效")
@@ -132,19 +133,19 @@ class Handler(legacy.Handler):
                     self.server.picker_lock.release()
                 result = {"path": value}
             elif path == "/api/output-root":
-                result = self.server.sessions.set_output(data["path"])
+                return self.send_persistent(self.server.sessions.set_output, data["path"])
             elif path == "/api/report/preview":
                 result = self.server.reports.preview(data["path"], sheet=data.get("sheet"), sku_column=data.get("sku_column"), asin_column=data.get("asin_column"))
             elif path == "/api/report/apply":
-                result = self.server.reports.apply(data["preview_id"])
+                return self.send_persistent(self.server.reports.apply, data["preview_id"])
             elif path == "/api/catalog-switch/preview":
                 result = self.server.sessions.switch_preview(data["session_id"])
             elif path == "/api/catalog-switch/apply":
-                result = self.server.sessions.switch_catalog(data["session_id"], data["version"], data["revision"])
+                return self.send_persistent(self.server.sessions.switch_catalog, data["session_id"], data["version"], data["revision"])
             elif path == "/api/output/preview":
                 result = self.server.pipeline.preview_output(data["job_id"])
             elif path == "/api/output/package":
-                result = self.server.pipeline.pack_output(data["preview_id"])
+                result = self.server.accept_operation(self.server.pipeline.pack_output, data["preview_id"])
             else:
                 task = self.server.pipeline.task(data["job_id"])
                 job = self.server.pipeline.task_path(task["task_id"]).resolve()

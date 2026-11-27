@@ -67,6 +67,14 @@ def clean_copy(destination):
         shutil.copy2(PROJECT / name, destination / name)
 
 
+def installed_host(project):
+    versions = project / ".local/runtime/host"
+    candidates = [folder for folder in versions.iterdir() if (folder / "build.json").is_file()
+                  and all((folder / name).is_file() for name in HOST_FILES)]
+    check(len(candidates) == 1, "Setup did not create a single reusable WebView2 host")
+    return candidates[0]
+
+
 def install_twice(project):
     missing = run_entry(project, INSTALL, "-PythonPath", project / "missing Python.exe",
                         "-NonInteractive", expect=None)
@@ -75,12 +83,12 @@ def install_twice(project):
     check(not (project / ".venv").exists(), "Missing prerequisite should not create a partial environment")
     run_entry(project, INSTALL, "-NonInteractive")
     venv = project / ".venv"
-    host = project / ".local/runtime/host"
     check((venv / "Scripts/python.exe").is_file(), "Setup did not create project-local Python")
-    check(all((host / name).is_file() for name in HOST_FILES), "Setup did not create the WebView2 host")
+    host = installed_host(project)
     first = sha256(host / "ImageOrderer.exe")
     run_entry(project, INSTALL, "-NonInteractive")
-    check(sha256(host / "ImageOrderer.exe") == first, "Repeating setup should reuse the built host")
+    check(installed_host(project) == host and sha256(host / "ImageOrderer.exe") == first,
+          "Repeating setup should reuse the built host")
     print("PASS missing-Python check, clean installation and repeat installation", flush=True)
 
 
@@ -158,7 +166,7 @@ def native_probe(project, work, origin, token, scenarios):
     scenario.write_text(json.dumps(scenarios, ensure_ascii=False), encoding="utf-8")
     bin_dir = work / "probe"
     bin_dir.mkdir()
-    built = project / ".local/runtime/host"
+    built = installed_host(project)
     for member in HOST_FILES:
         shutil.copy2(built / member, bin_dir / member)
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"

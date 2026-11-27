@@ -1,10 +1,12 @@
 """Verify merge publication against real process exit and unrelated files."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -15,10 +17,13 @@ SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).re
 sys.path.insert(0, str(SCRIPTS))
 
 import catalog_data
-from image_zip import load_json, sha256
+from image_zip import InputError, load_json, sha256
+from pipeline_v3 import transition
 from pipeline_v32 import copy_verified
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
+from rename_files import durable_json
+from session_v3 import identity
 from session_v34 import Sessions
 
 
@@ -48,6 +53,7 @@ class MergeRecoveryTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-merge-recovery-')
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, {'IMAGE_ORDERER_TEST_STATE_ROOT': str(self.base / 'locks')}))
         self.sources = [self.base / 'A1 photographs', self.base / 'A1 alternate']
         self.output = self.base / 'output'
         self.output.mkdir()
@@ -83,6 +89,72 @@ class MergeRecoveryTests(unittest.TestCase):
         )
         self.assertIn(result.returncode, {0, 2}, result.stdout + result.stderr)
         return json.loads(result.stdout)
+
+    def pause_rename(self, source):
+        workspace = self.base / 'other-workspace'
+        task = workspace / 'tasks' / ('v3-' + '5' * 24)
+        task.mkdir(parents=True)
+        journal = task / 'organize-record.json'
+        record = {'root': str(source.parent), 'allowed_roots': [str(source.parent)], 'status': 'prepared',
+                  'entries': [{'old': str(source), 'new': str(source.with_name('Red-8.png')), 'temporary': None,
+                               'file_id': identity(source), 'size': source.stat().st_size, 'sha256': sha256(source)}]}
+        with self.sessions.lock_root(source.parent):
+            with self.assertRaisesRegex(OSError, 'Injected organize failure'):
+                transition(record, journal, 'new', fault_after=1)
+        self.assertFalse(source.exists())
+        self.assertTrue(Path(record['entries'][0]['temporary']).is_file())
+        return journal
+
+    def recover_rename(self, journal):
+        record = load_json(journal)
+        with self.sessions.lock_root(record['root']):
+            transition(record, journal, 'old')
+            record['status'] = 'undone'
+            durable_json(journal, record)
+
+    def test_pending_rename_blocks_merge_before_scanning_and_again_at_start(self):
+        source = self.sources[0] / 'Red-1.png'
+        pending = self.pause_rename(source)
+        try:
+            with (patch.object(self.preparation, '_scan', wraps=self.preparation._scan) as scan,
+                  self.assertRaisesRegex(InputError, pending.parent.name)):
+                self.preparation.prepare('merge', sources=self.sources, output_root=self.output)
+            scan.assert_not_called()
+            with self.assertRaisesRegex(InputError, pending.parent.name):
+                self.preparation.start(self.plan['preview_id'], background=False)
+            self.assertFalse(self.job.exists())
+            self.assertFalse(self.stage.exists())
+            self.assertFalse(self.final.exists())
+        finally:
+            self.recover_rename(pending)
+        result = self.preparation.start(self.plan['preview_id'], background=False)
+        self.assertEqual(result['status'], 'merge-ready', result)
+        self.assertEqual(result['image_count'], 2)
+        self.assertTrue(source.is_file())
+
+    def test_pending_rename_detected_at_publication_does_not_publish_staged_copies(self):
+        source = self.sources[0] / 'Red-1.png'
+        verify = self.preparation._verify
+        pending = None
+
+        def interrupt_after_final_verify(plan):
+            nonlocal pending
+            verify(plan)
+            if self.stage.is_dir():
+                pending = self.pause_rename(source)
+
+        try:
+            with patch.object(self.preparation, '_verify', side_effect=interrupt_after_final_verify):
+                failed = self.preparation.start(self.plan['preview_id'], background=False)
+            self.assertIsNotNone(pending)
+            self.assertEqual(failed['status'], 'prepare-failed', failed)
+            self.assertIn(pending.parent.name, failed['error'])
+            self.assertFalse(self.stage.exists())
+            self.assertFalse(self.final.exists())
+        finally:
+            if pending is not None:
+                self.recover_rename(pending)
+        self.assertTrue(source.is_file())
 
     def test_dead_worker_recovers_verified_output_even_if_originals_now_changed(self):
         checkpoint = self.die_after_publication('rename')
@@ -133,6 +205,183 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertTrue((self.final / 'Red-1.png').is_file())
         self.assertFalse(self.stage.exists())
 
+    def test_published_directory_can_finalize_after_a_transient_error(self):
+        with patch.object(self.sessions, 'open_root', side_effect=PermissionError('synthetic share violation')):
+            failed = self.preparation.start(self.plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'prepare-failed')
+        checkpoint = load_json(self.job / 'merge-publication.json')
+        copied = {file.name: (file.stat().st_ino, sha256(file)) for file in self.final.iterdir()}
+        result = self.status()
+        self.assertEqual(result['status'], 'merge-ready', result)
+        self.assertNotIn('error', result)
+        self.assertEqual(result['merge_product'], 'A1')
+        self.assertEqual(result['session_id'], checkpoint['session_id'])
+        self.assertEqual(self.preparation.start(self.plan['preview_id'], background=False), result)
+        self.assertEqual(copied, {file.name: (file.stat().st_ino, sha256(file)) for file in self.final.iterdir()})
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows replacement sharing modes')
+    def test_live_process_recovers_a_published_merge_after_terminal_journal_unlock(self):
+        workers = []
+        with patch('threading.Thread.start', autospec=True, side_effect=workers.append):
+            accepted = self.preparation.start(self.plan['preview_id'])
+        self.assertEqual(self.status()['status'], 'queued')
+        finish = self.preparation._finish_merge
+        journal = self.job / 'task.json'
+        with ExitStack() as handles:
+            def lock_after_publishing(*args):
+                result = finish(*args)
+                handles.enter_context(journal.open('rb'))
+                self.assertEqual(self.status()['status'], 'running')
+                return result
+
+            with patch.object(self.preparation, '_finish_merge', side_effect=lock_after_publishing):
+                with self.assertRaises(PermissionError):
+                    workers[0].run()
+            self.assertEqual(load_json(journal)['status'], 'running')
+            self.assertEqual(load_json(journal)['worker_pid'], os.getpid())
+            copied = {file.name: (file.stat().st_ino, sha256(file)) for file in self.final.iterdir()}
+        result = self.status()
+        self.assertEqual(result['status'], 'merge-ready', result)
+        self.assertEqual(result['session_id'], load_json(self.job / 'merge-publication.json')['session_id'])
+        self.assertEqual(self.preparation.start(self.plan['preview_id'], background=False), result)
+        self.assertEqual(copied, {file.name: (file.stat().st_ino, sha256(file)) for file in self.final.iterdir()})
+        self.assertNotIn('prep:' + accepted['task_id'], self.sessions.busy)
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows replacement sharing modes')
+    def test_live_process_can_start_fresh_after_suffix_rollback_and_terminal_journal_unlock(self):
+        root = self.sources[0]
+        original = root / 'Red-1.png'
+        before = sha256(original)
+        choice = self.preparation.prepare('suffix', root=root, suffix='-copy')
+        journal = self.preparation.task_dir(choice['task_id']) / 'task.json'
+        sync = self.preparation._sync_paths
+        with ExitStack() as handles:
+            def lock_after_sync(*args):
+                result = sync(*args)
+                handles.enter_context(journal.open('rb'))
+                return result
+
+            with patch.object(self.preparation, '_sync_paths', side_effect=lock_after_sync):
+                with self.assertRaises(PermissionError):
+                    self.preparation.start(choice['preview_id'], background=False)
+        self.assertEqual(load_json(journal)['status'], 'running')
+        reopened = Preparation(Sessions(self.sessions.workspace), self.preparation.pipeline)
+        result = reopened.task(choice['task_id'])
+        self.assertEqual(result['status'], 'prepare-failed', result)
+        self.assertNotIn('recovery_status', result)
+        self.assertEqual(sha256(original), before)
+        fresh = self.preparation.prepare('suffix', root=root, suffix='-copy')
+        self.assertEqual(self.preparation.start(fresh['preview_id'], background=False)['status'], 'renamed')
+
+    def test_suffix_undo_reports_active_moves_then_allows_recovery_after_process_exit(self):
+        worker = '''
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from pipeline_v3 import transition
+from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
+from session_v34 import Sessions
+
+def exit_at_checkpoint():
+    Path(sys.argv[4]).touch()
+    sys.stdin.readline()
+    os._exit(73)
+
+def interrupt(record, journal, destination):
+    try:
+        transition(record, journal, destination, fault_after=1 if sys.argv[5] == 'staged' else None)
+    except OSError as exc:
+        if str(exc) != 'Injected organize failure':
+            raise
+    exit_at_checkpoint()
+
+sync_paths = Preparation._sync_paths
+def interrupt_after_draft(preparation, rows, destination):
+    sync_paths(preparation, rows, destination)
+    exit_at_checkpoint()
+
+sessions = Sessions(sys.argv[2])
+if sys.argv[5] == 'after-draft':
+    interruption = patch.object(Preparation, '_sync_paths', interrupt_after_draft)
+else:
+    interruption = patch('preparation_v33.transition', interrupt)
+with interruption:
+    Preparation(sessions, Pipeline(sessions)).undo(sys.argv[3])
+raise AssertionError('suffix undo did not start')
+'''
+        synced = self.base / 'A1 synced draft source'
+        synced.mkdir()
+        Image.new('RGB', (5, 4), 'red').save(synced / 'Red-3.png')
+        for root, point in zip([*self.sources, synced], ('staged', 'renamed', 'after-draft')):
+            with self.subTest(point=point):
+                original, = root.glob('*.png')
+                before = identity(original), sha256(original)
+                sid = self.sessions.open_root(root)['session_id']
+                preview = self.preparation.prepare('suffix', root=root, suffix='-copy', session_id=sid)
+                task = self.preparation.start(preview['preview_id'], background=False)
+                self.assertEqual(task['status'], 'renamed')
+                draft = self.sessions.file(sid)
+                revision = load_json(draft)['revision']
+                directory = self.preparation.task_dir(task['task_id'])
+                record = directory / 'rename-record.json'
+                journal = directory / 'task.json'
+                ready = self.base / (point + '-ready')
+                companion = Preparation(Sessions(self.sessions.workspace), self.preparation.pipeline)
+                with subprocess.Popen(
+                    [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), str(self.sessions.workspace),
+                     task['task_id'], str(ready), point],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                ) as process:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(.025)
+                        self.assertTrue(ready.exists())
+                        saved = load_json(record)
+                        self.assertEqual(saved['status'], 'moving')
+                        if point == 'staged':
+                            self.assertTrue(Path(saved['entries'][0]['temporary']).is_file())
+                            self.assertFalse(original.exists())
+                        else:
+                            self.assertEqual((identity(original), sha256(original)), before)
+                        self.assertEqual(companion.task(task['task_id'])['status'], 'running')
+                        self.assertEqual(load_json(journal), task)
+                    finally:
+                        stdout, stderr = process.communicate(input='\n', timeout=15)
+                    self.assertEqual(process.returncode, 73, stdout + stderr)
+
+                interrupted = companion.task(task['task_id'])
+                self.assertEqual((interrupted['status'], interrupted['recovery_status']),
+                                 ('prepare-failed', 'needs-recovery'))
+                self.assertEqual(load_json(journal), interrupted)
+                if point == 'after-draft':
+                    self.assertEqual(load_json(draft)['revision'], revision + 1)
+                    self.assertEqual(load_json(draft)['files'][0]['source_path'], str(original))
+                    synced_draft = (identity(draft), draft.stat().st_mtime_ns, draft.read_bytes())
+                with self.assertRaisesRegex(InputError, task['task_id']):
+                    self.preparation.prepare('suffix', root=root)
+                result = subprocess.run(
+                    [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), 'prep-undo',
+                     '--workspace', str(self.sessions.workspace), '--task', task['task_id']],
+                    capture_output=True, text=True, encoding='utf-8', timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                undone = json.loads(result.stdout)
+                self.assertEqual((undone['status'], undone['recovery_status']), ('undone', None))
+                self.assertNotIn('error', undone)
+                self.assertEqual(undone['affected_session_ids'], [sid])
+                self.assertEqual(companion.task(task['task_id']), undone)
+                self.assertEqual((identity(original), sha256(original)), before)
+                restored = self.sessions.load(sid)
+                self.assertEqual(restored['files'][0]['source_path'], str(original))
+                self.assertEqual(restored['revision'], revision + 1)
+                if point == 'after-draft':
+                    self.assertEqual((identity(draft), draft.stat().st_mtime_ns, draft.read_bytes()), synced_draft)
+                self.assertEqual(list(root.iterdir()), [original])
+
     def test_stage_failure_preserves_unknown_contents(self):
         other = self.stage / 'independent.txt'
         verify = self.preparation._verify
@@ -148,6 +397,18 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertIn(str(self.stage), result['error'])
         self.assertEqual(other.read_text(encoding='utf8'), 'unrelated extra')
         self.assertFalse(self.final.exists())
+
+    def test_merge_preserves_long_valid_filenames(self):
+        original = self.sources[0] / 'Red-1.png'
+        source = original.with_name('Red-' + 'a' * 240 + '.png')
+        self.assertEqual(len(source.name), 248)
+        original.rename(source)
+        plan = self.preparation.prepare('merge', sources=self.sources, output_root=self.output)
+        result = self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(result['status'], 'merge-ready', result)
+        folder = Path(plan['destination'])
+        self.assertEqual(sha256(folder / source.name), sha256(source))
+        self.assertEqual({path.name for path in folder.iterdir()}, {source.name, 'Red-2.png'})
 
     def test_copy_does_not_unlink_a_competing_partial_it_failed_to_create(self):
         source = self.sources[0] / 'Red-1.png'
