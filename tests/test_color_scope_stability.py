@@ -103,6 +103,70 @@ class ColorScopeStabilityTests(unittest.TestCase):
         self.assertIn(by_name['other.jpg']['id'], {row['id'] for row in confirmed['summary'] if row['extra']})
         self.assertIn(uid, confirmed['processed_ids'])
 
+    def test_new_merge_delivery_keeps_frozen_manual_colors_and_unassigned_rows(self):
+        state = self.draft(['Red', 'Blue'], ['Red-1.png', 'Red-3.png'])
+        main = self.root / 'Red-1.png'
+        source = self.base / 'ME1 alternate'
+        source.mkdir()
+        Image.new('RGB', (5, 4), 'green').save(source / 'Red-2.png')
+        layout = [{**row, 'color': 'Blue'} if Path(row['source_path']) == main
+                  else {**row, 'color': None, 'position': None} for row in state['files']]
+        self.sessions.update(state['session_id'], {'revision': state['revision'], 'layout': layout})
+
+        # The exact plan's Blue must win even if an older matching-name hint says Red.
+        self.sessions.remember_colors([{'destination': str(main), 'sha256': sha256(main), 'color': 'Red'}], 'older-hint')
+        prep = Preparation(self.sessions, self.pipeline)
+        plan = prep.prepare('merge', sources=[self.root, source], output_root=self.output, session_id=state['session_id'])
+        self.assertEqual({Path(row['source']).name: row['color'] for row in plan['rows']},
+                         {'Red-1.png': 'Blue', 'Red-2.png': 'Red', 'Red-3.png': None})
+        merged = prep.start(plan['preview_id'], background=False)
+        self.assertEqual(merged['status'], 'merge-ready', merged)
+        delivered = self.sessions.load(merged['session_id'])
+        by_name = {Path(row['source_path']).name: (row['color'], row['position']) for row in delivered['files']}
+        self.assertEqual(by_name, {'Red-1.png': ('Blue', 1), 'Red-2.png': ('Red', 1), 'Red-3.png': (None, None)})
+        package = self.pipeline.exports.prepare(delivered['session_id'], 'package', colors=['Blue'], slots=['MAIN'],
+                                                output_root=self.output)
+        result = self.pipeline.start(package['preview_id'], background=False)
+        self.assertEqual(result['status'], 'packaged', result)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000002.MAIN.png'])
+            self.assertEqual(archive.read('B000000002.MAIN.png'), main.read_bytes())
+
+    def test_reopen_uses_reliable_name_and_later_manual_color_instead_of_old_suffix_hint(self):
+        state = self.draft(['Red', 'Blue'], ['Red-1.png', 'Red-2.png'])
+        sid = state['session_id']
+        before = {Path(row['source_path']).name: Path(row['source_path']).read_bytes() for row in state['files']}
+
+        def assign(current, label):
+            return self.sessions.update(sid, {'revision': current['revision'], 'layout': [
+                {**row, 'color': label, 'position': row['position'] if label else None}
+                for row in current['files']
+            ]})
+
+        state = assign(state, 'Blue')
+        prep = Preparation(self.sessions, self.pipeline)
+        plan = prep.prepare('suffix', root=self.root, suffix='-2', session_id=sid)
+        self.assertEqual(prep.start(plan['preview_id'], background=False)['status'], 'renamed')
+        assign(self.sessions.load(sid), 'Red')
+        rebuilt = self.sessions.open_root(self.root)
+        self.assertEqual([row['color'] for row in rebuilt['files']], ['Red', 'Red'])
+        plan = self.pipeline.exports.prepare(rebuilt['session_id'], 'package', slots=['MAIN', 'PT01'], output_root=self.output)
+        output = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(output['status'], 'packaged', output)
+        with ZipFile(output['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000001.MAIN.png', 'B000000001.PT01.png'])
+            self.assertEqual(archive.read('B000000001.MAIN.png'), before['Red-1.png'])
+
+        # An unrecognizable suffix still uses valid history until the user changes it.
+        suffix = prep.prepare('suffix', root=self.root, suffix='-custom', session_id=sid)
+        self.assertEqual(prep.start(suffix['preview_id'], background=False)['status'], 'renamed')
+        self.assertEqual([row['color'] for row in self.sessions.open_root(self.root)['files']], ['Red', 'Red'])
+        assign(self.sessions.load(sid), 'Blue')
+        self.assertEqual([row['color'] for row in self.sessions.open_root(self.root)['files']], ['Blue', 'Blue'])
+        assign(self.sessions.load(sid), None)
+        rebuilt = self.sessions.open_root(self.root)
+        self.assertEqual([(row['color'], row['position']) for row in rebuilt['files']], [(None, None), (None, None)])
+
     def test_conflicting_saved_color_hints_cannot_turn_into_an_archive_extra(self):
         state = self.draft(['Red', 'Blue'], ['Blue.jpg', 'decorated.jpg'])
         extra = next(row for row in state['files'] if not row['color'])

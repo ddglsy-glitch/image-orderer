@@ -310,6 +310,63 @@ drops_v34.copy_verified = stop_copy
         self.assertIn(self.source.name, load_json(self.journal)['copy_file_ids'])
         self.assert_reopen_and_reapply()
 
+    def test_home_open_rebuild_and_selection_require_the_previewed_file(self):
+        for mode in ('open', 'resume', 'select'):
+            for replace_file in (False, True):
+                with self.subTest(mode=mode, replace_file=replace_file):
+                    folder = self.root.parent / (mode + str(replace_file))
+                    folder.mkdir()
+                    photo = folder / 'Red-1.png'
+                    Image.new('RGB', (4, 4), 'red').save(photo)
+                    old_id, old_hash = identity(photo), sha256(photo)
+                    if mode == 'resume':
+                        prior = self.sessions.open_root(folder)
+                    item = photo if mode == 'select' else folder
+                    preview = self.drops.preview([str(item)])
+                    self.assertEqual(preview['kind'], mode)
+                    if replace_file:
+                        photo.rename(self.root.parent / (mode + '-parked.png'))
+                    Image.new('RGB', (4, 4), 'blue').save(photo)
+                    self.assertEqual(identity(photo) == old_id, not replace_file)
+                    self.assertNotEqual(sha256(photo), old_hash)
+                    choice = 'new' if mode == 'resume' else None
+                    with self.assertRaisesRegex(InputError, '身份或内容已变化'):
+                        self.drops.apply(preview['preview_id'], choice)
+                    self.assertFalse(self.sessions.file(preview['session_id']).is_file())
+                    if mode == 'resume':
+                        self.assertEqual(self.sessions.load(prior['session_id'])['files'][0]['sha256'], old_hash)
+
+                    fresh = self.drops.preview([str(item)])
+                    self.assertEqual(self.drops.apply(fresh['preview_id'], choice)['session']['files'][0]['sha256'], sha256(photo))
+
+    def test_legacy_resume_preview_recovers_the_existing_draft_without_a_snapshot(self):
+        preview = self.drops.preview([str(self.root)])
+        path = self.workspace / 'drop-previews-v34' / (preview['preview_id'] + '.json')
+        legacy = load_json(path)
+        legacy.pop('file_snapshot')
+        durable_json(path, legacy)
+        with self.assertRaisesRegex(InputError, '缺少图片校验记录'):
+            self.drops.apply(preview['preview_id'], 'new')
+        resumed = self.drops.apply(preview['preview_id'], 'resume')
+        self.assertEqual(resumed['session']['session_id'], self.sid)
+        self.assertEqual(resumed['session']['files'], self.state['files'])
+
+    def test_external_drop_avoids_a_collision_between_long_valid_filenames(self):
+        name = 'Red-' + 'a' * 246 + '.png'
+        local, external = self.root / name, self.external / name
+        self.original.rename(local)
+        self.source.rename(external)
+        draft = self.sessions.open_root(self.root)
+        preview = self.drops.preview([str(external)], draft['session_id'])
+        renamed, = preview['conflicts']
+        self.assertTrue(renamed['name'].endswith('-2.png'))
+        self.assertEqual(len(renamed['name']), 255)
+        result = self.drops.apply(preview['preview_id'])
+        self.assertEqual(result['added_count'], 1)
+        copied = Path(preview['copy_to']) / renamed['name']
+        self.assertEqual(sha256(copied), sha256(external))
+        self.assertNotEqual(sha256(copied), sha256(local))
+
     def test_interrupted_long_drop_uses_recorded_identity_and_keeps_the_filename(self):
         original = self.source
         self.source = original.with_name('Blue-' + 'a' * 239 + '.png')

@@ -166,6 +166,43 @@ class OrganizeSnapshotRecoveryTests(unittest.TestCase):
         self.assertEqual(result['zip_files'], [])
         self.assertEqual((self.photos / 'Red-second.png').read_bytes(), self.content)
 
+    def test_v30_retry_after_a_display_change_still_uses_the_frozen_layout(self):
+        legacy = LegacyV30(self.sessions)
+        plan = legacy.prepare(self.sid, 'package')
+        with patch('image_zip.build', side_effect=OSError('synthetic output interruption')):
+            failed = legacy.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed')
+        job_id = failed['task_id']
+        state = self.sessions.load(self.sid)
+        identity = self.photo.stat().st_ino
+        moved_slot = self.sessions.update(self.sid, {'revision':state['revision'],
+                                           'layout':[{**row, 'position':2} for row in state['files']]})
+        self.assertIsNone(self.pipeline.session_batch_links(self.sid)['retry_job'])
+        refused = self.command('workflow_v34.py', 'retry', '--task', job_id, expect=2)
+        self.assertIn('图片位置、命名或映射已变化', refused['error'])
+
+        displayed = self.sessions.update(self.sid, {'revision':moved_slot['revision'], 'layout':state['files'], 'display':'slots'})
+        self.assertGreater(displayed['revision'], failed['revision_after'])
+        self.assertEqual(self.pipeline.session_batch_links(self.sid)['retry_job'], job_id)
+        finished = self.command('workflow_v34.py', 'retry', '--task', job_id)
+        self.assertEqual(finished['status'], 'packaged', finished)
+        self.assertEqual(finished['revision_after'], failed['revision_after'])
+        with ZipFile(finished['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+            self.assertEqual(archive.read('SYNTH00001.MAIN.png'), self.content)
+        self.assertEqual(self.photo.stat().st_ino, identity)
+        self.assertEqual(self.sessions.load(self.sid), displayed)
+
+    def test_open_sorts_decimal_names_and_allows_a_non_decimal_digit_directory(self):
+        square = self.photos / '²'
+        square.mkdir()
+        for path, color in ((self.photos / 'Red-2.png', 'blue'), (self.photos / 'Red-10.png', 'black'),
+                            (square / 'Red-1.png', 'pink')):
+            Image.new('RGB', (5, 3), color).save(path)
+        opened = self.sessions.open_root(self.photos)
+        self.assertEqual([row['origin_relative'] for row in opened['files']],
+                         ['Red-1.png', 'Red-2.png', 'Red-10.png', '²/Red-1.png'])
+
     def test_v31_retry_rebuilds_a_committed_signature_after_display_changes(self):
         legacy = LegacyV31(self.sessions)
         for script in ('workflow_v34.py', 'workflow_v31.py'):

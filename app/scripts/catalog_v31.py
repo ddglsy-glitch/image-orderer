@@ -82,6 +82,12 @@ class Reports:
             require(not self.sessions.busy, "请等待当前文件操作完成后更新报告")
             saved = load_json(self.staging / (preview_id + ".json"))
             data = saved["data"]
+            if data.get("cleaner_schema", 0) < base.CLEANER_SCHEMA:
+                keys = [base.header_key(header) for header in saved["public"]["headers"]]
+                selected = keys[saved["public"]["asin_column"]]
+                require(selected not in base.ASIN_HEADERS - base.CHILD_ASIN_HEADERS
+                        or not base.CHILD_ASIN_HEADERS.intersection(keys),
+                        "旧报告预览可能识别错子 ASIN 列，请重新预览并选择对应列")
             usable_mappings = base.usable_mapping_count(data["records"], data["products"])
             require(usable_mappings, base.NO_USABLE_MAPPINGS)
             require(sha256(data["source"]["path"]) == data["source"]["sha256"], "报告在预览后发生变化，请重新预览")

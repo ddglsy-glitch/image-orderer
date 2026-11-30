@@ -24,7 +24,7 @@ def require_color_confirmation(row):
 
 def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
             operation='organize', targets=None, mapping_override=None, mapping_path=None, expected_mapping_sha256=None,
-            approved_state=None):
+            mapping_sheet=None, approved_state=None):
     require(action in {'organize','package','images'} and operation in {'organize','rename-only'},'未知执行方式')
     require(operation!='rename-only' or action=='organize','高级替换仅负责改名')
     sessions = pipeline.sessions
@@ -148,6 +148,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             delivery=output/(state['product']+'_'+job_id);valid_name(delivery.name)
             require(not delivery.exists(),'本批输出目录已存在，请重新预览')
             plan.update(output_root=str(output),delivery_root=str(delivery))
+            if mapping_sheet is not None:
+                plan['mapping_sheet'] = mapping_sheet
             if hasattr(pipeline, 'output_preview_revision'):
                 plan['output_preview_revision'] = pipeline.output_preview_revision
         durable_json(pipeline.previews/(plan['preview_id']+'.json'),plan)

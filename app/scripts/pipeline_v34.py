@@ -14,7 +14,7 @@ from session_v34 import VERSION
 
 
 COLOR_RETRY_VERSIONS = {'3.3.1', '3.4.0', '3.4.1'}
-OUTPUT_PREVIEW_REVISION = 1
+OUTPUT_PREVIEW_REVISION = 2
 
 
 class CompatibleSlotExport(SlotExport):
@@ -82,7 +82,7 @@ class Pipeline(PreviousPipeline):
             if task.get('version') in self.supported_versions:
                 candidate, expected = self.retry_inputs(state, plan, task)
                 return signature(candidate, plan['scope']) == expected
-            elif task.get('version') == '3.1.0' or task.get('export_signature'):
+            elif task.get('version') in {'3.0.0', '3.1.0'} or task.get('export_signature'):
                 return legacy_signature(state) == legacy_retry_signature(job, state, plan, task)
             return state['last_job'] == task['task_id'] and state['revision'] == task['revision_after']
         except (FileNotFoundError, ValueError, KeyError, TypeError):
@@ -128,7 +128,8 @@ class Pipeline(PreviousPipeline):
                 catalog = self.sessions.catalog(version)
                 product = catalog_data.resolve_product(catalog, product)
                 contested = any(other != product and other.casefold() == product.casefold() for other in catalog['products'])
-                mapping = image_zip.read_mapping(path, product, exact_product=contested, colors=colors)
+                mapping = image_zip.read_mapping(path, product, sheet=plan.get('mapping_sheet'),
+                                                 exact_product=contested, colors=colors)
                 source = '临时映射'
             else:
                 mapping = image_zip.read_mapping(path)

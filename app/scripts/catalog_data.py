@@ -10,17 +10,17 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from image_zip import InputError, color_key, color_spelling, load_json, require, sha256, sku_color, xlsx_workbook
+from image_zip import CHILD_ASIN_HEADERS, InputError, color_key, color_spelling, load_json, require, sha256, sku_color, xlsx_workbook
 from rename_files import durable_json
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
-CLEANER_SCHEMA = 4
+CLEANER_SCHEMA = 5
 INCREMENTAL_SCHEMA = 2
 NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
 NO_USABLE_INCREMENTAL_MAPPINGS = "增量报告没有可用的款号颜色映射，请核对问题行或冲突。原有效报告保留"
 SKU_HEADERS = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
-ASIN_HEADERS = {"asin", "asin1", "子asin", "子体asin", "商品asin"}
+ASIN_HEADERS = {"asin", "asin1", "商品asin"} | CHILD_ASIN_HEADERS
 
 
 def now():
@@ -125,7 +125,13 @@ def clean_selected_rows(headers, rows, sku_column, asin_column):
 
 def clean_report(source):
     rows = numbered_report_rows(source)
-    return clean_rows(report_header(rows), rows)
+    headers = report_header(rows)
+    if any(header_key(header) in CHILD_ASIN_HEADERS for header in headers):
+        sku_column, asin_column = report_columns(headers)
+        require(sku_column is not None and asin_column is not None,
+                "无法唯一识别 SKU 或子 ASIN 列，请用 report-preview 选择列后导入")
+        return clean_selected_rows(headers, rows, sku_column, asin_column)
+    return clean_rows(headers, rows)
 
 
 def clean_rows(headers, rows):

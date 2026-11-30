@@ -6,7 +6,7 @@ import re
 from catalog_data import color_spelling
 from image_zip import load_json, require
 from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
-from session_v3 import DraftUnavailable, path_key, read_draft_record
+from session_v3 import DraftUnavailable, now, path_key, read_draft_record
 from session_v33 import Sessions as PreviousSessions
 from task_journal import planned_session
 
@@ -194,6 +194,15 @@ class Sessions(PreviousSessions):
         labels = _labels(state) + [row.get('color') for row in rows] + extras
         names = self._incoming_color_names(state, labels)
         payload = {**payload, 'layout': [{**row, 'color': _label(row.get('color'), names)} for row in rows]}
+        original = {row['id']: row for row in state['files']}
+        selected_at = now()
+        for row in payload['layout']:
+            saved = original.get(row.get('id'))
+            color = row['color']
+            if saved and (color is None or isinstance(color, str)):
+                before = saved['color']
+                if color_spelling(before or '') != color_spelling(color or ''):
+                    saved['color_selected_at'] = selected_at
         _set_preferences(payload, names)
         return payload
 

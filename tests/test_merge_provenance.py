@@ -72,6 +72,80 @@ class MergeProvenanceTests(unittest.TestCase):
             for name, source in expected.items():
                 self.assertEqual(archive.read(name), source.read_bytes())
 
+    def test_later_merge_original_confirmation_blocks_live_reopened_and_approved_drafts(self):
+        main = self.write_image(self.root / 'A1 source' / 'Red-1.png', 20)
+        other = self.write_image(self.root / 'A1 alternate' / 'Red-2.png', 90)
+        merged = self.start_merge(main.parent, other.parent)
+        self.assertEqual(merged['product'], 'A1')
+        main_copy = Path(merged['root']) / main.name
+        published = self.start(self.slot_plan(merged))
+        self.assert_zip(published, {'B012345671.MAIN.png': main})
+        archive = Path(published['zip_files'][0])
+        before = archive.read_bytes(), archive.stat().st_mtime_ns
+        ordinary_retry = self.pipeline.prepare(merged['session_id'], 'package', output_root=self.output)
+        with patch('archive_stage.write_batch', side_effect=OSError('synthetic ZIP failure')):
+            failed = self.start(ordinary_retry)
+        self.assertEqual(failed['status'], 'package-failed')
+        merged = self.sessions.load(merged['session_id'])
+        slot = self.slot_plan(merged)
+        ordinary = self.pipeline.prepare(merged['session_id'], 'package', output_root=self.output)
+
+        source = self.sessions.open_root(main.parent)
+        self.sessions.confirm_product(source['session_id'], 'B2')
+
+        reopened = self.sessions.open_root(merged['root'])
+        drop = self.drops.preview([merged['root']])
+        rebuilt = self.drops.apply(drop['preview_id'], 'new')['session']
+        for state in (self.sessions.present_product(merged), reopened, rebuilt):
+            self.assertEqual(state['product'], '')
+            self.assertIn('合并原图已确认属于其他款号（B2）', state['product_warning'])
+            with self.assertRaisesRegex(InputError, '合并原图已确认属于'):
+                self.slot_plan(state)
+            with self.assertRaisesRegex(InputError, '合并原图已确认属于'):
+                self.pipeline.prepare(state['session_id'], 'package', output_root=self.output)
+        for plan in (slot, ordinary):
+            with self.assertRaisesRegex(InputError, '合并原图已确认属于'):
+                self.start(plan)
+            self.assertFalse(Path(plan['delivery_root']).exists())
+        with self.assertRaisesRegex(InputError, '合并原图已确认属于'):
+            self.pipeline.retry_package(failed['task_id'], background=False)
+        self.assertFalse(Path(ordinary_retry['delivery_root']).exists())
+        following = self.write_image(self.root / 'A1 follow up' / 'Red-8.png', 100)
+        next_merge = self.merge_plan(merged['root'], following.parent)
+        self.assertEqual(next_merge['merge_product'], '')
+        self.assertIn('B2', next_merge['merge_product_candidates'])
+
+        self.assertEqual(self.pipeline.task(published['task_id'])['status'], 'packaged')
+        self.assertEqual((archive.read_bytes(), archive.stat().st_mtime_ns), before)
+        explicit = self.sessions.confirm_product(rebuilt['session_id'], 'A1')
+        self.assert_zip(self.start(self.slot_plan(explicit)), {'B012345671.MAIN.png': main_copy})
+
+    def test_merge_source_claim_follows_registered_copy_rename_but_not_an_independent_file(self):
+        main = self.write_image(self.root / 'A1 first' / 'Red-1.png', 10)
+        other = self.write_image(self.root / 'A1 second' / 'Red-2.png', 20)
+        merged = self.start_merge(main.parent, other.parent)
+        unrelated = self.root / 'A1 separate' / main.name
+        unrelated.parent.mkdir()
+        unrelated.write_bytes(main.read_bytes())
+        independent = self.sessions.open_root(unrelated.parent)
+        rename = self.preparation.prepare('suffix', root=merged['root'], suffix='-7', session_id=merged['session_id'])
+        self.assertEqual(self.preparation.start(rename['preview_id'], background=False)['status'], 'renamed')
+        copy = Path(merged['root']) / 'Red-1-7.png'
+        self.assertEqual(copy.read_bytes(), main.read_bytes())
+
+        selected = self.drops.apply(self.drops.preview([str(main)])['preview_id'])['session']
+        self.sessions.confirm_product(selected['session_id'], 'B2')
+        current = self.sessions.load(merged['session_id'])
+        with self.assertRaisesRegex(InputError, '合并原图已确认属于'):
+            self.slot_plan(current)
+        self.assert_zip(self.start(self.slot_plan(independent)), {'B012345671.MAIN.png': unrelated})
+
+    def start_merge(self, *sources):
+        preview = self.merge_plan(*sources)
+        task = self.preparation.start(preview['preview_id'], background=False)
+        self.assertEqual(task['status'], 'merge-ready', task)
+        return self.sessions.load(task['session_id'])
+
     def test_resume_cannot_reauthorize_inherited_sku_after_adding_a_photo(self):
         state, _ = self.merged()
         root = Path(state['root'])

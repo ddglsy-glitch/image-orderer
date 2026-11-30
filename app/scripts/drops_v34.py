@@ -8,7 +8,7 @@ import uuid
 from image_zip import InputError, PHOTO_EXT, load_json, require, sha256
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
-from session_v3 import BASIC_COLORS, check_file, identity, natural, path_key, scan_photo
+from session_v3 import BASIC_COLORS, available_copy_name, check_file, identity, natural, path_key, scan_photo
 
 
 def _inputs(values, workspace):
@@ -63,6 +63,20 @@ def _deferred_count(photos, state):
 
 def _source_snapshot(path, source):
     return dict(source_path=str(path), file_id=source['file_id'], size=source['size'], sha256=source['sha256'])
+
+
+def _opening_snapshot(photos):
+    files = []
+    for path in photos:
+        before = path.stat()
+        digest = sha256(path)
+        after = path.stat()
+        require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) ==
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns),
+                '图片在读取期间变化，请重新拖入：' + path.name)
+        files.append(dict(source_path=str(path), file_id=[after.st_dev, after.st_ino],
+                          size=after.st_size, sha256=digest))
+    return files
 
 
 def _skipped_external_sources(plan, photos, state):
@@ -128,10 +142,7 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
                 row['color'] = hint['color']
         destination = path
         if not local:
-            suffix_number, name = 2, path.name
-            while name.casefold() in reserved:
-                name = path.stem + '-' + str(suffix_number) + path.suffix
-                suffix_number += 1
+            name = available_copy_name(path, reserved)
             reserved.add(name.casefold())
             destination = copy_to / name
             if name != path.name:
@@ -334,10 +345,18 @@ class Drops:
                             copy_to=str(copy_to) if ncopy else None, skipped_sources=skipped_sources,
                             product_conflicts=_product_conflicts(inputs, rows, state, s))
             plan['inventory'] = list(map(str, photos))
+            if 'rows' not in plan:
+                try:
+                    plan['file_snapshot'] = _opening_snapshot(photos)
+                except (OSError, InputError):
+                    if plan['kind'] != 'resume':
+                        raise
+                    # Resume can still reopen the saved draft for name recovery.
             file = _plan_file(s, token)
             file.parent.mkdir(parents=True, exist_ok=True)
             durable_json(file, plan)
-            return {k: v for k, v in plan.items() if k not in {'inventory', 'rows', 'revision', 'skipped_sources'}}
+            return {k: v for k, v in plan.items()
+                    if k not in {'inventory', 'rows', 'revision', 'skipped_sources', 'file_snapshot'}}
 
     def apply(self, preview_id, choice=None):
         s = self.sessions
@@ -378,7 +397,9 @@ class Drops:
                 skipped_sources = _skipped_external_sources(plan, photos, state)
                 state = self._commit(plan, state, inputs, skipped_sources)
             else:
-                state = s.open_root(root, paths=photos if kind == 'select' else None, session_id=sid)
+                require('file_snapshot' in plan, '拖入预览缺少图片校验记录，请重新拖入')
+                state = s.open_root(root, paths=photos if kind == 'select' else None, session_id=sid,
+                                    file_snapshot=plan['file_snapshot'])
             return dict(session=s.present_product(state), added_count=plan['added_count'], duplicates=plan['duplicates'])
 
     def _commit(self, plan, state, inputs, skipped_sources):

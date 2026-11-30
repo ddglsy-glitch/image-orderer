@@ -81,7 +81,7 @@ def require_draft_sku(sessions, state, args):
             "指定款号与当前草稿不同，请核对 --sku 或先确认草稿款号")
 
 
-def temporary_mapping(sessions, state, path, requested, *, colors=None):
+def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=None):
     if not path:
         return None, None
     mapping_hash = image_zip.sha256(path)
@@ -97,7 +97,7 @@ def temporary_mapping(sessions, state, path, requested, *, colors=None):
     if workbook:
         contested = any(product != canonical and product.casefold() == canonical.casefold()
                         for product in catalog['products'])
-        return image_zip.read_mapping(path, canonical, exact_product=contested, colors=colors), mapping_hash
+        return image_zip.read_mapping(path, canonical, sheet=sheet, exact_product=contested, colors=colors), mapping_hash
     return image_zip.read_mapping(path), mapping_hash
 
 
@@ -164,6 +164,10 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
     args = parser.parse_args(argv)
     try:
         require(args.record is None or args.command == "undo", "--record 仅用于 undo")
+        if args.sheet is not None and args.command != "report-preview":
+            require(args.command in {"preview", "run", "slot-preview", "slot-run"}
+                    and args.sheet and args.mapping and Path(args.mapping).suffix.lower() == ".xlsx",
+                    "--sheet 仅用于报告预览或指定临时 XLSX 映射的工作表")
         sessions = session_type(args.workspace)
         pipeline, reports = pipeline_type(sessions), Reports(sessions)
         prep = Preparation(sessions, pipeline)
@@ -202,10 +206,11 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                     if args.mapping and Path(args.mapping).suffix.lower() == '.xlsx':
                         _, _, selected, _ = pipeline.exports.selection(state, args.color, args.slot)
                         colors = {row['color'] for row in selected}
-                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku, colors=colors)
+                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku,
+                                                               sheet=args.sheet, colors=colors)
                     plan = pipeline.exports.prepare(args.session, args.action or "package", colors=args.color, slots=args.slot,
                         output_root=args.output_root, mapping_override=mapping, mapping_path=args.mapping,
-                        expected_mapping_sha256=mapping_hash)
+                        expected_mapping_sha256=mapping_hash, mapping_sheet=args.sheet)
             result = pipeline.start(plan["preview_id"], background=False) if args.command in {"slot-run", "run"} else plan
         elif args.command == "serve":
             if serve_function is None:
@@ -251,10 +256,12 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                         selected_scope = normalize_scope(state['scope'] if scope is None else scope, state, nonempty=True)
                         colors = {row['color'] for row in state['files']
                                   if row['position'] is not None and includes(selected_scope, row['color'])}
-                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku, colors=colors)
+                    mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku,
+                                                               sheet=args.sheet, colors=colors)
                     plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
                         operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
-                        expected_mapping_sha256=mapping_hash, scope=scope, approved_state=state if imported else None)
+                        expected_mapping_sha256=mapping_hash, mapping_sheet=args.sheet, scope=scope,
+                        approved_state=state if imported else None)
             result = pipeline.start(plan["preview_id"], background=False) if args.command == "run" else plan
         elif args.command == "retry":
             result = pipeline.retry_package(args.task, background=False)

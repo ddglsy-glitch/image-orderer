@@ -19,9 +19,12 @@ namespace GlassBox.ImageOrderer
         private const int CloseSaveTimeout = 20000;
         private enum ClosePhase { Acknowledgement, Save, Choice }
         private readonly Timer closeWatchdog = new Timer();
+        private readonly HashSet<CoreWebView2DownloadOperation> zipDownloads =
+            new HashSet<CoreWebView2DownloadOperation>();
         private CoreWebView2 mainCore;
         private string closeRequest;
         private ClosePhase closePhase;
+        private bool closePromptOpen;
         private bool closeApproved;
 
         public OrderWindow(Uri entryPoint, string profileDirectory)
@@ -62,14 +65,24 @@ namespace GlassBox.ImageOrderer
 
         private void CheckWindowClose(object sender, FormClosingEventArgs args)
         {
+            if (closeApproved || (args.CloseReason != CloseReason.UserClosing && args.CloseReason != CloseReason.None))
+                return;
+            if (closeRequest != null || closePromptOpen)
+            {
+                args.Cancel = true;
+                return;
+            }
             var core = mainCore;
-            if (closeApproved || core == null || !IsHome(core.Source) ||
-                (args.CloseReason != CloseReason.UserClosing && args.CloseReason != CloseReason.None))
+            if (core == null || !IsHome(core.Source))
+            {
+                if (HasActiveZipDownload())
+                {
+                    args.Cancel = true;
+                    QueueWindowClose(null, false);
+                }
                 return;
-
+            }
             args.Cancel = true;
-            if (closeRequest != null)
-                return;
 
             closeRequest = Guid.NewGuid().ToString("N");
             try
@@ -95,6 +108,12 @@ namespace GlassBox.ImageOrderer
             closeWatchdog.Stop();
             var request = closeRequest;
             closeRequest = null;
+            CancelPageClose(request);
+            QueueWindowClose(null, true);
+        }
+
+        private void CancelPageClose(string request)
+        {
             try
             {
                 var core = mainCore;
@@ -102,8 +121,31 @@ namespace GlassBox.ImageOrderer
                     PostCloseMessage(core, "glassbox-close-canceled", request);
             }
             catch (Exception) { }
-            MessageBox.Show(this, "暂时无法确认当前排图已保存。请在窗口内核对后再关闭。", "图序窗口",
-                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private void QueueWindowClose(string request, bool saveUnconfirmed)
+        {
+            closePromptOpen = true;
+            BeginInvoke(new Action(() => {
+                try
+                {
+                    var warning = new List<string>();
+                    if (saveUnconfirmed)
+                        warning.Add("页面暂时没有响应。关闭窗口可能丢失尚未保存的排图。");
+                    if (HasActiveZipDownload())
+                        warning.Add("本窗口还有 ZIP 正在下载。关闭窗口可能中断下载。");
+                    if (warning.Count > 0 && MessageBox.Show(this, String.Join("\n", warning) + "\n\n仍要关闭窗口吗？",
+                            "图序窗口", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                            MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    {
+                        CancelPageClose(request);
+                        return;
+                    }
+                    closeApproved = true;
+                    Close();
+                }
+                finally { closePromptOpen = false; }
+            }));
         }
 
         private void ReceiveCloseReply(object kind, Dictionary<string, object> message)
@@ -134,13 +176,37 @@ namespace GlassBox.ImageOrderer
             }
 
             closeWatchdog.Stop();
+            var pageRequest = closeRequest;
             closeRequest = null;
             object approved;
             if (message.TryGetValue("approved", out approved) && Object.Equals(approved, true))
-            {
-                closeApproved = true;
-                BeginInvoke(new Action(Close));
-            }
+                QueueWindowClose(pageRequest, false);
+        }
+
+        private void TrackZipDownload(object sender, CoreWebView2DownloadStartingEventArgs args)
+        {
+            var download = args.DownloadOperation;
+            if (!IsLocal(download.Uri) || !new Uri(download.Uri).AbsolutePath.StartsWith("/api/download/", StringComparison.Ordinal))
+                return;
+            zipDownloads.Add(download);
+            EventHandler<object> update = null;
+            update = (operation, eventArgs) => {
+                if (download.State == CoreWebView2DownloadState.InProgress ||
+                    (download.State == CoreWebView2DownloadState.Interrupted && download.CanResume))
+                    return;
+                download.StateChanged -= update;
+                zipDownloads.Remove(download);
+            };
+            download.StateChanged += update;
+            update(download, null);
+        }
+
+        private bool HasActiveZipDownload()
+        {
+            foreach (var download in zipDownloads)
+                if (download.State == CoreWebView2DownloadState.InProgress)
+                    return true;
+            return false;
         }
 
         private async void Initialize(object sender, EventArgs args)
@@ -158,6 +224,7 @@ namespace GlassBox.ImageOrderer
                 core.Settings.IsWebMessageEnabled = true;
                 core.Settings.IsPasswordAutosaveEnabled = false;
                 core.Settings.IsGeneralAutofillEnabled = false;
+                core.DownloadStarting += TrackZipDownload;
                 core.NavigationStarting += (s, e) => {
                     if (!IsLocal(e.Uri) && !e.Uri.StartsWith("blob:" + entry.GetLeftPart(UriPartial.Authority) + "/", StringComparison.Ordinal))
                         e.Cancel = true;

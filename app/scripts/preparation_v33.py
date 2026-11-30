@@ -18,7 +18,8 @@ from image_zip import InputError, load_json, require, sha256
 from pipeline_v3 import transition, process_alive
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
-from session_v3 import BASIC_COLORS, identity, infer_color_match, infer_product, natural, now, path_key, photo_inventory
+from session_v3 import (BASIC_COLORS, available_copy_name, identity, infer_color_match, infer_product, natural, now,
+                        path_key, photo_inventory)
 from session_v33 import merge_product_candidates, resolve_merge_product
 
 
@@ -82,6 +83,8 @@ class Preparation:
 
     def _reconcile_suffix(self, path, task, record):
         relevant = {'moving', 'needs-recovery', 'undone'}
+        if task['status'] != 'renamed':
+            relevant.add('applied')
         try:
             saved = load_json(record)
         except (OSError, ValueError):
@@ -101,6 +104,8 @@ class Preparation:
             saved = load_json(record)
             if saved['status'] == 'undone':
                 recovered = self._undone_task(task, saved)
+            elif saved['status'] == 'applied' and 'applied' in relevant:
+                recovered = self._recover_applied_suffix(path, task, saved)
             elif saved['status'] in relevant and task.get('recovery_status') != 'needs-recovery':
                 recovered = dict(task, status='prepare-failed', recovery_status='needs-recovery',
                                  error='上次后缀改名或撤销中断，请恢复本批改名')
@@ -112,10 +117,26 @@ class Preparation:
         if task['mode'] == 'merge':
             return self._recover_merge(path, task)
         status = load_json(record)['status'] if record.exists() else None
+        if status in {'applied', 'undone'}:
+            return self._reconcile_suffix(path, task, record)
         failed = dict(task, status='prepare-failed', error='上次执行中断，请按本批记录恢复或重新预览')
-        if status in {'moving', 'needs-recovery', 'applied'}:
+        if status in {'moving', 'needs-recovery'}:
             failed['recovery_status'] = 'needs-recovery'
         return task_journal.compare_and_write(path, task, failed, durable_json)[1]
+
+    def _recover_applied_suffix(self, path, task, record):
+        plan = load_json(path.with_name('plan.json'))
+        require(plan['mode'] == task['mode'] == 'suffix' and plan['task_id'] == task['task_id'] == path.parent.name
+                and plan['destination'] == task['destination'] and plan['sources'] == record['allowed_roots'] == [task['destination']]
+                and record['format'] == 'glassbox-suffix-record' and record['format_version'] == 3,
+                '后缀改名记录与确认清单不一致')
+        fields = ('id', 'sha256', 'size', 'file_id')
+        entries = [dict(old=row['source'], new=row['destination'], **{key: row[key] for key in fields})
+                   for row in plan['rows']]
+        require(entries == [{key: row[key] for key in ('old', 'new', *fields)} for row in record['entries']]
+                and plan['session_revisions'].keys() == record['states_before'].keys(),
+                '后缀改名记录与确认清单不一致')
+        return self._renamed_suffix_task(task, plan, path.with_name('rename-record.json'))
 
     def _recover_merge(self, path, task):
         final = Path(task['destination'])
@@ -296,10 +317,7 @@ class Preparation:
             for row in rows:
                 source = Path(row['source'])
                 if mode == 'merge':
-                    name, number = source.name, 2
-                    while name.casefold() in used:
-                        name = source.stem + '-' + str(number) + source.suffix
-                        number += 1
+                    name = available_copy_name(source, used)
                     used.add(name.casefold())
                     row['destination'] = str(final / name)
                 else:
@@ -498,7 +516,8 @@ class Preparation:
         if state is None or state['revision'] == 0:
             state = self.sessions.open_root(final, session_id=session_id,
                                             merge_products=[] if plan['merge_unresolved_sources'] else candidates,
-                                            merge_catalog_version=plan.get('merge_catalog_version'), merge_output_files=files)
+                                            merge_catalog_version=plan.get('merge_catalog_version'), merge_output_files=files,
+                                            merge_colors=plan['rows'])
         require(path_key(state['root']) == path_key(final) and photo_inventory(state['files']) == inventory,
                 '合并草稿的图片已变化，请打开核对后继续')
         require({path.name for path in final.iterdir()} == {Path(row['source_path']).name for row in files},
@@ -538,6 +557,14 @@ class Preparation:
                 affected.append(state['session_id'])
         return affected
 
+    @staticmethod
+    def _renamed_suffix_task(task, plan, record_file):
+        renamed = dict(task, status='renamed', progress=len(plan['rows']), affected_session_ids=list(plan['session_revisions']),
+                       rename_record=str(record_file), image_count=len(plan['rows']))
+        renamed.pop('recovery_status', None)
+        renamed.pop('error', None)
+        return renamed
+
     def _suffix(self, plan, task):
         job = self.task_dir(plan['task_id'])
         states_before = {sid: self.sessions.load(sid) for sid in plan['session_revisions']}
@@ -553,9 +580,7 @@ class Preparation:
             self.sessions.remember_colors(plan['rows'], plan['task_id'])
             record['status'] = 'applied'
             durable_json(record_file, record)
-            task.update(status='renamed', progress=len(plan['rows']), affected_session_ids=list(states_before),
-                        rename_record=str(record_file), image_count=len(plan['rows']))
-            durable_json(job / 'task.json', task)
+            durable_json(job / 'task.json', self._renamed_suffix_task(task, plan, record_file))
         except Exception as exc:
             record['error'] = str(exc)
             try:

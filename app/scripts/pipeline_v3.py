@@ -757,6 +757,9 @@ class Pipeline:
         durable_json(job / "task.json", task)
 
     def retry_package(self, job_id, *, background=True):
+        from pipeline_v31 import committed_output_signature
+        from session_v31 import content_signature
+
         with self.guard, self.sessions.lock:
             task = self.task(job_id)
             if task['status'] in {'packaged', 'images-ready'} and task.get('ordinary_output_recovered'):
@@ -766,7 +769,8 @@ class Pipeline:
             job = self.task_path(job_id)
             plan = load_json(job / "plan-v3.json")
             state = self.sessions.load(plan["session_id"])
-            require(state["last_job"] == job_id and state["revision"] == task["revision_after"], "整理后任务已有变化，不能用过期批次重试")
+            expected = committed_output_signature(job, state, plan, task, content_signature)
+            require(content_signature(state) == expected, '图片位置、命名或映射已变化，请重新预览')
             require(state["session_id"] not in self.sessions.busy, "任务正在执行")
             require(path_key(state["root"]) not in self.running_roots, "同一图片目录有其他批次正在执行")
             self.sessions.verify(state)
@@ -776,8 +780,8 @@ class Pipeline:
                 try:
                     with self.sessions.lock, self.sessions.lock_session(state['session_id']):
                         current = self.sessions.load(state['session_id'])
-                        require(current['last_job'] == job_id and current['revision'] == task['revision_after'],
-                                '整理后任务已有变化，不能用过期批次重试')
+                        require(job_id in current['history'] and content_signature(current) == expected,
+                                '图片位置、命名或映射已变化，请重新预览')
                         self._check_retry_product(current, plan, task)
                         self._package(plan, current, task)
                 except Exception as exc:

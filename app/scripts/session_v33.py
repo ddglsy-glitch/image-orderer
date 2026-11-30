@@ -17,6 +17,7 @@ from session_v32 import Sessions as BaseSessions
 VERSION = "3.3.1"
 SKU_CONFIRMATION_REQUIRED = '图片来源已变化或无法验证，请先明确款号或 seller SKU'
 SKU_SUPERSEDED = '同一目录的其他草稿选择不同款号或图片证据已变化，请先明确款号或 seller SKU'
+MERGE_DIRECTORY = re.compile(r'-合并-\d{8}-\d{6}-([a-f0-9]{6})$')
 
 
 def merge_product_candidates(plan):
@@ -191,30 +192,56 @@ class Sessions(BaseSessions):
                 'ambiguous': bool(candidates), 'color_candidates': list(candidates.values()),
                 'products': entry.get('products', [])}
 
+    def _merge_record(self, root):
+        # The suffix limits the search. The plan and task must both own the exact destination.
+        match = MERGE_DIRECTORY.search(root.name)
+        if not match:
+            return None
+        for path in (self.workspace / 'prep-tasks-v33').glob('prep-*' + match[1] + '/task.json'):
+            try:
+                task = load_json(path)
+                if task['mode'] != 'merge' or path_key(task['destination']) != path_key(root):
+                    continue
+                if task['status'] == 'merge-ready' and task['task_id'] == path.parent.name:
+                    plan = load_json(path.with_name('plan.json'))
+                    if plan['task_id'] == task['task_id'] and path_key(plan['destination']) == path_key(root):
+                        return plan, self._merge_inventory(Path(plan['destination']), plan, task)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
+
     def _merge_origin(self, root):
         root = Path(root).resolve()
-        # The suffix limits the search. A matching destination is only a lookup key.
-        match = re.search(r'-合并-\d{8}-\d{6}-([a-f0-9]{6})$', root.name)
-        if match:
-            for path in (self.workspace / 'prep-tasks-v33').glob('prep-*' + match[1] + '/task.json'):
-                try:
-                    task = load_json(path)
-                    if task['mode'] != 'merge' or path_key(task['destination']) != path_key(root):
-                        continue
-                except (OSError, ValueError, KeyError, TypeError):
-                    continue
-                if task.get('status') != 'merge-ready':
-                    return [], []
-                try:
-                    plan_path = path.with_name('plan.json')
-                    plan = load_json(plan_path)
-                    if plan['task_id'] == task['task_id'] and path_key(plan['destination']) == path_key(root):
-                        return merge_product_candidates(plan), self._merge_inventory(root, plan, task)
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass
-                return [], []
+        if not MERGE_DIRECTORY.search(root.name):
+            return None
+        record = self._merge_record(root)
+        if not record:
             return [], []
-        return None
+        plan, files = record
+        return merge_product_candidates(plan), files
+
+    def _merged_originals(self, root):
+        record = self._merge_record(root)
+        if not record:
+            return {}
+        plan, files = record
+        destination = Path(plan['destination'])
+        sources = [Path(source) for source in plan['sources']]
+        by_destination = {path_key(row['destination']): row for row in plan['rows']}
+        originals = {}
+        approved_at = plan.get('created_at')
+        if not isinstance(approved_at, str) or not approved_at:
+            return originals
+        for copied in files:
+            path = Path(copied['source_path'])
+            row = by_destination[path_key(path)]
+            source = Path(row['source'])
+            file_id = row.get('file_id')
+            if (path.parent == destination and source.is_absolute()
+                    and any(source.is_relative_to(folder) for folder in sources)
+                    and isinstance(file_id, list) and len(file_id) == 2 and all(type(value) is int for value in file_id)):
+                originals[self._source_identity(path, copied)] = source, _fingerprint(row), approved_at
+        return originals
 
     def _merge_inventory(self, root, plan, task):
         files = task.get('merge_output_files')
@@ -330,7 +357,7 @@ class Sessions(BaseSessions):
             return ''
         return product
 
-    def _supplement_warning(self, state, proof, selected_ids=None):
+    def _supplement_warning(self, state, proof, selected_ids=None, *, merge_only=False):
         if not state['product']:
             return None
         rows = [row for row in state['files'] if selected_ids is None or row['id'] in selected_ids]
@@ -343,11 +370,11 @@ class Sessions(BaseSessions):
             discovered = (target / relative if relative else Path(row['source_path'])).resolve()
             image = _fingerprint(row)
             if discovered.is_relative_to(target):
-                links_by_source.setdefault(target_key, []).append((image, image, 'selected'))
+                links_by_source.setdefault(target_key, []).append((image, image, 'selected', ''))
             for parent in discovered.parents:
                 if parent == target or not parent.is_relative_to(target):
                     break
-                links_by_source.setdefault(path_key(parent), []).append((image, image, 'nested'))
+                links_by_source.setdefault(path_key(parent), []).append((image, image, 'nested', ''))
         destination_proof = proof if proof and proof['kind'] == 'manual' else None
         source_proofs = []
         drafts = []
@@ -373,27 +400,32 @@ class Sessions(BaseSessions):
         if destination_proof and not self.same_product(state, destination_proof['product']):
             destination_proof = None
         accepted = {_fingerprint(row) for row in destination_proof['files']} if destination_proof else set()
+        original_kind = 'merge' if MERGE_DIRECTORY.search(target.name) else 'archive'
         sources = [(self._source_identity(row['source_path'], row), None, _fingerprint(row),
-                    'supplement' if selected[_fingerprint(row)] else 'archive') for row in rows]
+                    'supplement' if selected[_fingerprint(row)] else original_kind) for row in rows]
         for copied, origin in selected.items():
             if origin:
                 path = Path(origin['source_path'])
                 sources.append((self._source_identity(path, origin), path, copied, 'supplement'))
         lineage = self._registered_source_lineage(drafts, {source for source, *_ in sources})
         for source, origin, copied, kind in sources:
+            if merge_only and kind != 'merge':
+                continue
             origins = list(lineage.get(source, ()))
             if origin is not None:
-                origins.append((origin, source[1]))
-            for path, fingerprint in origins:
+                origins.append((origin, source[1], ''))
+            for path, fingerprint, after in origins:
                 for parent in path.parents:
-                    links_by_source.setdefault(path_key(parent), []).append((fingerprint, copied, kind))
+                    links_by_source.setdefault(path_key(parent), []).append((fingerprint, copied, kind, after))
         claims = {}
         for key, candidate in source_proofs:
             links = links_by_source.get(key)
             if not links:
                 continue
             originals = {_fingerprint(row) for row in candidate['files']}
-            for original, image, kind in links:
+            for original, image, kind, after in links:
+                if (merge_only and kind != 'merge') or candidate['confirmed_at'] <= after:
+                    continue
                 previous = claims.get(image)
                 if original in originals and (previous is None or candidate['confirmed_at'] > previous[0]['confirmed_at']):
                     claims[image] = (candidate, kind)
@@ -413,6 +445,8 @@ class Sessions(BaseSessions):
                 source = '子目录中有图片已确认属于'
             elif 'selected' in kinds:
                 source = '同目录选图中有图片已确认属于'
+            elif 'merge' in kinds:
+                source = '合并原图已确认属于'
             elif 'archive' in kinds:
                 source = '备用图片的原件已确认属于'
             else:
@@ -453,27 +487,63 @@ class Sessions(BaseSessions):
         return archived | copied
 
     def _registered_source_lineage(self, drafts, sources):
-        """Follow only recorded archive moves and drops with bound paths and fingerprints."""
+        """Follow only recorded moves and copies with bound paths and fingerprints."""
         records = {}
         for draft in drafts:
+            merged = MERGE_DIRECTORY.search(Path(draft['root']).name)
             for row in draft['files']:
-                if draft.get('archive_roots') or row.get('drop_origin'):
+                if merged or draft.get('archive_roots') or row.get('drop_origin'):
                     key = self._source_identity(row['source_path'], row)
                     records.setdefault(key, []).append((draft, row))
+
+        merge_cache = {}
+
+        def merged_originals(key, registered):
+            # A committed rename inside a merged folder keeps origin_relative
+            # and the copied inode. Match that registered destination as well.
+            candidates = {key}
+            for draft, row in registered:
+                root = Path(draft['root'])
+                relative = Path(row.get('origin_relative') or '')
+                if (MERGE_DIRECTORY.search(root.name) and Path(row['source_path']).parent == root
+                        and not relative.anchor and len(relative.parts) == 1 and relative.name not in {'.', '..'}):
+                    candidates.add(self._source_identity(root / relative, row))
+            found = set()
+            for candidate in candidates:
+                root = Path(candidate[0]).parent
+                if MERGE_DIRECTORY.search(root.name):
+                    root_key = path_key(root)
+                    if root_key not in merge_cache:
+                        merge_cache[root_key] = self._merged_originals(root)
+                    if origin := merge_cache[root_key].get(candidate):
+                        found.add(origin)
+            require(len(found) <= 1, '合并图片来源记录不一致，请重新确认款号')
+            return found
+
         edges, origins = {}, {}
         for source in sources:
-            pending, seen = [source], {source}
+            pending = [(source, '')]
+            earliest = {source: ''}
+            found = {}
             while pending:
-                current = pending.pop()
+                current, after = pending.pop()
+                if earliest[current] != after:
+                    continue
                 if current not in edges:
-                    edges[current] = self._recorded_source_links(records.get(current, ()))
-                for path, fingerprint in edges[current]:
+                    registered = records.get(current, ())
+                    moves_and_drops = {(*origin, '') for origin in self._recorded_source_links(registered)}
+                    edges[current] = moves_and_drops | merged_originals(current, registered)
+                for path, fingerprint, merged_at in edges[current]:
+                    # The closest merge to the original already accounted for earlier evidence.
+                    required_after = merged_at or after
                     entry = path_key(path), fingerprint
-                    if entry in seen:
+                    if entry in earliest and earliest[entry] <= required_after:
                         continue
-                    seen.add(entry)
-                    pending.append(entry)
-                    origins.setdefault(source, set()).add((path, fingerprint))
+                    earliest[entry] = required_after
+                    pending.append((entry, required_after))
+                    found[entry] = path, fingerprint, required_after
+            if found:
+                origins[source] = list(found.values())
         return origins
 
     def manual_source_claims(self, rows, *, include_full=True):
@@ -483,8 +553,8 @@ class Sessions(BaseSessions):
         lineage = self._registered_source_lineage(drafts, sources)
         by_fingerprint = {}
         for source, path in sources.items():
-            for origin, fingerprint in {(path, source[1]), *lineage.get(source, ())}:
-                by_fingerprint.setdefault(fingerprint, []).append((source[0], origin))
+            for origin, fingerprint, after in [(path, source[1], ''), *lineage.get(source, ())]:
+                by_fingerprint.setdefault(fingerprint, []).append((source[0], origin, after))
         claims = {}
         for draft in drafts:
             proof = draft.get('product_proof')
@@ -495,8 +565,8 @@ class Sessions(BaseSessions):
                 matches = by_fingerprint.get(_fingerprint(row))
                 if not matches or not Path(row['source_path']).resolve().is_relative_to(root):
                     continue
-                for key, source in matches:
-                    if not source.is_relative_to(root):
+                for key, source, after in matches:
+                    if not source.is_relative_to(root) or proof['confirmed_at'] <= after:
                         continue
                     previous = claims.get(key)
                     if previous is None or proof['confirmed_at'] > previous[0]['confirmed_at']:
@@ -637,6 +707,9 @@ class Sessions(BaseSessions):
         require(not claimed or claimed == state['product'], '补用草稿的已确认款号与清单不同')
 
     def present_product(self, state):
+        if (not state['product'] and state.get('product_warning')
+                and (state.get('product_proof') or {}).get('kind') == 'merge'):
+            return state
         try:
             warning = self._product_warning(state, self._product_proof(state))
         except DraftUnavailable as exc:
@@ -736,7 +809,27 @@ class Sessions(BaseSessions):
         conflict_proof = self._opening_drop_conflicts(root)
         return dict(product_override='', product_proof=conflict_proof) if conflict_proof else {}
 
-    def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None, **selection):
+    def _saved_manual_colors(self, rows):
+        wanted = {self._source_identity(row['source_path'], row) for row in rows if not row['color']}
+        if not wanted:
+            return {}
+        colors = {}
+        for path in self.session_paths():
+            try:
+                draft = read_draft_record(path)
+            except DraftUnavailable:
+                continue
+            for row in draft['files']:
+                selected_at = row.get('color_selected_at')
+                if not selected_at:
+                    continue
+                key = self._source_identity(row['source_path'], row)
+                if key in wanted and (key not in colors or selected_at > colors[key][0]):
+                    colors[key] = selected_at, row['color']
+        return colors
+
+    def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None,
+                  merge_colors=None, **selection):
         with self.lock, self.lock_root(root):
             warning = None
             try:
@@ -750,8 +843,44 @@ class Sessions(BaseSessions):
             state = super().open_root(root, **selection)
             changed, warnings = False, []
             hints = self.hints()
+            initial_rows = selection.get('initial_rows') is not None
+            restoring = merge_colors is None and not initial_rows
+            manual_colors = self._saved_manual_colors(state['files']) if restoring else {}
+            verified_copies = {self._source_identity(row['source_path'], row) for row in merge_output_files or ()}
+            approved_colors = {path_key(row['destination']): row for row in merge_colors or ()}
             for row in state['files']:
+                key = self._source_identity(row['source_path'], row)
+                if key in verified_copies and key[0] in approved_colors:
+                    # The preparation plan settled this exact copy's color, including an unassigned color.
+                    approved = approved_colors[key[0]]
+                    label, candidates = approved['color'], approved.get('color_candidates', [])
+                    if row['color'] != label or row.get('color_candidates', []) != candidates:
+                        row['color'] = label
+                        row.pop('color_candidates', None)
+                        if candidates:
+                            row['color_candidates'] = candidates
+                        changed = True
+                    if not label and candidates:
+                        warnings.append(Path(row['source_path']).name)
+                    continue
                 hint = self.color_hint(row['source_path'], row['sha256'], hints)
+                if row['color']:
+                    label = hint and hint['color']
+                    if label and catalog_data.color_spelling(row['color']) == catalog_data.color_spelling(label):
+                        if row['color'] != label:
+                            row['color'] = label
+                            changed = True
+                    continue
+                if not restoring:
+                    if row.get('color_candidates'):
+                        warnings.append(Path(row['source_path']).name)
+                    continue
+                chosen = manual_colors.get(key)
+                if chosen is not None:
+                    row['color_selected_at'], row['color'] = chosen
+                    row.pop('color_candidates', None)
+                    changed = True
+                    continue
                 if hint:
                     if hint['ambiguous']:
                         row['color'] = None
@@ -760,7 +889,7 @@ class Sessions(BaseSessions):
                     elif hint['color']:
                         row['color'] = hint['color']
                     changed = True
-            if changed:
+            if changed or warnings:
                 counters = {}
                 for row in state['files']:
                     color = row['color']
@@ -772,7 +901,10 @@ class Sessions(BaseSessions):
                 state['color_hint_warnings'] = warnings
                 state['active_color'] = next((f['color'] for f in state['files'] if f['color']), None)
                 self.persist(state)
-            return {**state, 'product_warning': warning} if warning else state
+            proof = state.get('product_proof')
+            if not warning and merge_products is None and proof and proof['kind'] == 'merge':
+                warning = self._supplement_warning(state, proof, merge_only=True)
+            return {**state, 'product': '', 'product_warning': warning} if warning else state
 
     def export(self, state, *, confirmed=False):
         value = super().export(state, confirmed=confirmed)

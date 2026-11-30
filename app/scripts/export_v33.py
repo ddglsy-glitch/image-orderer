@@ -76,7 +76,7 @@ class SlotExport:
         return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def prepare(self, session_id, action='package', *, colors=None, slots=None, output_root=None,
-                mapping_override=None, mapping_path=None, expected_mapping_sha256=None):
+                mapping_override=None, mapping_path=None, expected_mapping_sha256=None, mapping_sheet=None):
         require(action in {'images', 'package'}, '按位置生成只支持 ASIN 图片或 ZIP')
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, '任务正在执行')
@@ -136,6 +136,8 @@ class SlotExport:
                     'partial_receipt_format': PARTIAL_RECEIPT_FORMAT,
                     'completion_receipt_format': COMPLETION_RECEIPT_FORMAT,
                     'signature': self.signature(state, chosen, values)}
+            if mapping_sheet is not None:
+                plan['mapping_sheet'] = mapping_sheet
             if hasattr(self.pipeline, 'output_preview_revision'):
                 plan['output_preview_revision'] = self.pipeline.output_preview_revision
             if action == 'package':
@@ -193,7 +195,8 @@ class SlotExport:
         plan = self.prepare(data['task_id'], data['action'], colors=data['colors'], slots=data['slots'],
                             output_root=output_root or original['output_root'],
                             mapping_override=None if older_preview else original['mapping'],
-                            mapping_path=original['catalog_file'], expected_mapping_sha256=original['mapping_sha256'])
+                            mapping_path=original['catalog_file'], expected_mapping_sha256=original['mapping_sha256'],
+                            mapping_sheet=original.get('mapping_sheet'))
         require(plan['signature'] == data['selection_signature'], '确认清单与当前所选图片不一致，请重新预览')
         if older_preview:
             expected = {(row['id'], row['target']) for row in original['entries']}

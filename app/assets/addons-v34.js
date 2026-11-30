@@ -469,17 +469,17 @@ for (const [id,choice] of [['drop-new','new'],['drop-resume','resume'],['drop-ap
 $('drop-dialog').addEventListener('cancel', e => { if (nativeDrop.busy) e.preventDefault(); });
 $('drop-dialog').addEventListener('close', () => { nativeDrop.plan = null; });
 function releaseNativeCloseControls() {
-  if (nativeCloseRequest || nativeCloseSave || !nativeCloseLocked) return;
+  if (nativeCloseRequest || nativeCloseSave || serviceExitState !== 'idle' || !nativeCloseLocked) return;
   nativeCloseLocked = false;
   S.working = false;
   busy(false);
   render();
 }
 
-function beginNativeCloseSave() {
+function beginNativeCloseSave(message = '正在保存当前排图…') {
   if (nativeCloseSave) return nativeCloseSave;
   nativeCloseLocked = true;
-  busy(true, '正在保存当前排图…');
+  busy(true, message);
   const save = {timedOut:false};
   nativeCloseSave = save;
   save.outcome = scopeQueue.catch(()=>{}).then(async () => {
@@ -497,6 +497,20 @@ function beginNativeCloseSave() {
   return save;
 }
 
+async function waitForCloseSave(save, canceled) {
+  if (save.timedOut) return {timedOut:true};
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => {
+      save.timedOut = true;
+      resolve({timedOut:true});
+    }, nativeCloseSaveTimeout);
+  });
+  try {
+    return await Promise.race(canceled ? [save.outcome, timeout, canceled] : [save.outcome, timeout]);
+  } finally { clearTimeout(timer); }
+}
+
 function cancelNativeClose(request) {
   const attempt = nativeCloseRequest;
   if (!attempt || attempt.id !== request) return;
@@ -507,32 +521,36 @@ function cancelNativeClose(request) {
   releaseNativeCloseControls();
 }
 
+async function confirmNativePageClose(attempt, bridge, canceled, message, labels) {
+  attempt.choosing = true;
+  const choice = confirmDraftDiscard(message, labels);
+  bridge.postMessage({kind:'glassbox-close-choice', request_id:attempt.id});
+  return await Promise.race([choice, canceled]) === true;
+}
+
 async function requestNativeClose(request, bridge) {
   if (typeof request !== 'string' || nativeCloseRequest) return;
   const attempt = {id:request, choosing:false};
   const canceled = new Promise(resolve => { attempt.cancel = resolve; });
   nativeCloseRequest = attempt;
-  let approved = false, timer;
+  let approved = false;
   try {
     bridge.postMessage({kind:'glassbox-close-started', request_id:request});
     if (serviceExitState === 'confirmed') {
       approved = true;
       return;
     }
-    if (!nativeCloseSave && !mayLeaveSession()) {
+    if (serviceExitState === 'unconfirmed') {
+      approved = await confirmNativePageClose(attempt, bridge, canceled,
+        '当前排图已保存。退出本机服务尚未收到回执，可以保留窗口继续等待，也可以关闭窗口。',
+        {title:'退出本机服务尚未确认', stay:'继续等待', leave:'关闭窗口'});
+      return;
+    }
+    if (serviceExitState === 'pending' || (!nativeCloseSave && !mayLeaveSession())) {
       notice('请完成或关闭当前操作后，再关闭图序窗口。', true);
       return;
     }
-    const save = beginNativeCloseSave();
-    const outcome = save.timedOut ? {timedOut:true} : await Promise.race([
-      save.outcome,
-      canceled,
-      new Promise(resolve => { timer = setTimeout(() => {
-        save.timedOut = true;
-        resolve({timedOut:true});
-      }, nativeCloseSaveTimeout); }),
-    ]);
-    clearTimeout(timer);
+    const outcome = await waitForCloseSave(beginNativeCloseSave(), canceled);
     if (outcome.canceled || nativeCloseRequest !== attempt) return;
     const conflict = S.session?.save_conflict && outcome.error?.message === DRAFT_REVISION_CONFLICT;
     if (outcome.saved || (conflict && S.saved === S.dirty)) {
@@ -547,14 +565,10 @@ async function requestNativeClose(request, bridge) {
       if (S.saved === S.dirty) throw outcome.error;
       message = '保存失败（' + outcome.error.message + '）。可以保留当前排图稍后重试，或放弃尚未保存的修改并关闭窗口。';
     }
-    attempt.choosing = true;
-    const choice = confirmDraftDiscard(message);
-    bridge.postMessage({kind:'glassbox-close-choice', request_id:request});
-    approved = await Promise.race([choice, canceled]) === true;
+    approved = await confirmNativePageClose(attempt, bridge, canceled, message);
   } catch (error) {
     notice('当前排图保存失败，窗口保持打开：' + error.message, true);
   } finally {
-    clearTimeout(timer);
     if (nativeCloseRequest === attempt) {
       try {
         bridge.postMessage({kind:'glassbox-close-result', request_id:request, approved});
@@ -625,22 +639,28 @@ $('draft-backup').onclick = guarded(() => {
 $('exit-button').onclick = guarded(async () => {
   if (!mayLeaveSession()) return;
   serviceExitState = 'pending';
-  busy(true, '正在保存排图并退出本机服务…');
-  let locked = false;
+  let timer;
   try {
-    await scopeQueue.catch(()=>{});
-    S.working = locked = true;
-    render();
-    await flush();
+    const save = await waitForCloseSave(beginNativeCloseSave('正在保存排图并退出本机服务…'));
+    if (save.timedOut) {
+      busy(true, '保存尚未收到回执。点击窗口关闭按钮可选择是否继续等待。');
+      return;
+    }
+    if (!save.saved) throw save.error;
+    busy(true, '正在退出本机服务…');
+    timer = setTimeout(() => {
+      serviceExitState = 'unconfirmed';
+      busy(true, '排图已保存，退出本机服务尚未收到回执。可以关闭窗口或继续等待。');
+    }, nativeCloseSaveTimeout);
     const result = await api('/api/exit', {});
     if (result.status !== 'stopping') throw Error('本机服务没有确认退出。');
     serviceExitState = 'confirmed';
     busy(true, '本机工具已退出，可以关闭窗口。');
   } finally {
+    clearTimeout(timer);
     if (serviceExitState !== 'confirmed') {
       serviceExitState = 'idle';
-      busy(false);
-      if (locked) { S.working = false; render(); }
+      releaseNativeCloseControls();
     }
   }
 });

@@ -25,6 +25,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import catalog_data
 import image_zip
+from catalog_v31 import Reports
 from pipeline_v34 import Pipeline
 from session_v34 import Sessions
 from workflow_v34 import main as workflow_main
@@ -150,6 +151,27 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         self.assertEqual([row['source_row'] for row in active['records']], [4, 6, 7])
         self.assertEqual(active['issues'][0]['source_row'], 6)
         self.assertEqual(active['source']['selection'], {'sheet': 'Report', 'sku_column': 1, 'asin_column': 0})
+
+    def test_english_child_asin_requires_a_choice_alongside_generic_asin(self):
+        source = self.base / 'parent-and-child.csv'
+        source.write_text('Seller SKU,ASIN,Child ASIN\nME123-Red-S,B000000081,B000000091\n', encoding='utf8')
+        with patch.multiple(catalog_data, CLEANER_SCHEMA=4,
+                            ASIN_HEADERS=catalog_data.ASIN_HEADERS - {'childasin'}):
+            old = Reports(Sessions(self.workspace)).preview(source)
+        self.assertEqual(old['asin_column'], 1)
+        self.assertIn('重新预览', self.command('report-apply', '--preview-id', old['preview_id'], expect=2)['error'])
+        self.assertTrue(self.command('report-preview', '--source', source)['needs_columns'])
+        self.assertIn('report-preview', self.command('catalog', '--source', source, expect=2)['error'])
+
+        chosen = self.command('report-preview', '--source', source, '--asin-column', 2)
+        self.command('report-apply', '--preview-id', chosen['preview_id'])
+        session = self.open_session('Red')
+        output = self.command('slot-run', '--session', session, '--output-root', self.output)
+        with ZipFile(output['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000091.MAIN.jpg'])
+
+        source.write_text('Seller SKU,Child ASIN\nME123-Red-S,B000000091\n', encoding='utf8')
+        self.assertEqual(self.command('report-preview', '--source', source)['asin_column'], 1)
 
     def test_blank_and_header_only_excel_sheets_expose_other_worksheet_choices(self):
         source = self.base / 'multisheet.xlsx'
@@ -602,6 +624,43 @@ assert.equal(resolve('me44-STRASSE-M'), 'me44');
         book.active.delete_rows(2)
         book.save(mapping)
         self.assertEqual(self.command('slot-preview', *options)['entries'][0]['asin'], 'B000000091')
+
+    def test_explicit_temporary_excel_sheet_is_frozen_for_both_output_routes(self):
+        report = self.report_preview('default', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        session = self.open_session('Red')
+        mapping = self.base / 'multi-sheet.xlsx'
+        book = Workbook()
+        self.addCleanup(book.close)
+        old_sheet = book.active
+        old_sheet.title = 'Old'
+        old_sheet.append(('SKU', 'ASIN'))
+        old_sheet.append(('ME123-Red-S', 'B000000081'))
+        current_sheet = book.create_sheet('Current')
+        current_sheet.append(('SKU', 'ASIN', 'Child ASIN'))
+        current_sheet.append(('ME123-Red-S', 'B000000099', 'B000000091'))
+        book.save(mapping)
+
+        options = ('--session', session, '--mapping', mapping, '--output-root', self.output)
+        for preview, run in (('slot-preview', 'slot-run'), ('preview', 'run')):
+            with self.subTest(preview=preview):
+                self.assertIn('Missing', self.command(preview, *options, '--sheet', 'Missing', expect=2)['error'])
+                plan = self.command(preview, *options, '--sheet', 'Current')
+                self.assertEqual(plan['mapping_sheet'], 'Current')
+                pipeline = Pipeline(Sessions(self.workspace))
+                if preview == 'slot-preview':
+                    restored = pipeline.exports.from_manifest(pipeline.exports.manifest(plan))
+                    self.assertEqual(restored['mapping_sheet'], 'Current')
+                pipeline.validate_previous_mapping({**plan, 'output_preview_revision': 1},
+                                                   pipeline.sessions.load(session))
+                task = self.command(run, '--preview-id', plan['preview_id'])
+                with ZipFile(task['zip_files'][0]) as archive:
+                    self.assertEqual(archive.namelist(), ['B000000091.MAIN.jpg'])
+        self.assertIn('--sheet', self.command('slot-preview', '--session', session, '--sheet', 'Current', expect=2)['error'])
+        current_sheet['D1'] = '子 ASIN'
+        current_sheet['D2'] = 'B000000092'
+        book.save(mapping)
+        self.assertIn('多个子 ASIN 列', self.command('slot-preview', *options, '--sheet', 'Current', expect=2)['error'])
 
     def test_unexecuted_old_output_ids_require_new_preview_even_if_hashes_agree(self):
         report = self.report_preview('known-punctuation', [

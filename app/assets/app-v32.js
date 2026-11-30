@@ -218,16 +218,20 @@ async function flush(confirmedProduct = null) {
   });
   return saveQueue;
 }
-function confirmDraftDiscard(message) {
+function confirmDraftDiscard(message, {title, stay, leave} = {}) {
   const dialog = $('draft-discard-dialog');
   if (!dialog) return window.confirm(message || '本机草稿已有新版本。确定要放弃此窗口尚未保存的排图？');
-  const description = dialog.querySelector('p');
-  const original = description?.textContent;
-  if (description && message) description.textContent = message;
+  const labels = [[dialog.querySelector('p'), message], [dialog.querySelector('h2'), title],
+                  [dialog.querySelector('[data-close]'), stay], [$('draft-discard-confirm'), leave]];
+  const original = labels.filter(([element, text]) => element && text).map(([element, text]) => {
+    const prior = element.textContent;
+    element.textContent = text;
+    return [element, prior];
+  });
   dialog.returnValue = '';
   return new Promise(resolve => {
     dialog.addEventListener('close', () => {
-      if (description && message) description.textContent = original;
+      for (const [element, text] of original) element.textContent = text;
       resolve(dialog.returnValue === 'discard');
     }, {once:true});
     dialog.showModal();
@@ -395,7 +399,24 @@ function renderResult(){
  el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="/api/download/${job.task_id}/${i}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${['organized','packaged','images-ready','package-failed'].includes(job.status)&&job.naming_undo_status!=='undone'?'<button data-job-action="undo">撤销本批命名</button>':''}${job.status==='package-failed'&&!job.images_dir?'<button data-job-action="retry">只重试输出</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
 }
 
-async function preview(action,advanced=false){if(S.scope.mode==='colors'&&!S.scope.colors.length)throw Error('请至少选择一个处理颜色');if(action!=='organize'&&!S.output_root){if(!await chooseOutput())return;}if(!advanced&&S.files.some(f=>M.allows(S.scope,f.color)&&f.position!==null&&S.failed.has(f.id)))throw Error('有入槽图片无法预览，请移到额外区或检查原文件');await flush();const body={session_id:S.session.session_id,action,scope:S.scope};if(advanced){const ids=[...S.checked];if(!ids.length)throw Error('请先勾选图片');const find=$('find-text').value;if(!find)throw Error('查找内容不能为空');const isRegex=$('replace-mode').value==='regex',source=isRegex?find:find.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),regex=new RegExp(source,'g'+($('ignore-case').checked?'i':''));const replacement=$('replace-text').value;body.operation='rename-only';body.targets=S.files.filter(f=>ids.includes(f.id)).map(f=>{const name=titleOf(f),dot=name.lastIndexOf('.'),stem=name.slice(0,dot),ext=name.slice(dot);return {id:f.id,name:stem.replace(regex,isRegex?replacement:()=>replacement)+ext};});}busy(true,'正在预检文件名、位置和 ASIN…');try{S.preview=await api('/api/preview',body);$('preview-title').textContent=advanced?'检查高级改名':action==='package'?'检查整理与 ASIN 图包':action==='images'?'检查整理与 ASIN 图片':'检查本次整理';if (window.drawOrganizePreview34) window.drawOrganizePreview34(S.preview, action); else {$('preview-root').textContent=S.preview.root+(S.preview.delivery_root?'\n输出：'+S.preview.delivery_root:'');const selected=S.preview.summary.filter(r=>!r.extra).length,extras=S.preview.summary.filter(r=>r.extra).length;$('preview-summary').textContent=`处理颜色：${S.preview.handled_colors.map(c=>c||'待指定颜色').join('、')}；保持不动：${S.preview.untouched_colors.map(c=>c||'待指定颜色').join('、')||'无'}。\n${selected} 张处理，${extras} 张保留原名归档。${action!=='organize'?`预计 ${S.preview.asin_count} 个 ASIN、${S.preview.output_count} 张上传图片。`:'本次不生成 ZIP。'}`;$('preview-rows').innerHTML=S.preview.summary.map(r=>`<tr><td>${esc(r.old)}</td><td>${esc(r.new)}</td><td>${esc(r.color||'未指定')} ${r.extra?'额外 / 不改名':esc(r.slot||'文字替换')}</td></tr>`).join('');}$('execute').textContent=action==='package'?'确认整理并生成 ZIP':action==='images'?'确认整理并生成 ASIN 图片':'确认执行整理';$('preview-dialog').showModal();}finally{busy(false);}}
+async function preview(action, advanced = false) {
+  if (!S.session || S.working || !$('busy').hidden) return;
+  busy(true, '正在预检文件名、位置和 ASIN…');
+  try {
+    await scopeQueue.catch(() => {});
+    if (S.scope.mode === 'colors' && !S.scope.colors.length) throw Error('请至少选择一个处理颜色');
+    if (!advanced && S.files.some(f => M.allows(S.scope, f.color) && f.position !== null && S.failed.has(f.id)))
+      throw Error('有入槽图片无法预览，请移到额外区或检查原文件');
+    await flush();
+    if (action !== 'organize') {
+      const {output_root} = await api('/api/settings');
+      if (S.output_root !== output_root) { S.output_root = output_root; render(); }
+      if (!output_root && !await chooseOutput()) return;
+    }
+    const body={session_id:S.session.session_id,action,scope:S.scope};if(advanced){const ids=[...S.checked];if(!ids.length)throw Error('请先勾选图片');const find=$('find-text').value;if(!find)throw Error('查找内容不能为空');const isRegex=$('replace-mode').value==='regex',source=isRegex?find:find.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),regex=new RegExp(source,'g'+($('ignore-case').checked?'i':''));const replacement=$('replace-text').value;body.operation='rename-only';body.targets=S.files.filter(f=>ids.includes(f.id)).map(f=>{const name=titleOf(f),dot=name.lastIndexOf('.'),stem=name.slice(0,dot),ext=name.slice(dot);return {id:f.id,name:stem.replace(regex,isRegex?replacement:()=>replacement)+ext};});}
+    S.preview=await api('/api/preview',body);$('preview-title').textContent=advanced?'检查高级改名':action==='package'?'检查整理与 ASIN 图包':action==='images'?'检查整理与 ASIN 图片':'检查本次整理';if (window.drawOrganizePreview34) window.drawOrganizePreview34(S.preview, action); else {$('preview-root').textContent=S.preview.root+(S.preview.delivery_root?'\n输出：'+S.preview.delivery_root:'');const selected=S.preview.summary.filter(r=>!r.extra).length,extras=S.preview.summary.filter(r=>r.extra).length;$('preview-summary').textContent=`处理颜色：${S.preview.handled_colors.map(c=>c||'待指定颜色').join('、')}；保持不动：${S.preview.untouched_colors.map(c=>c||'待指定颜色').join('、')||'无'}。\n${selected} 张处理，${extras} 张保留原名归档。${action!=='organize'?`预计 ${S.preview.asin_count} 个 ASIN、${S.preview.output_count} 张上传图片。`:'本次不生成 ZIP。'}`;$('preview-rows').innerHTML=S.preview.summary.map(r=>`<tr><td>${esc(r.old)}</td><td>${esc(r.new)}</td><td>${esc(r.color||'未指定')} ${r.extra?'额外 / 不改名':esc(r.slot||'文字替换')}</td></tr>`).join('');}$('execute').textContent=action==='package'?'确认整理并生成 ZIP':action==='images'?'确认整理并生成 ASIN 图片':'确认执行整理';$('preview-dialog').showModal();
+  } finally { busy(false); }
+}
 
 async function pollJob(task, session = S.session) {
   if (!session || S.session !== session || task.session_id !== session.session_id) return;

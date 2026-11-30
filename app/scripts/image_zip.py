@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 VERSION = "2.0.0"
 SUPPORTED = {".jpg", ".jpeg", ".png", ".bmp"}
 PHOTO_EXT = SUPPORTED | {".webp", ".gif", ".tif", ".tiff", ".heic", ".heif", ".avif", ".svg", ".jfif", ".psd", ".ico", ".raw", ".dng"}
+CHILD_ASIN_HEADERS = {"childasin", "子asin", "子体asin"}
 MAX_FILES = 1000
 MAX_BYTES = 900_000_000  # Strictly below 900 MB, including ZIP overhead.
 JSON_IO_LOCK = threading.RLock()
@@ -218,7 +219,10 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
         headers = [str(x or "").strip().casefold() for x in next(rows, ())]
         for key in ("asin", "sku", "msku"):
             require(headers.count(key) <= 1, f"重复表头：{key}")
-        require("asin" in headers and ("sku" in headers or "msku" in headers), "Excel 需要 ASIN 和 SKU/MSKU 表头")
+        child_headers = [header for header in headers if color_key(header) in CHILD_ASIN_HEADERS]
+        require(len(child_headers) <= 1, "Excel 有多个子 ASIN 列，请保留需要使用的一列")
+        asin_header = child_headers[0] if child_headers else "asin"
+        require(asin_header in headers and ("sku" in headers or "msku" in headers), "Excel 需要子 ASIN 和 SKU/MSKU 表头")
         matches, spellings = [], set()
         for n, row in enumerate(rows, 2):
             def cell(name):
@@ -228,7 +232,7 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
             if not prefixes:
                 continue
             spellings.update(prefixes)
-            matches.append((n, sku, msku, cell("asin"), prefixes))
+            matches.append((n, sku, msku, cell(asin_header), prefixes))
         exact_product = exact_product or len(spellings) > 1
         wanted = None if colors is None else {color_key(color) for color in colors}
         output, asin_by_sku, color_labels = {}, {}, {}

@@ -49,7 +49,25 @@ def read_draft_record(path):
 
 
 def natural(value):
-    return [int(p) if p.isdigit() else p.casefold() for p in re.split(r"(\d+)", value)]
+    return [int(p) if p.isdecimal() else p.casefold() for p in re.split(r"(\d+)", value)]
+
+
+def available_copy_name(source, reserved):
+    name = source.name
+    stem = source.stem
+    number = 2
+    while name.casefold() in reserved:
+        suffix = f'-{number}{source.suffix}'
+        # The collision suffix is part of the same filesystem component.
+        if os.name == 'nt':
+            while len((stem + suffix).encode('utf-16-le', errors='surrogatepass')) // 2 > 255:
+                stem = stem[:-1]
+        else:
+            while len(os.fsencode(stem + suffix)) > 255:
+                stem = stem[:-1]
+        name = stem + suffix
+        number += 1
+    return name
 
 
 def slot(position):
@@ -266,7 +284,8 @@ class Sessions:
         return self.directory.glob("*/session.json")
 
     def open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
-                  product_override=None, catalog_version=None, product_inventory=None, product_proof=None):
+                  product_override=None, catalog_version=None, product_inventory=None, product_proof=None,
+                  file_snapshot=None):
         root = Path(root).resolve()
         require(root.is_dir(), "原图目录不存在")
         require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
@@ -287,6 +306,9 @@ class Sessions:
             row["position"] = n if n and n <= 9 else None
             files.append(row)
         require(files, "这个目录没有可识别的图片文件")
+        if file_snapshot is not None:
+            require(len(files) == len(file_snapshot) and photo_inventory(files) == photo_inventory(file_snapshot),
+                    '拖入图片的身份或内容已变化，请重新拖入')
         if product and product_inventory is not None and not _matches_product_inventory(
                 root, files, product_inventory, selected_files=paths is not None):
             product = ""

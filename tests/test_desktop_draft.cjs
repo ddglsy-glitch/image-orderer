@@ -14,6 +14,8 @@ const core = [
   section('async function flush(', 'function recent('),
   section('function setSession(', 'async function openFolder('),
   section('function cardMeta(', 'function colorBoard('),
+  section('async function preview(', 'async function pollJob('),
+  section('async function chooseOutput(', "$('choose-output').onclick"),
   section("$('result').onclick", 'document.querySelectorAll(\'[data-close]'),
   app.split(/\r?\n/).find(line => line.startsWith("$('boards').addEventListener('error'")),
 ].join('\n');
@@ -24,11 +26,15 @@ function fixture(api) {
   const $ = id => {
     if (!elements.has(id)) {
       const handlers = new Map();
-      const description = {textContent:'是否保留当前排图？'};
+      const dialogLabels = {
+        p:{textContent:'是否保留当前排图？'},
+        h2:{textContent:'放弃尚未保存的排图？'},
+        '[data-close]':{textContent:'保留当前排图'},
+      };
       elements.set(id, {
         hidden: true, dataset: {}, handlers,
         addEventListener(name, handler) { handlers.set(name, handler); },
-        querySelector(selector) { return id === 'draft-discard-dialog' && selector === 'p' ? description : null; },
+        querySelector(selector) { return id === 'draft-discard-dialog' ? dialogLabels[selector] ?? null : null; },
         querySelectorAll() { return []; },
         replaceChildren() {},
         showModal() { this.open = true; },
@@ -500,6 +506,86 @@ test('native close waits for page Exit to receive the shutdown confirmation and 
   assert.deepEqual(routes, ['/api/save','/api/exit']);
 });
 
+test('a page Exit with a stalled save offers the same native close choice and abandons the shutdown request', async () => {
+  let finishSave;
+  const calls = [];
+  const h = fixture((route, body) => {
+    calls.push(route);
+    assert.equal(route, '/api/save');
+    assert.equal(body.layout[0].position, 2);
+    return new Promise(resolve => { finishSave = resolve; });
+  });
+  h.context.setSession(draft());
+  h.S.files[0].position = 2;
+  h.S.dirty++;
+  const exit = h.$('exit-button').onclick();
+  const close = nativeClose(h);
+  await tick();
+  close.expireSave();
+  await exit;
+
+  const first = close.request('keep-pending-save');
+  await tick();
+  const dialog = h.$('draft-discard-dialog');
+  assert.equal(dialog.open, true);
+  assert.match(dialog.querySelector('p').textContent, /保存尚未收到回执/);
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-choice', request_id:'keep-pending-save'});
+  dialog.close();
+  await first;
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result', request_id:'keep-pending-save', approved:false});
+  assert.equal(h.S.saved, 0);
+  assert.equal(h.S.files[0].position, 2);
+
+  const second = close.request('leave-pending-save');
+  await tick();
+  assert.equal(dialog.open, true);
+  h.$('draft-discard-confirm').onclick();
+  await second;
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result', request_id:'leave-pending-save', approved:true});
+  finishSave(draft('draft', 2));
+  await tick();
+  assert.deepEqual(calls, ['/api/save']);
+  assert.equal(close.messages.length, 6);
+});
+
+test('a stalled service Exit offers an explicit close without resaving or treating a late receipt as consent', async () => {
+  let stopService;
+  const calls = [];
+  const h = fixture(route => {
+    calls.push(route);
+    if (route === '/api/save') return draft('draft', 2);
+    assert.equal(route, '/api/exit');
+    return new Promise(resolve => { stopService = resolve; });
+  });
+  h.context.setSession(draft());
+  h.S.files[0].position = 2;
+  h.S.dirty++;
+  const exit = h.$('exit-button').onclick();
+  await tick();
+  const close = nativeClose(h);
+  close.expireSave();
+  const pending = close.request('keep-after-exit-timeout');
+  await tick();
+  const dialog = h.$('draft-discard-dialog');
+  assert.equal(dialog.open, true);
+  assert.match(dialog.querySelector('p').textContent, /当前排图已保存/);
+  assert.equal(dialog.querySelector('h2').textContent, '退出本机服务尚未确认');
+  assert.equal(dialog.querySelector('[data-close]').textContent, '继续等待');
+  assert.equal(h.$('draft-discard-confirm').textContent, '关闭窗口');
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-choice', request_id:'keep-after-exit-timeout'});
+  stopService({status:'stopping'});
+  await exit;
+  assert.equal(dialog.open, true);
+  assert.equal(close.messages.length, 2);
+  dialog.close();
+  await pending;
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result', request_id:'keep-after-exit-timeout', approved:false});
+  assert.equal(dialog.querySelector('h2').textContent, '放弃尚未保存的排图？');
+  await close.request('fresh-after-confirmation');
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result', request_id:'fresh-after-confirmation', approved:true});
+  assert.deepEqual(calls, ['/api/save', '/api/exit']);
+});
+
 test('a timed-out Exit does not authorize future loss of unsaved edits', async () => {
   const routes = [];
   const h = fixture(async route => {
@@ -527,6 +613,43 @@ test('a timed-out Exit does not authorize future loss of unsaved edits', async (
   assert.equal(h.S.files[0].position, 2);
   assert.equal(h.S.dirty, 1);
   assert.deepEqual(routes, ['/api/exit','/api/save','/api/save']);
+});
+
+test('ordinary output preview uses the CLI shared default set after the page loaded', async () => {
+  const routes = [];
+  const h = fixture((route, body) => {
+    routes.push(route);
+    if (route === '/api/settings') return {output_root:'C:/shared-from-cli'};
+    assert.equal(route, '/api/preview');
+    assert.equal(body.output_root, undefined);
+    assert.equal(body.action, 'images');
+    return {delivery_root:'C:/shared-from-cli/DEMO'};
+  });
+  h.context.setSession(draft());
+  h.context.window.drawOrganizePreview34 = () => {};
+  h.S.output_root = null;
+  await h.context.preview('images');
+  assert.deepEqual(routes, ['/api/settings', '/api/preview']);
+  assert.equal(h.S.output_root, 'C:/shared-from-cli');
+  assert.equal(h.S.preview.delivery_root, 'C:/shared-from-cli/DEMO');
+  assert.equal(h.$('preview-dialog').open, true);
+});
+
+test('ordinary output opens the picker only if the fresh shared default is absent', async () => {
+  const routes = [];
+  const h = fixture((route, body) => {
+    routes.push(route);
+    if (route === '/api/settings') return {output_root:null};
+    assert.equal(route, '/api/select');
+    assert.equal(body.kind, 'output');
+    return {path:null};
+  });
+  h.context.setSession(draft());
+  h.S.output_root = 'C:/old-cached-setting';
+  await h.context.preview('package');
+  assert.deepEqual(routes, ['/api/settings', '/api/select']);
+  assert.equal(h.S.output_root, null);
+  assert.equal(h.$('preview-dialog').open, undefined);
 });
 
 test('reloading the same draft rebuilds a thumbnail that previously failed to load', () => {

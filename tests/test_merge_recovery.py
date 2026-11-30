@@ -398,6 +398,73 @@ raise AssertionError('suffix undo did not start')
         self.assertEqual(other.read_text(encoding='utf8'), 'unrelated extra')
         self.assertFalse(self.final.exists())
 
+    def test_applied_suffix_recovers_as_renamed_after_process_exit(self):
+        root = self.sources[0]
+        original = root / 'Red-1.png'
+        fingerprint = identity(original), sha256(original)
+        state = self.sessions.open_root(root)
+        sid = state['session_id']
+        plan = self.preparation.prepare('suffix', root=root, suffix='-copy', session_id=sid)
+        worker = """
+import os
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from pipeline_v34 import Pipeline
+import preparation_v33
+from session_v34 import Sessions
+sessions = Sessions(sys.argv[2])
+save = preparation_v33.durable_json
+def exit_before_task(path, value):
+    if path.name == 'task.json' and value['status'] == 'renamed':
+        os._exit(73)
+    return save(path, value)
+with patch.object(preparation_v33, 'durable_json', exit_before_task):
+    preparation_v33.Preparation(sessions, Pipeline(sessions)).start(sys.argv[3], background=False)
+raise AssertionError('did not reach suffix task completion')
+"""
+        child = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS),
+                                str(self.sessions.workspace), plan['preview_id']],
+                               capture_output=True, text=True, encoding='utf8', timeout=20)
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+        job = self.preparation.task_dir(plan['task_id'])
+        self.assertEqual(load_json(job / 'task.json')['status'], 'running')
+        self.assertEqual(load_json(job / 'rename-record.json')['status'], 'applied')
+        draft = self.sessions.file(sid)
+        committed = draft.read_bytes()
+        renamed = root / 'Red-1-copy.png'
+        self.assertEqual((identity(renamed), sha256(renamed)), fingerprint)
+        self.assertEqual(load_json(draft)['files'][0]['source_path'], str(renamed))
+        self.assertFalse(original.exists())
+
+        cli = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), 'prep-status',
+                              '--task', plan['task_id'], '--workspace', str(self.sessions.workspace)],
+                             capture_output=True, text=True, encoding='utf8', timeout=20)
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        recovered = json.loads(cli.stdout)
+        self.assertEqual(recovered['status'], 'renamed', recovered)
+        self.assertEqual((recovered['progress'], recovered['image_count'], recovered['affected_session_ids']), (1, 1, [sid]))
+        self.assertNotIn('recovery_status', recovered)
+        self.assertEqual(self.preparation.start(plan['preview_id'], background=False), recovered)
+        self.assertEqual(draft.read_bytes(), committed)
+        self.assertEqual((identity(renamed), sha256(renamed)), fingerprint)
+        self.assertFalse(original.exists())
+
+    def test_merge_avoids_collisions_between_long_valid_filenames(self):
+        name = 'Red-' + 'a' * 246 + '.png'
+        self.assertEqual(len(name), 254)
+        for index, folder in enumerate(self.sources, 1):
+            (folder / f'Red-{index}.png').rename(folder / name)
+        plan = self.preparation.prepare('merge', sources=self.sources, output_root=self.output)
+        destinations = [Path(row['destination']) for row in plan['rows']]
+        self.assertEqual(destinations[0].name, name)
+        self.assertEqual({len(path.name) for path in destinations}, {254, 255})
+        self.assertTrue(destinations[1].name.endswith('-2.png'))
+        finished = self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(finished['status'], 'merge-ready', finished)
+        for destination, source in zip(destinations, self.sources):
+            self.assertEqual(sha256(destination), sha256(source / name))
+
     def test_merge_preserves_long_valid_filenames(self):
         original = self.sources[0] / 'Red-1.png'
         source = original.with_name('Red-' + 'a' * 240 + '.png')
