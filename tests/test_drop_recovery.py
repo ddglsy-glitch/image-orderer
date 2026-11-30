@@ -216,8 +216,9 @@ Path.mkdir = mkdir
         self.stage.mkdir()
         unexpected = self.stage / 'foreign.txt'
         unexpected.write_bytes(b'leave this alone')
-        with self.assertRaisesRegex(InputError, '补图目录归属无法确认'):
-            self.sessions.load(self.sid)
+        reopened = self.sessions.load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertIn('补图目录归属无法确认', reopened['drop_recovery_warning'])
         self.assertEqual(unexpected.read_bytes(), b'leave this alone')
         self.assertTrue(self.journal.is_file())
 
@@ -233,11 +234,45 @@ drops_v34.copy_verified = stop_copy
         self.stage.mkdir()
         unexpected = self.stage / self.source.name
         unexpected.write_bytes(self.source.read_bytes())
-        with self.assertRaisesRegex(InputError, '补图目录归属无法确认'):
-            self.sessions.load(self.sid)
+        reopened = self.sessions.load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertIn('补图目录归属无法确认', reopened['drop_recovery_warning'])
         self.assertEqual(sha256(unexpected), self.source_hash)
         self.assertTrue(previous.is_dir())
         self.assertTrue(self.journal.is_file())
+
+    def test_unknown_stage_content_leaves_the_saved_layout_readable_and_blocks_operations(self):
+        from pipeline_v34 import Pipeline
+        from preparation_v33 import Preparation
+        self.interrupt("""
+def stop_copy(*args, **kwargs):
+    os._exit(72)
+drops_v34.copy_verified = stop_copy
+""")
+        unknown = self.stage / 'unrelated-note.txt'
+        unknown.write_bytes(b'preserve unknown contents')
+        saved = self.sessions.file(self.sid).read_bytes()
+        resume = self.drops.preview([str(self.root)])
+        restored = self.drops.apply(resume['preview_id'], 'resume')['session']
+        self.assertEqual(restored['files'], self.state['files'])
+        self.assertEqual(restored['revision'], self.state['revision'])
+        self.assertIn(str(unknown), restored['drop_recovery_warning'])
+        pipeline = Pipeline(self.sessions)
+        for action in (
+            lambda: self.drops.apply(self.token),
+            lambda: pipeline.prepare(self.sid, 'organize'),
+            lambda: pipeline.exports.prepare(self.sid, 'images'),
+            lambda: Preparation(self.sessions, pipeline).prepare('suffix', root=self.root),
+            lambda: self.sessions.update(self.sid, {'revision': restored['revision'], 'layout': restored['files']}),
+        ):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+                    action()
+        self.assertEqual(self.sessions.file(self.sid).read_bytes(), saved)
+        moved = self.stage.parent / 'preserved-unrelated-note.txt'
+        unknown.rename(moved)
+        self.assert_reopen_and_reapply()
+        self.assertEqual(moved.read_bytes(), b'preserve unknown contents')
 
     def test_unowned_partial_with_an_expected_filename_is_preserved(self):
         self.interrupt("""
@@ -392,8 +427,11 @@ drops_v34.copy_verified = stop_copy
         parked = self.stage.parent / 'owned.partial'
         partial.rename(parked)
         partial.write_bytes(b'foreign bytes')
+        reopened = Sessions(self.workspace).load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertIn(str(partial), reopened['drop_recovery_warning'])
         with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
-            Sessions(self.workspace).load(self.sid)
+            self.drops.apply(self.token)
         self.assertEqual(partial.read_bytes(), b'foreign bytes')
         partial.unlink()
         parked.rename(partial)
@@ -405,8 +443,11 @@ drops_v34.copy_verified = stop_copy
         durable_json(self.journal, {'preview_id': self.token})
         unrelated = self.stage / (self.source.name + '.partial')
         unrelated.write_bytes(b'independent temp bytes')
+        reopened = self.sessions.load(self.sid)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertIn(str(unrelated), reopened['drop_recovery_warning'])
         with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
-            self.sessions.load(self.sid)
+            self.drops.apply(self.token)
         self.assertEqual(unrelated.read_bytes(), b'independent temp bytes')
         self.assertTrue(self.journal.is_file())
 

@@ -152,12 +152,211 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         self.assertEqual(active['issues'][0]['source_row'], 6)
         self.assertEqual(active['source']['selection'], {'sheet': 'Report', 'sku_column': 1, 'asin_column': 0})
 
+    def test_activated_old_report_is_checked_before_new_output(self):
+        report = self.base / 'old-parent-and-child.csv'
+        report.write_text('Seller SKU,ASIN,Child ASIN\nME123-Red-S,B000000081,B000000091\n', encoding='utf8')
+        reports = Reports(Sessions(self.workspace))
+        with patch.multiple(catalog_data, CLEANER_SCHEMA=4, ASIN_HEADERS=catalog_data.ASIN_HEADERS - {'childasin'}):
+            with patch.object(catalog_data, 'require_child_asin_header'):
+                wrong = reports.preview(report)
+                reports.apply(wrong['preview_id'])
+                correct = reports.preview(report, sku_column=0, asin_column=2)
+        self.assertEqual(wrong['asin_column'], 1)
+        session = self.open_session('Red')
+        photo = self.root / 'Red.jpg'
+        photos = [{'path': photo.name, 'size': photo.stat().st_size, 'sha256': image_zip.sha256(photo)}]
+        legacy = self.base / 'old-order.json'
+        legacy.write_text(json.dumps({
+            'format': 'glassbox-image-order', 'format_version': 1, 'kind': 'confirmed',
+            'folder_name': self.root.name, 'product': 'ME123', 'files': photos, 'unassigned': [],
+            'groups': [{'id': 'g1', 'label': 'Red', 'order': [photo.name], 'excluded': [],
+                        'confirmed': True, 'confirmed_at': '2026-11-01T00:00:00Z'}],
+        }), encoding='utf8')
+        pointer = self.workspace / 'catalog-current.json'
+        bad_pointer = pointer.read_bytes()
+        for command, flags in (('run', []), ('run', ['--color', 'Red']), ('slot-run', [])):
+            with self.subTest(command=command, flags=flags):
+                result = self.command(command, '--session', session, '--output-root', self.output, *flags, expect=2)
+                self.assertIn('旧商品报告的子 ASIN 无法核验', result['error'])
+        self.assertIn('旧商品报告的子 ASIN 无法核验',
+                      self.command('package', '--root', self.root, '--order', legacy, expect=2)['error'])
+        self.assertEqual(pointer.read_bytes(), bad_pointer)
+        self.assertFalse(list(self.output.iterdir()))
+
+        # A previously activated snapshot using the explicit child column remains usable.
+        reports.apply(correct['preview_id'])
+        switch = self.command('switch-preview', '--session', session)
+        self.command('switch-apply', '--session', session, '--version', switch['version'], '--revision', switch['revision'])
+        output = self.command('slot-run', '--session', session, '--output-root', self.output)
+        with ZipFile(output['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000091.MAIN.jpg'])
+        result = self.command('package', '--root', self.root, '--order', legacy)
+        with ZipFile(Path(result['zip_output']) / result['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['B000000091.MAIN.jpg'])
+        report.unlink()
+        self.assertEqual(self.command('status', '--session', session)['catalog']['version'], correct['version'])
+        with patch.object(catalog_data, 'sha256', side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(image_zip.InputError, '重新导入'):
+                catalog_data.mapping_for(Sessions(self.workspace).catalog(correct['version']), 'ME123')
+        self.assertTrue(Path(output['zip_files'][0]).is_file())
+
+    def test_activated_old_generic_column_can_be_verified_against_identical_child_values(self):
+        source = self.base / 'old-equal-columns.csv'
+        source.write_text('Seller SKU,ASIN,Child ASIN\nME123-Red-S,B000000091,B000000091\n', encoding='utf8')
+        reports = Reports(Sessions(self.workspace))
+        with patch.multiple(catalog_data, CLEANER_SCHEMA=4, ASIN_HEADERS=catalog_data.ASIN_HEADERS - {'childasin'}):
+            with patch.object(catalog_data, 'require_child_asin_header'):
+                old = reports.preview(source)
+                reports.apply(old['preview_id'])
+        self.assertEqual(old['asin_column'], 1)
+        session = self.open_session('Red')
+        for command in ('run', 'slot-run'):
+            with self.subTest(command=command):
+                result = self.command(command, '--session', session, '--output-root', self.output)
+                with ZipFile(result['zip_files'][0]) as archive:
+                    self.assertEqual(archive.namelist(), ['B000000091.MAIN.jpg'])
+
+    def test_incremental_keeps_the_proven_old_workbook_sheet_for_inherited_rows(self):
+        source = self.base / 'old-sheets.xlsx'
+        book = Workbook()
+        book.active.title = 'Other'
+        book.active.append(('SKU', 'ASIN'))
+        book.active.append(('ME123-Red-S', 'B000000081'))
+        chosen = book.create_sheet('Chosen')
+        chosen.append(('SKU', 'ASIN'))
+        chosen.append(('ME123-Red-S', 'B000000091'))
+        chosen.append(('ME456-Red-S', 'B000000092'))
+        book.save(source)
+        reports = Reports(Sessions(self.workspace))
+        with patch.object(catalog_data, 'CLEANER_SCHEMA', 4):
+            old = reports.preview(source, sheet='Chosen')
+            reports.apply(old['preview_id'])
+        _, snapshot = catalog_data.current_catalog(self.workspace)
+        before = snapshot.read_bytes()
+        delta = self.base / 'unrelated-update.tsv'
+        delta.write_text('SKU\tASIN\nME456-Red-S\tB000000093\n', encoding='utf8')
+        updated = self.command('catalog', '--incremental', '--source', delta)
+        self.assertEqual(updated['changes'], {'added': 0, 'removed': 0, 'changed': 1})
+        session = self.open_session('Red')
+        for command in ('run', 'slot-run'):
+            with self.subTest(command=command):
+                result = self.command(command, '--session', session, '--output-root', self.output)
+                with ZipFile(result['zip_files'][0]) as archive:
+                    self.assertEqual(archive.namelist(), ['B000000091.MAIN.jpg'])
+        self.assertEqual(snapshot.read_bytes(), before)
+
+    def test_catalog_switch_cannot_relabel_an_explicit_distinct_case_variant(self):
+        report = self.report_preview('two-products', [
+            ('ME123-Red-S', 'B000000001'), ('me123-Red-S', 'B000000002'),
+        ])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        session = self.open_session('Red')
+        old = self.command('confirm-product', '--session', session, '--sku', 'ME123')
+        next_report = self.report_preview('one-product', [('me123-Red-S', 'B000000002')])
+        self.command('report-apply', '--preview-id', next_report['preview_id'])
+        draft = Sessions(self.workspace).file(session)
+        before = draft.read_bytes()
+        for command, extra in (('switch-preview', []), ('switch-apply',
+                ['--version', next_report['version'], '--revision', old['revision']])):
+            self.assertIn('精确款号 ME123', self.command(command, '--session', session, *extra, expect=2)['error'])
+        self.assertEqual(draft.read_bytes(), before)
+        result = self.command('slot-run', '--session', session, '--output-root', self.output)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000001.MAIN.jpg'])
+
+    def test_quoted_empty_txt_record_does_not_hide_the_tab_header(self):
+        report = self.base / 'tab-export.txt'
+        report.write_text('""\n" "\t""\nSKU\tASIN\nME123-Red-S\tB000000001\n', encoding='utf8')
+        preview = self.command('report-preview', '--source', report)
+        self.assertEqual(preview['headers'], ['SKU', 'ASIN'])
+        self.assertFalse(preview['needs_columns'])
+        self.command('report-apply', '--preview-id', preview['preview_id'])
+        result = self.command('catalog', '--incremental', '--source', report)
+        self.assertEqual(result['changes'], {'added': 0, 'removed': 0, 'changed': 0})
+        self.assertEqual(catalog_data.current_catalog(self.workspace)[0]['records'][0]['source_row'], 4)
+
+    def test_duplicate_json_color_cannot_silently_override_its_asin(self):
+        report = self.report_preview('valid', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        session = self.open_session('Red')
+        mapping = self.base / 'duplicate.json'
+        mapping.write_text('{"Red":["B000000001"],"Red":["B000000002"]}', encoding='utf8')
+        for command in ('run', 'slot-run'):
+            with self.subTest(command=command):
+                result = self.command(command, '--session', session, '--output-root', self.output,
+                                      '--mapping', mapping, expect=2)
+                self.assertIn('颜色重复：Red', result['error'])
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_short_color_modifier_stays_distinct_in_reports_and_temporary_workbooks(self):
+        variants = [
+            ('ME123-Blue-S', 'B000000001'), ('ME123-Dk-Blue-S', 'B000000002'),
+            ('ME123-X1-Blue-M', 'B000000003'), ('ME123-AB-Red-S', 'B000000004'),
+        ]
+        report = self.report_preview('named-modifiers', variants)
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        product = catalog_data.current_catalog(self.workspace)[0]['products']['ME123']
+        self.assertEqual(product['colors'], {
+            'Blue': ['B000000001', 'B000000003'], 'Dk-Blue': ['B000000002'], 'Red': ['B000000004'],
+        })
+        for name in ('Blue-1.jpg', 'Dk-Blue-1.jpg', 'Red-1.jpg'):
+            Image.new('RGB', (7, 5), 'navy').save(self.root / name)
+        session = self.command('open', '--root', self.root)['session_id']
+        mapping = self.base / 'temporary-colors.xlsx'
+        book = Workbook()
+        book.active.append(('SKU', 'ASIN'))
+        for entry in variants:
+            book.active.append(entry)
+        book.save(mapping)
+
+        for command, extra in (('run', ['--mapping', mapping]), ('slot-run', [])):
+            with self.subTest(command=command):
+                result = self.command(command, '--session', session, '--color', 'Dk-Blue',
+                                      '--output-root', self.output, *extra)
+                with ZipFile(result['zip_files'][0]) as archive:
+                    self.assertEqual(archive.namelist(), ['B000000002.MAIN.jpg'])
+
+        ambiguous = self.report_preview('uncertain-variant', [
+            ('ME123-Blue-S', 'B000000001'), ('ME123-AB-Blue-M', 'B000000006'), ('ME123-Red-S', 'B000000004'),
+        ])
+        self.assertTrue(any('ambiguous_color_variant' in item['reasons'] for item in ambiguous['issue_details']))
+        self.command('report-apply', '--preview-id', ambiguous['preview_id'])
+        active = self.command('open', '--root', self.root)['session_id']
+        refused = self.command('slot-run', '--session', active, '--color', 'Blue', '--output-root', self.output, expect=2)
+        self.assertIn('短前缀', refused['error'])
+        book.active.append(('ME123-CD-Blue-L', 'B000000007'))
+        book.save(mapping)
+        refused = self.command('slot-run', '--session', session, '--color', 'Blue', '--output-root', self.output,
+                               '--mapping', mapping, expect=2)
+        self.assertIn('短前缀与颜色有歧义', refused['error'])
+
+    def test_older_collapsed_color_is_rejected_and_ambiguous_incremental_keeps_active_version(self):
+        source = self.base / 'old-colors.tsv'
+        source.write_text('SKU\tASIN\nME123-Blue-S\tB000000001\nME123-Dk-Blue-M\tB000000002\n', encoding='utf8')
+        sku_color = catalog_data.sku_color
+        reports = Reports(Sessions(self.workspace))
+        with patch.multiple(catalog_data, CLEANER_SCHEMA=5,
+                            sku_color=lambda sku, product: sku_color(sku, product).removeprefix('Dk-')):
+            old = reports.preview(source)
+            reports.apply(old['preview_id'])
+        session = self.open_session('Blue')
+        refused = self.command('slot-run', '--session', session, '--output-root', self.output, expect=2)
+        self.assertIn('旧颜色已变化', refused['error'])
+        pointer = self.workspace / 'catalog-current.json'
+        before = pointer.read_bytes()
+        delta = self.base / 'delta.tsv'
+        delta.write_text('SKU\tASIN\nME123-AB-Blue-M\tB000000003\n', encoding='utf8')
+        result = self.command('catalog', '--incremental', '--source', delta, expect=2)
+        self.assertIn('没有可用的款号颜色映射', result['error'])
+        self.assertEqual(pointer.read_bytes(), before)
+
     def test_english_child_asin_requires_a_choice_alongside_generic_asin(self):
         source = self.base / 'parent-and-child.csv'
         source.write_text('Seller SKU,ASIN,Child ASIN\nME123-Red-S,B000000081,B000000091\n', encoding='utf8')
         with patch.multiple(catalog_data, CLEANER_SCHEMA=4,
                             ASIN_HEADERS=catalog_data.ASIN_HEADERS - {'childasin'}):
-            old = Reports(Sessions(self.workspace)).preview(source)
+            with patch.object(catalog_data, 'require_child_asin_header'):
+                old = Reports(Sessions(self.workspace)).preview(source)
         self.assertEqual(old['asin_column'], 1)
         self.assertIn('重新预览', self.command('report-apply', '--preview-id', old['preview_id'], expect=2)['error'])
         self.assertTrue(self.command('report-preview', '--source', source)['needs_columns'])

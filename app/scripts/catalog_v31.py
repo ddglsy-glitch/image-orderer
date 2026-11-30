@@ -54,7 +54,7 @@ class Reports:
         preview_id = uuid.uuid4().hex
         require(sha256(source) == source_hash, "报告读取期间发生变化，请重新预览")
         for row in records:
-            row.update(source_sha256=source_hash, source_path=str(source))
+            row.update(source_sha256=source_hash, source_path=str(source), source_cleaner_schema=base.CLEANER_SCHEMA)
         old = self.sessions.catalog()
         selection = {"sheet": info["sheet"], "sku_column": sku_column, "asin_column": asin_column}
         identity = f"{source_hash}|cleaner:{base.CLEANER_SCHEMA}|" + json.dumps(selection, sort_keys=True)
@@ -83,11 +83,10 @@ class Reports:
             saved = load_json(self.staging / (preview_id + ".json"))
             data = saved["data"]
             if data.get("cleaner_schema", 0) < base.CLEANER_SCHEMA:
-                keys = [base.header_key(header) for header in saved["public"]["headers"]]
-                selected = keys[saved["public"]["asin_column"]]
-                require(selected not in base.ASIN_HEADERS - base.CHILD_ASIN_HEADERS
-                        or not base.CHILD_ASIN_HEADERS.intersection(keys),
-                        "旧报告预览可能识别错子 ASIN 列，请重新预览并选择对应列")
+                try:
+                    base.require_child_asin_header(saved["public"]["headers"], saved["public"]["asin_column"])
+                except InputError as exc:
+                    raise InputError("旧报告预览的子 ASIN 列无法核验，请重新预览并选择对应列") from exc
             usable_mappings = base.usable_mapping_count(data["records"], data["products"])
             require(usable_mappings, base.NO_USABLE_MAPPINGS)
             require(sha256(data["source"]["path"]) == data["source"]["sha256"], "报告在预览后发生变化，请重新预览")

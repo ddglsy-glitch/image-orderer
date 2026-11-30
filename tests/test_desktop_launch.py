@@ -203,6 +203,46 @@ class DesktopLaunchTests(unittest.TestCase):
             spawn.assert_not_called()
         self.assertEqual(read_runtime(self.runtime, self.workspace)[0], info)
 
+    def test_exited_registration_does_not_contact_a_reused_port(self):
+        _, info = self.existing_backend()
+        with subprocess.Popen([sys._base_executable, '-B', '-c', 'pass']) as child:
+            self.assertEqual(child.wait(timeout=5), 0)
+            pid = child.pid
+        del child
+        self.runtime.write_text(json.dumps({**info, 'pid': pid}), encoding='utf-8')
+        with patch('launch_support.service_request') as request:
+            self.assertIsNone(read_runtime(self.runtime, self.workspace))
+            request.assert_not_called()
+        self.assertEqual(json.loads(self.runtime.read_text(encoding='utf-8'))['pid'], pid)
+
+    def test_unreachable_backend_registration_with_live_or_unknown_pid_is_not_replaced(self):
+        _, info = self.existing_backend()
+        for state in (False, None):
+            for failure in (TimeoutError, ConnectionRefusedError):
+                with (self.subTest(state=state, failure=failure),
+                      patch('launch_support.registered_process_exited', return_value=state),
+                      patch('launch_support.service_request', side_effect=failure),
+                      patch('launch_support.subprocess.Popen') as spawn):
+                    with self.assertRaisesRegex(InputError, '无法核对已登记的图序后台'):
+                        ensure_service(self.workspace, self.runtime_directory, VERSION)
+                    spawn.assert_not_called()
+                    self.assertEqual(json.loads(self.runtime.read_text(encoding='utf-8')), info)
+
+    def test_exited_registration_is_rechecked_before_recovery(self):
+        _, info = self.existing_backend()
+        updated = {**info, 'token': 'f' * 64}
+
+        def exit_of_replaced_registration(pid):
+            self.runtime.write_text(json.dumps(updated), encoding='utf-8')
+            return True
+
+        with (patch('launch_support.registered_process_exited', side_effect=exit_of_replaced_registration),
+              patch('launch_support.service_request') as request):
+            with self.assertRaisesRegex(InputError, '图序后台登记已变化'):
+                read_runtime(self.runtime, self.workspace)
+            request.assert_not_called()
+        self.assertEqual(json.loads(self.runtime.read_text(encoding='utf-8')), updated)
+
     def test_host_build_failure_leaves_any_existing_backend_running(self):
         server, info = self.existing_backend()
         server.source_fingerprint = '0' * 64

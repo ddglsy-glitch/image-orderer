@@ -11,7 +11,7 @@ from image_validation import require_image
 import image_zip
 from image_zip import require, sha256, color_key
 from rename_files import durable_json, valid_name
-from session_v3 import path_key, now, slot
+from session_v3 import archive_directory, path_key, now, slot
 from pipeline_v3 import in_scope
 import scope_v32 as scopes
 
@@ -51,7 +51,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(not any(output.is_relative_to(p.resolve()) for p in sessions.allowed(state)),'输出目录必须位于原图和备用目录之外')
         require(len({tuple(f['file_id']) for f in state['files']})==len(state['files']),'多张图片指向同一文件，无法安全整理')
         job_id = 'v3-' + uuid.uuid4().hex[:24]
-        archive = root.parent / (root.name+'-未选用图片') / job_id
+        archive = archive_directory(root) / job_id
         allowed = [str(p) for p in sessions.allowed(state)] + [str(archive)]
         desired = {}
         selected = [r for r in rows if r['position'] is not None]

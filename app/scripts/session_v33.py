@@ -13,6 +13,7 @@ from session_v3 import DraftUnavailable, check_file, infer_product, now, path_ke
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions
 from session_v32 import Sessions as BaseSessions
+from source_scan import recursive_files
 
 VERSION = "3.3.1"
 SKU_CONFIRMATION_REQUIRED = '图片来源已变化或无法验证，请先明确款号或 seller SKU'
@@ -77,7 +78,7 @@ def _proof_covers(state, proof, allowed):
         if not current.keys() <= expected:
             return False
         if proof['full_root']:
-            actual = [path_key(path) for path in root.rglob('*') if path.is_file() and path.suffix.lower() in PHOTO_EXT]
+            actual = [path_key(path) for path in recursive_files(root, PHOTO_EXT)]
             return len(actual) == len(inside) and set(actual) == inside
     except (OSError, InputError):
         return False

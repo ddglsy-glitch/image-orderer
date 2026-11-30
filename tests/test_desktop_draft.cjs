@@ -615,6 +615,26 @@ test('a timed-out Exit does not authorize future loss of unsaved edits', async (
   assert.deepEqual(routes, ['/api/exit','/api/save','/api/save']);
 });
 
+test('desktop Exit identifies only its own window and can close that window after a shared-service refusal', async () => {
+  const requests = [];
+  const id = 'b'.repeat(32);
+  const h = fixture(async (route, body) => {
+    requests.push(route);
+    assert.equal(route, '/api/exit');
+    assert.equal(body.window_id, id);
+    throw Error('还有其他图序窗口在使用后台');
+  });
+  h.context.window.GLASSBOX_WINDOW_ID = id;
+  h.context.setSession(draft());
+  await assert.rejects(h.$('exit-button').onclick(), /其他图序窗口/);
+  assert.equal(h.S.working, false);
+  assert.equal(h.$('busy').hidden, true);
+  const close = nativeClose(h);
+  await close.request('this-window');
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result', request_id:'this-window', approved:true});
+  assert.deepEqual(requests, ['/api/exit']);
+});
+
 test('ordinary output preview uses the CLI shared default set after the page loaded', async () => {
   const routes = [];
   const h = fixture((route, body) => {
@@ -686,6 +706,10 @@ test('a ZIP link starts a native attachment and reports errors inside the origin
     return {status: 'failed', error: 'ZIP 已变化'};
   });
   h.context.setSession(draft());
+  const bridge = [];
+  h.context.window.chrome = {webview:{postMessage(message) {
+    bridge.push([message.kind, message.request_id, h.downloads.length]);
+  }}};
   h.S.dirty = 1;
   h.S.files[0].position = 2;
   h.S.job = {session_id:'draft', task_id:'job', status:'packaged',
@@ -705,10 +729,22 @@ test('a ZIP link starts a native attachment and reports errors inside the origin
   assert.equal(link.pathname, '/api/download/job/0');
   assert.equal(link.searchParams.get('version'), 'version');
   assert.equal(link.searchParams.get('request'), '11111111111141118111111111111111');
+  assert.deepEqual(bridge, [
+    ['glassbox-zip-requested', '11111111111141118111111111111111', 0],
+    ['glassbox-zip-failed', '11111111111141118111111111111111', 1],
+  ]);
   assert.match(h.notes.at(-1), /下载 ZIP 失败：ZIP 已变化/);
   assert.equal(h.S.session.session_id, 'draft');
   assert.equal(h.S.files[0].position, 2);
   assert.equal(h.S.dirty, 1);
+});
+
+test('a server download-started status leaves the native tracking request in place', async () => {
+  const messages = [];
+  const h = fixture(async () => ({status:'started'}));
+  h.context.window.chrome = {webview:{postMessage(message) { messages.push(message.kind); }}};
+  await h.context.downloadZip({href:'http://127.0.0.1/api/download/demo/0'});
+  assert.deepEqual(messages, ['glassbox-zip-requested']);
 });
 
 for (const eligible of [true, false]) {

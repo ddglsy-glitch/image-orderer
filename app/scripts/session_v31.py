@@ -100,9 +100,9 @@ class Sessions(LegacySessions):
         state = self.load(session_id)
         current = self.catalog(version)
         require(current["version"], "尚未导入商品报告")
-        if state["product"]:
-            catalog_data.resolve_product(current, state["product"])
         old = self.catalog(state["catalog_version"]) if state["catalog_version"] else {}
+        if state["product"]:
+            catalog_data.product_for_catalog_switch(old, current, state["product"])
         changes = catalog_data.diff_catalog(old, current)
         return {"session_id": session_id, "revision": state["revision"], "version": current["version"],
                 "source": current["source"], "changes": {k: len(v) for k, v in changes.items()},

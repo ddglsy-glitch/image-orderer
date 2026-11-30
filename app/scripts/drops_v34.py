@@ -5,10 +5,12 @@ from pathlib import Path
 import re
 import uuid
 
+from catalog_data import color_spelling
 from image_zip import InputError, PHOTO_EXT, load_json, require, sha256
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
-from session_v3 import BASIC_COLORS, available_copy_name, check_file, identity, natural, path_key, scan_photo
+from session_v3 import BASIC_COLORS, available_copy_name, check_file, generated_component, identity, natural, path_key, scan_photo
+from source_scan import recursive_files
 
 
 def _inputs(values, workspace):
@@ -27,10 +29,9 @@ def _photos(inputs):
     found = {}
     for item in inputs:
         if item.is_dir():
-            for path in item.rglob('*'):
-                if path.is_file() and path.suffix.lower() in PHOTO_EXT:
-                    require(path.resolve().is_relative_to(item), '图片链接指向所拖目录之外：' + str(path))
-                    found[path_key(path)] = path
+            for path in recursive_files(item, PHOTO_EXT):
+                require(path.resolve().is_relative_to(item), '图片链接指向所拖目录之外：' + str(path))
+                found[path_key(path)] = path
         else:
             found[path_key(item)] = item
     return sorted(found.values(), key=lambda p: natural(str(p)))
@@ -133,13 +134,6 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
             require(path_key(path) == path_key(by_identity[uid]['source_path']), '多条路径指向同一文件：' + str(path))
         local = not new_copies and path.is_relative_to(root)
         row = scan_photo(path, root if local else path.parent, known)
-        hint = sessions.color_hint(path, row['sha256'], hints)
-        if hint:
-            if hint['ambiguous']:
-                row['color'] = None
-                row['color_candidates'] = hint['color_candidates']
-            elif hint['color']:
-                row['color'] = hint['color']
         destination = path
         if not local:
             name = available_copy_name(path, reserved)
@@ -149,6 +143,23 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
                 conflicts.append({'source': str(path), 'name': name})
         by_identity[uid] = row
         result.append(dict(row, destination=str(destination), copy=not local))
+
+    manual_colors = sessions._saved_manual_colors(result)
+    for row in result:
+        hint = sessions.color_hint(row['source_path'], row['sha256'], hints)
+        if row['color']:
+            if hint and hint['color'] and color_spelling(hint['color']) == color_spelling(row['color']):
+                row['color'] = hint['color']
+            continue
+        manual = manual_colors.get(sessions._source_identity(row['source_path'], row))
+        if manual is not None:
+            row['color_selected_at'], row['color'] = manual
+            row.pop('color_candidates', None)
+        elif hint and hint['ambiguous']:
+            row['color_candidates'] = hint['color_candidates']
+        elif hint and hint['color']:
+            row['color'] = hint['color']
+            row.pop('color_candidates', None)
     sessions.normalize_added_colors(state, result)
     return result, duplicates, conflicts, skipped_sources
 
@@ -214,10 +225,6 @@ def _clear_empty_stage(stage):
     return True
 
 
-class UnrecordedPartial(InputError):
-    """An expected partial name exists, but individual ownership was never journaled."""
-
-
 def _verify_copy_members(directory, plan, copy_file_ids, *, marker=None, complete=False):
     allowed = {Path(row['destination']).name: row for row in plan['rows'] if row['copy']}
     partial_names = {name + '.partial': name for name in allowed}
@@ -237,7 +244,7 @@ def _verify_copy_members(directory, plan, copy_file_ids, *, marker=None, complet
         if not partial:
             require(sha256(path) == allowed[name]['sha256'], '补图临时内容已改变，请检查：' + str(path))
     if unrecorded:
-        raise UnrecordedPartial('补图临时内容归属无法确认，已保留：' + '、'.join(unrecorded))
+        raise InputError('补图临时内容归属无法确认，已保留：' + '、'.join(unrecorded))
     if complete:
         require({path.name for path in copied} == allowed.keys(), '补图临时目录与确认清单不一致：' + str(directory))
     return copied
@@ -267,9 +274,19 @@ def recover_pending(sessions, state, *, reopen_draft=False):
     pending = sessions.file(state['session_id']).parent / 'drop-pending.json'
     if not pending.exists():
         return
+    try:
+        _recover_pending(sessions, state, pending)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if not reopen_draft:
+            raise
+        return f'已打开上次保存的排图。{exc}。请核对补图恢复记录 {pending} 和临时目录，移走无法核验的内容后再继续。'
+
+
+def _recover_pending(sessions, state, pending):
     journal = load_json(pending)
+    require(isinstance(journal, dict), '补图恢复记录不完整：' + str(pending))
     plan = load_json(_plan_file(sessions, journal['preview_id']))
-    require(plan['preview_id'] == journal['preview_id'] and plan['session_id'] == state['session_id']
+    require(isinstance(plan, dict) and plan['preview_id'] == journal['preview_id'] and plan['session_id'] == state['session_id']
             and plan['root'] == state['root'], '补图恢复记录不匹配')
     stage, final = _paths_for_copy(sessions, plan)
     committed = plan['preview_id'] in state.get('drop_receipts', [])
@@ -285,12 +302,7 @@ def recover_pending(sessions, state, *, reopen_draft=False):
     else:
         stage_file_id = journal['stage_file_id']
         copy_file_ids = journal.get('copy_file_ids')
-        try:
-            _clean_copy(stage, plan, stage_file_id=stage_file_id, copy_file_ids=copy_file_ids)
-        except UnrecordedPartial as exc:
-            if not reopen_draft or committed or final.exists():
-                raise
-            return f'已打开上次保存的排图。{exc}。核对后将所列文件移出临时目录，再重新拖入补图。'
+        _clean_copy(stage, plan, stage_file_id=stage_file_id, copy_file_ids=copy_file_ids)
         _clean_copy(final, plan, keep=committed, stage_file_id=stage_file_id, copy_file_ids=copy_file_ids)
     pending.unlink()
 
@@ -333,7 +345,8 @@ class Drops:
                     require(not any(p.is_dir() and root != p and root.is_relative_to(p) for p in inputs),
                             '拖入范围包含当前原图目录，请只拖需要补充的文件夹')
                 else:
-                    root = s.workspace / 'drop-imports-v34' / (photos[0].parent.name + '-' + token[:10])
+                    name = generated_component(photos[0].parent.name, '-' + token[:10])
+                    root = s.workspace / 'drop-imports-v34' / name
                     copy_to = root
                     state = {'root': str(root), 'files': [], 'product': ''}
                     plan.update(kind='select', session_id=uuid.uuid4().hex, new_copies=True)

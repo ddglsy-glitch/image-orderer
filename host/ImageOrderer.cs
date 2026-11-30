@@ -13,6 +13,9 @@ namespace GlassBox.ImageOrderer
     {
         private readonly Uri entry;
         private readonly string profile;
+        private readonly string windowId;
+        private readonly string windowRegistrationPath;
+        private readonly FileStream windowRegistration;
         private readonly WebView2 view = new WebView2();
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
         private const int CloseReplyTimeout = 10000;
@@ -21,13 +24,14 @@ namespace GlassBox.ImageOrderer
         private readonly Timer closeWatchdog = new Timer();
         private readonly HashSet<CoreWebView2DownloadOperation> zipDownloads =
             new HashSet<CoreWebView2DownloadOperation>();
+        private readonly HashSet<string> requestedZipDownloads = new HashSet<string>();
         private CoreWebView2 mainCore;
         private string closeRequest;
         private ClosePhase closePhase;
         private bool closePromptOpen;
         private bool closeApproved;
 
-        public OrderWindow(Uri entryPoint, string profileDirectory)
+        public OrderWindow(Uri entryPoint, string profileDirectory, string windowsDirectory = null)
         {
             if (entryPoint.Scheme != "http" || entryPoint.Host != "127.0.0.1" ||
                 entryPoint.UserInfo.Length != 0 || entryPoint.AbsolutePath != "/")
@@ -43,11 +47,27 @@ namespace GlassBox.ImageOrderer
             Controls.Add(view);
             Shown += Initialize;
             FormClosing += CheckWindowClose;
-            FormClosed += (sender, args) => closeWatchdog.Dispose();
+            FormClosed += (sender, args) => {
+                closeWatchdog.Dispose();
+                if (windowRegistration != null)
+                {
+                    windowRegistration.Dispose();
+                    try { File.Delete(windowRegistrationPath); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            };
             closeWatchdog.Tick += (sender, args) => {
                 if (closeWatchdog.Enabled)
                     CloseCheckUnavailable();
             };
+            if (windowsDirectory != null)
+            {
+                var directory = Directory.CreateDirectory(Path.GetFullPath(windowsDirectory));
+                windowId = Guid.NewGuid().ToString("N");
+                windowRegistrationPath = Path.Combine(directory.FullName, windowId + ".lock");
+                windowRegistration = new FileStream(windowRegistrationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            }
         }
 
         private bool IsLocal(string url)
@@ -75,7 +95,7 @@ namespace GlassBox.ImageOrderer
             var core = mainCore;
             if (core == null || !IsHome(core.Source))
             {
-                if (HasActiveZipDownload())
+                if (HasOutstandingZipDownload())
                 {
                     args.Cancel = true;
                     QueueWindowClose(null, false);
@@ -132,8 +152,8 @@ namespace GlassBox.ImageOrderer
                     var warning = new List<string>();
                     if (saveUnconfirmed)
                         warning.Add("页面暂时没有响应。关闭窗口可能丢失尚未保存的排图。");
-                    if (HasActiveZipDownload())
-                        warning.Add("本窗口还有 ZIP 正在下载。关闭窗口可能中断下载。");
+                    if (HasOutstandingZipDownload())
+                        warning.Add("本窗口有 ZIP 正在下载或等待校验。关闭窗口可能中断下载。");
                     if (warning.Count > 0 && MessageBox.Show(this, String.Join("\n", warning) + "\n\n仍要关闭窗口吗？",
                             "图序窗口", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                             MessageBoxDefaultButton.Button2) != DialogResult.Yes)
@@ -189,6 +209,9 @@ namespace GlassBox.ImageOrderer
             if (!IsLocal(download.Uri) || !new Uri(download.Uri).AbsolutePath.StartsWith("/api/download/", StringComparison.Ordinal))
                 return;
             zipDownloads.Add(download);
+            foreach (var parameter in new Uri(download.Uri).Query.TrimStart('?').Split('&'))
+                if (parameter.StartsWith("request=", StringComparison.Ordinal))
+                    requestedZipDownloads.Remove(parameter.Substring("request=".Length));
             EventHandler<object> update = null;
             update = (operation, eventArgs) => {
                 if (download.State == CoreWebView2DownloadState.InProgress ||
@@ -201,8 +224,10 @@ namespace GlassBox.ImageOrderer
             update(download, null);
         }
 
-        private bool HasActiveZipDownload()
+        private bool HasOutstandingZipDownload()
         {
+            if (requestedZipDownloads.Count > 0)
+                return true;
             foreach (var download in zipDownloads)
                 if (download.State == CoreWebView2DownloadState.InProgress)
                     return true;
@@ -240,6 +265,8 @@ namespace GlassBox.ImageOrderer
                         e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
                 };
                 AttachDropBridge(core);
+                if (windowId != null)
+                    await core.AddScriptToExecuteOnDocumentCreatedAsync("window.GLASSBOX_WINDOW_ID = " + json.Serialize(windowId) + ";");
                 core.Navigate(entry.AbsoluteUri);
             }
             catch (Exception ex)
@@ -265,6 +292,18 @@ namespace GlassBox.ImageOrderer
                 object kind;
                 if (message == null || !message.TryGetValue("kind", out kind))
                     return;
+                if (Object.Equals(kind, "glassbox-zip-requested") || Object.Equals(kind, "glassbox-zip-failed"))
+                {
+                    object value;
+                    Guid id;
+                    if (ReferenceEquals(core, mainCore) && message.TryGetValue("request_id", out value) &&
+                        Guid.TryParseExact(value as string, "N", out id))
+                    {
+                        if (Object.Equals(kind, "glassbox-zip-requested")) requestedZipDownloads.Add(id.ToString("N"));
+                        else requestedZipDownloads.Remove(id.ToString("N"));
+                    }
+                    return;
+                }
                 if (Object.Equals(kind, "glassbox-close-started") || Object.Equals(kind, "glassbox-close-choice") ||
                     Object.Equals(kind, "glassbox-close-result"))
                 {
@@ -306,11 +345,11 @@ namespace GlassBox.ImageOrderer
         {
             try
             {
-                if (args.Length != 2) throw new ArgumentException("请通过“启动图序”打开专用窗口");
+                if (args.Length != 2 && args.Length != 3) throw new ArgumentException("请通过“启动图序”打开专用窗口");
                 SetProcessDpiAwarenessContext(new IntPtr(-4));
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (var form = new OrderWindow(new Uri(args[0]), args[1]))
+                using (var form = new OrderWindow(new Uri(args[0]), args[1], args.Length == 3 ? args[2] : null))
                     Application.Run(form);
                 return 0;
             }

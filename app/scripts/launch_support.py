@@ -16,7 +16,7 @@ from image_zip import InputError, require
 from project_paths import PROJECT_ROOT
 
 
-SAFE_EXIT_PROTOCOL = "guarded-tasks-and-downloads-v2"
+SAFE_EXIT_PROTOCOL = "guarded-tasks-downloads-and-windows-v3"
 
 
 class OutdatedService(InputError):
@@ -47,6 +47,56 @@ def service_request(info, method, endpoint):
         return response.status, json.loads(response.read())
 
 
+def registered_process_exited(pid):
+    """Return None when the operating system cannot confirm process state."""
+    if os.name == "nt":
+        if pid > 0xffffffff:
+            return None
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return True if ctypes.get_last_error() == 87 else None  # ERROR_INVALID_PARAMETER: no such PID
+        try:
+            code = wintypes.DWORD()
+            if kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return code.value != 259  # STILL_ACTIVE
+        finally:
+            kernel.CloseHandle(handle)
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        return None
+    return False
+
+
+def exited_registration(path, text, pid):
+    if registered_process_exited(pid) is not True:
+        return False
+    try:
+        current = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeError) as exc:
+        raise InputError("无法复核图序后台登记。请稍后再重新启动。") from exc
+    require(current == text, "图序后台登记已变化。请重新启动以核对当前后台。")
+    return True
+
+
+def desktop_window_directory(runtime_directory, token):
+    key = hashlib.sha256(token.encode("ascii")).hexdigest()
+    return Path(runtime_directory).resolve() / "desktop-windows" / key
+
+
 def read_runtime(path, workspace):
     path = Path(path)
     restore = ("请先在原窗口完成批次并退出。"
@@ -72,15 +122,19 @@ def read_runtime(path, workspace):
             "图序后台登记文件内容无效。" + restore)
     require(value["workspace"] == str(Path(workspace).resolve()),
             "图序后台登记属于另一工作区。请使用当前工作区对应的运行目录，或在原窗口完成批次并退出。")
+    if exited_registration(path, text, value["pid"]):
+        return None
     try:
         status, health = service_request(value, "GET", "/api/health")
-    except ConnectionRefusedError:
-        return None
     except (OSError, ValueError, http.client.HTTPException) as exc:
+        if exited_registration(path, text, value["pid"]):
+            return None
         raise InputError("无法核对已登记的图序后台。请等待原后台回应，或在原窗口结束批次后退出。") from exc
-    require(status == 200 and isinstance(health, dict) and health.get("status") == "ok"
-            and health.get("workspace") == value["workspace"] and health.get("version") == value["version"],
-            "无法核对已登记的图序后台身份。请在原窗口结束批次后退出。")
+    if not (status == 200 and isinstance(health, dict) and health.get("status") == "ok"
+            and health.get("workspace") == value["workspace"] and health.get("version") == value["version"]):
+        if exited_registration(path, text, value["pid"]):
+            return None
+        raise InputError("无法核对已登记的图序后台身份。请在原窗口结束批次后退出。")
     return value, health
 
 

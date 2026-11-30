@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import re
 import threading
@@ -14,6 +15,7 @@ import image_zip
 from image_validation import inspect_image
 from image_zip import InputError, color_key, load_json, require, sha256
 from rename_files import durable_json, valid_name
+from source_scan import recursive_files
 
 VERSION = "3.0.0"
 BASIC_COLORS = [
@@ -52,20 +54,34 @@ def natural(value):
     return [int(p) if p.isdecimal() else p.casefold() for p in re.split(r"(\d+)", value)]
 
 
+def _component_length(name):
+    if os.name == 'nt':
+        return len(name.encode('utf-16-le', errors='surrogatepass')) // 2
+    return len(os.fsencode(name))
+
+
+def generated_component(stem, suffix):
+    """Keep a generated component within the filesystem name limit."""
+    require(_component_length(suffix) <= 255, '生成名称的后缀过长')
+    while _component_length(stem + suffix) > 255:
+        stem = stem[:-1]
+    return stem + suffix
+
+
+def archive_directory(root):
+    suffix = '-未选用图片'
+    if _component_length(root.name + suffix) > 255:
+        # Two long sibling names can have the same truncated prefix.
+        digest = hashlib.sha256(os.fsencode(root.name.casefold())).hexdigest()[:16]
+        suffix = '-' + digest + suffix
+    return root.parent / generated_component(root.name, suffix)
+
+
 def available_copy_name(source, reserved):
     name = source.name
-    stem = source.stem
     number = 2
     while name.casefold() in reserved:
-        suffix = f'-{number}{source.suffix}'
-        # The collision suffix is part of the same filesystem component.
-        if os.name == 'nt':
-            while len((stem + suffix).encode('utf-16-le', errors='surrogatepass')) // 2 > 255:
-                stem = stem[:-1]
-        else:
-            while len(os.fsencode(stem + suffix)) > 255:
-                stem = stem[:-1]
-        name = stem + suffix
+        name = generated_component(source.stem, f'-{number}{source.suffix}')
         number += 1
     return name
 
@@ -169,7 +185,7 @@ def _matches_product_inventory(root, files, expected, *, selected_files):
     if any(expected.get(key) != fingerprint for key, fingerprint in scanned.items()):
         return False
     try:
-        paths = [path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in image_zip.PHOTO_EXT]
+        paths = list(recursive_files(root, image_zip.PHOTO_EXT))
         actual = {path_key(path): path for path in paths}
         if len(paths) != len(expected) or actual.keys() != expected.keys():
             return False
@@ -294,8 +310,9 @@ class Sessions:
         colors = list(catalog["products"].get(product, {}).get("colors", {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + catalog["all_colors"]))
         files, counters = [], {}
-        for path in sorted(root.rglob("*") if paths is None else paths, key=lambda p: natural(p.relative_to(root).as_posix())):
-            if not path.is_file() or path.suffix.lower() not in image_zip.PHOTO_EXT:
+        candidates = recursive_files(root, image_zip.PHOTO_EXT) if paths is None else paths
+        for path in sorted(candidates, key=lambda p: natural(p.relative_to(root).as_posix())):
+            if path.suffix.lower() not in image_zip.PHOTO_EXT or paths is not None and not path.is_file():
                 continue
             row = initial_rows[path_key(path)] if initial_rows is not None else scan_photo(path, root, known)
             color = row["color"]
@@ -330,7 +347,7 @@ class Sessions:
     def allowed(self, state):
         root = Path(state["root"]).resolve()
         allowed = [root]
-        archive_parent = root.parent / (root.name + "-未选用图片")
+        archive_parent = archive_directory(root)
         for value in state.get("archive_roots", []):
             path = Path(value).resolve()
             require(path.parent == archive_parent.resolve(), "任务备用目录记录无效")
@@ -345,7 +362,7 @@ class Sessions:
     def verify(self, state):
         self.verify_recorded_files(state)
         root = Path(state["root"])
-        actual = {path_key(p) for p in root.rglob("*") if p.is_file() and p.suffix.lower() in image_zip.PHOTO_EXT}
+        actual = {path_key(p) for p in recursive_files(root, image_zip.PHOTO_EXT)}
         expected = {path_key(f["source_path"]) for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root.resolve())}
         require(actual == expected, "原目录图片清单变化，请重新读取目录或恢复对应草稿")
 

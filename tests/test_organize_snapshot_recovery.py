@@ -83,6 +83,28 @@ with patch.object(pipeline_v31, 'durable_json', stop_before_signature):
 raise AssertionError('output worker did not reach the first packaging receipt')
 """
 
+STOP_WHILE_NAMING_LEGACY_ZIPS = r"""
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+scripts, workspace, token = sys.argv[1:]
+sys.path.insert(0, scripts)
+from pipeline_v3 import Pipeline
+from session_v34 import Sessions
+
+rename = Path.rename
+def stop_before_second_final_name(path, target):
+    if path.name == 'images-002.zip' and Path(target).name.endswith('_ASIN_02.zip'):
+        os._exit(73)
+    return rename(path, target)
+
+with patch.object(Path, 'rename', stop_before_second_final_name):
+    Pipeline(Sessions(workspace)).start(token, background=False)
+raise AssertionError('output worker did not reach the second package name')
+"""
+
 
 class OrganizeSnapshotRecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -192,6 +214,43 @@ class OrganizeSnapshotRecoveryTests(unittest.TestCase):
             self.assertEqual(archive.read('SYNTH00001.MAIN.png'), self.content)
         self.assertEqual(self.photo.stat().st_ino, identity)
         self.assertEqual(self.sessions.load(self.sid), displayed)
+
+    def test_v30_completed_zip_with_mixed_names_is_discovered_without_original_inputs(self):
+        legacy = LegacyV30(self.sessions)
+        mapping = {'Red': [f'B{index:09d}' for index in range(1, 1002)]}
+        mapping_path = self.base / 'frozen-map.json'
+        durable_json(mapping_path, mapping)
+        plan = legacy.prepare(self.sid, 'package', mapping_override=mapping, mapping_path=mapping_path)
+        process = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', STOP_WHILE_NAMING_LEGACY_ZIPS, str(SCRIPTS),
+             str(self.workspace), plan['preview_id']],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(process.returncode, 73, process.stdout + process.stderr)
+        job = legacy.task_path(plan['job_id'])
+        folder, = (job / 'packages').glob('image-zip-*')
+        first, second = folder / 'ME42_ASIN_01.zip', folder / 'images-002.zip'
+        receipt = load_json(folder / 'report.json')
+        self.assertEqual(receipt['status'], 'passed')
+        self.assertEqual([item['name'] for item in receipt['packages']], ['images-001.zip', 'images-002.zip'])
+        self.assertTrue(first.is_file() and second.is_file())
+        self.photo.rename(self.base / 'moved-original.png')
+        mapping_path.unlink()
+
+        # Ambiguous physical names cannot be guessed even if the copied bytes match.
+        extra = folder / 'ME42_ASIN_02.zip'
+        extra.write_bytes(second.read_bytes())
+        self.assertEqual(self.pipeline.task(plan['job_id'])['status'], 'package-failed')
+        extra.unlink()
+        with ZipFile(second) as archive:
+            self.assertEqual(archive.namelist(), ['B000001001.MAIN.png'])
+            self.assertEqual(archive.read('B000001001.MAIN.png'), self.content)
+        result = self.command('workflow_v34.py', 'retry', '--task', plan['job_id'])
+        self.assertEqual(result['status'], 'packaged', result)
+        self.assertEqual(result['zip_files'], [str(first), str(second)])
+        self.assertTrue(result['ordinary_output_recovered'])
+        self.assertEqual(self.pipeline.task(plan['job_id']), result)
+        self.assertEqual(load_json(folder / 'report.json'), receipt)
 
     def test_open_sorts_decimal_names_and_allows_a_non_decimal_digit_directory(self):
         square = self.photos / '²'

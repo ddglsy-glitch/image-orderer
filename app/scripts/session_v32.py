@@ -41,8 +41,11 @@ class Sessions(BaseSessions):
 
     def update_product(self, state, payload, version):
         product = payload.get('product', state['product'])
-        if product and (product != state['product'] or version != state['catalog_version']):
+        if product and product != state['product']:
             product = catalog_data.resolve_product(self.catalog(version), product)
+        elif product and version != state['catalog_version']:
+            old = self.catalog(state['catalog_version']) if state['catalog_version'] else {}
+            product = catalog_data.product_for_catalog_switch(old, self.catalog(version), product)
         return product
 
     def persist(self, state):

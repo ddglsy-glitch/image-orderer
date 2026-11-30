@@ -4,11 +4,12 @@ from pathlib import Path
 import re
 
 from catalog_data import color_spelling
+from draft_moves import rebind_shared_paths
 from image_zip import load_json, require
 from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
 from session_v3 import DraftUnavailable, now, path_key, read_draft_record
 from session_v33 import Sessions as PreviousSessions
-from task_journal import planned_session
+from task_journal import planned_session, rename_roots_overlap
 
 VERSION = '3.4.9'
 
@@ -78,12 +79,26 @@ class Sessions(PreviousSessions):
         super().verify_recorded_files(state)
 
     def verify(self, state):
+        require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
         if state.get('input_mode') == 'selected-files':
             self.verify_recorded_files(state)
             return
         super().verify(state)
 
-    def load(self, session_id):
+    def require_recovered_sources(self, roots, *, excluding=None):
+        from drops_v34 import recover_pending
+        roots = {Path(root).resolve() for root in roots}
+        super().require_recovered_sources(roots, excluding=excluding)
+        for path in self.session_paths():
+            if not path.with_name('drop-pending.json').exists():
+                continue
+            saved = read_draft_record(path)
+            root = Path(saved['root']).resolve()
+            if rename_roots_overlap(roots, [root]):
+                with self.lock_root(root):
+                    recover_pending(self, read_draft_record(path))
+
+    def load(self, session_id, *, reconcile_paths=True):
         with self.lock:
             state = super().load(session_id)
             with self.lock_root(state['root'], required=False) as owned:
@@ -92,6 +107,12 @@ class Sessions(PreviousSessions):
                 state = super().load(session_id)
                 from drops_v34 import recover_pending
                 drop_warning = recover_pending(self, state, reopen_draft=True)
+                if drop_warning:
+                    state['drop_recovery_warning'] = drop_warning
+                    return state
+                if reconcile_paths and rebind_shared_paths(self, state):
+                    state['revision'] += 1
+                    super().persist(state)
                 names = self._mixed_color_names(state)
                 if names and self._can_normalize(session_id):
                     changed_layout = any(_label(row['color'], names) != row['color'] for row in state['files'])
@@ -100,9 +121,10 @@ class Sessions(PreviousSessions):
                     if changed_layout or state.get('scope') != original_scope:
                         state['revision'] += 1
                     super().persist(state)
-                if drop_warning:
-                    state['drop_recovery_warning'] = drop_warning
                 return state
+
+    def load_for_image(self, session_id):
+        return self.load(session_id, reconcile_paths=False)
 
     def has_unfinished_batch(self, session_id, *, undo_only=False):
         # Keep an unfinished batch's recorded layout usable for recovery.
@@ -181,6 +203,7 @@ class Sessions(PreviousSessions):
             row['color'] = _label(row['color'], names)
 
     def layout_payload(self, state, payload):
+        require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
         require(not self.has_unfinished_batch(state['session_id'], undo_only=True),
                 '本次撤销尚未完成，请先恢复撤销再保存排图')
         self.require_color_editable(state)

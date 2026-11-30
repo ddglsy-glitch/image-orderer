@@ -288,13 +288,24 @@ async function downloadZip(link) {
   nativeLink.href = url.href;
   nativeLink.download = '';
   document.body.append(nativeLink);
-  try { nativeLink.click(); }
+  const bridge = window.chrome?.webview;
+  const report = kind => bridge?.postMessage({kind, request_id:request});
+  try {
+    report('glassbox-zip-requested');
+    nativeLink.click();
+  } catch (error) {
+    report('glassbox-zip-failed');
+    throw error;
+  }
   finally { nativeLink.remove(); }
   const deadline = Date.now() + 180000;
   while (Date.now() < deadline) {
     const result = await api('/api/download-status/' + request);
     if (result.status === 'started') return;
-    if (result.status === 'failed') throw Error(result.error || 'ZIP 无法下载');
+    if (result.status === 'failed') {
+      report('glassbox-zip-failed');
+      throw Error(result.error || 'ZIP 无法下载');
+    }
     await new Promise(resolve => setTimeout(resolve, 500));
   }
   throw Error('等待 ZIP 校验超时，请检查本机服务或从输出目录打开。');
@@ -652,7 +663,7 @@ $('exit-button').onclick = guarded(async () => {
       serviceExitState = 'unconfirmed';
       busy(true, '排图已保存，退出本机服务尚未收到回执。可以关闭窗口或继续等待。');
     }, nativeCloseSaveTimeout);
-    const result = await api('/api/exit', {});
+    const result = await api('/api/exit', {window_id:window.GLASSBOX_WINDOW_ID});
     if (result.status !== 'stopping') throw Error('本机服务没有确认退出。');
     serviceExitState = 'confirmed';
     busy(true, '本机工具已退出，可以关闭窗口。');

@@ -119,8 +119,9 @@ def _order_inputs(root, order, *, selected_files=False, verify_files):
         require(not verify_files or sha256(path) == record["sha256"], f"源文件内容已变化：{relative}")
         files[relative] = {**record, "source": path}
     if verify_files and not selected_files:
-        current = {p.relative_to(root).as_posix() for p in root.rglob("*")
-                   if p.is_file() and p.suffix.lower() in PHOTO_EXT}
+        from source_scan import recursive_files
+
+        current = {p.relative_to(root).as_posix() for p in recursive_files(root, PHOTO_EXT)}
         require(current == set(files), "目录图片清单变化，请重新选目录并确认。新增："
                 + ", ".join(sorted(current - set(files))) + "；缺失：" + ", ".join(sorted(set(files) - current)))
     groups = order.get("groups")
@@ -161,22 +162,52 @@ SIZES = {"XS", "S", "M", "L", "XL", "XXL", "XXXL", "XXXXL", "XXXXXL", "XXS", "2X
          "2XL", "3XL", "4XL", "5XL", "6XL", "ONESIZE", "FREE", "FREESIZE", "OS"}
 
 
-def sku_color(sku, spu):
+COLOR_PREFIXES = {"DK", "LT"}  # Dark and light are color modifiers, not style codes.
+
+
+def _sku_color_parts(sku, spu):
     sku, spu = str(sku).strip(), str(spu).strip()
     if not sku.casefold().startswith(spu.casefold()):
-        return None
+        return None, ()
     remainder = sku[len(spu):]
     if not remainder or remainder[0] not in "-_ #":
-        return None  # ME12 must not match ME123.
+        return None, ()  # ME12 must not match ME123.
     segments = [s.strip() for s in remainder.lstrip("-_ #").split("-") if s.strip()]
     for i in range(len(segments) - 1, -1, -1):
         token = re.sub(r"[ _#]", "", segments[i]).upper()
         if token in SIZES or re.fullmatch(r"(?:X{1,5}[SL]|\d{1,2}X?[SL]|\d{2,3})", token):
             segments = segments[:i]
             break
-    while len(segments) > 1 and re.fullmatch(r"(?:\d+|[A-Z]{1,2}\d*|\d+[A-Z]{1,2})", segments[0].upper()):
+    uncertain = []
+    while len(segments) > 1:
+        prefix = segments[0].upper()
+        if prefix in COLOR_PREFIXES or not re.fullmatch(r"(?:\d+|[A-Z]{1,2}\d*|\d+[A-Z]{1,2})", prefix):
+            break
         segments.pop(0)
-    return "-".join(segments)
+        if prefix.isalpha():
+            uncertain.append(prefix)
+    return "-".join(segments), tuple(uncertain)
+
+
+def sku_color(sku, spu):
+    return _sku_color_parts(sku, spu)[0]
+
+
+def ambiguous_color_variants(sku_products):
+    groups, prefix_colors = {}, {}
+    for sku, product in sku_products:
+        color, prefixes = _sku_color_parts(sku, product)
+        if not color:
+            continue
+        key = color_key(color)
+        variants = groups.setdefault((product, key), {})
+        variants.setdefault(prefixes, set()).add(sku)
+        for prefix in prefixes:
+            prefix_colors.setdefault((product, prefix), set()).add(key)
+    return {sku for (product, _), variants in groups.items() if len(variants) > 1
+            for prefixes, skus in variants.items()
+            if any(len(prefix_colors[(product, prefix)]) == 1 for prefix in prefixes)
+            for sku in skus}
 
 
 @contextmanager
@@ -201,10 +232,20 @@ def xlsx_workbook(path):
         raise InputError(f"无法读取 XLSX 文件「{Path(path).name}」。请确认文件完整，或在 Excel 中重新另存为 .xlsx。") from exc
 
 
+def _mapping_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"临时 JSON 映射中颜色重复：{key}")
+        result[key] = value
+    return result
+
+
 def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None):
     path = Path(path)
     if path.suffix.lower() == ".json":
-        value = load_json(path)
+        with JSON_IO_LOCK:
+            raw = path.read_text(encoding="utf-8-sig")
+        value = json.loads(raw, object_pairs_hook=_mapping_object)
         require(isinstance(value, dict), "ASIN 映射应为颜色到 ASIN 列表的 JSON 对象")
         return value
     require(path.suffix.lower() == ".xlsx", "映射只支持 JSON 或 .xlsx（旧 .xls 请另存为 .xlsx）")
@@ -234,6 +275,8 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
             spellings.update(prefixes)
             matches.append((n, sku, msku, cell(asin_header), prefixes))
         exact_product = exact_product or len(spellings) > 1
+        matches = [row for row in matches if not exact_product or spu in row[-1]]
+        ambiguous = ambiguous_color_variants((sku or msku, spu) for _, sku, msku, _, _ in matches)
         wanted = None if colors is None else {color_key(color) for color in colors}
         output, asin_by_sku, color_labels = {}, {}, {}
 
@@ -241,9 +284,7 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
             spelling = color_spelling(label)
             output.setdefault(color_labels.setdefault(spelling, label), []).append(asin)
 
-        for n, sku, msku, asin, prefixes in matches:
-            if exact_product and spu not in prefixes:
-                continue
+        for n, sku, msku, asin, _ in matches:
             if wanted is not None:
                 labels = dict.fromkeys(sku_color(value, spu) for value in (sku, msku) if value)
                 if not any(label and color_key(label) in wanted for label in labels):
@@ -254,6 +295,7 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
                     continue
             require(not (sku and msku and sku != msku), f"第 {n} 行 SKU 与 MSKU 冲突")
             seller_sku = sku or msku
+            require(seller_sku not in ambiguous, f"第 {n} 行 SKU 的短前缀与颜色有歧义：{seller_sku}，请用明确颜色的 JSON 映射")
             label = sku_color(seller_sku, spu)
             require(label, f"第 {n} 行无法从 SKU 提取颜色")
             require(asin, f"第 {n} 行 ASIN 为空")

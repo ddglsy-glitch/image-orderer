@@ -81,6 +81,7 @@ class SlotExport:
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, '任务正在执行')
             state = self.sessions.load(session_id)
+            require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
             chosen, values, rows, missing = self.selection(state, colors, slots)
             allowed = self.sessions.allowed(state)
             for row in rows:
@@ -157,6 +158,7 @@ class SlotExport:
 
     def validate(self, plan, *, retry=False):
         state = self.sessions.load(plan['session_id'])
+        require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
         if not retry:
             self.sessions.check_product(state)
         self.validate_selection(state, plan, retry=retry)

@@ -10,12 +10,14 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from image_zip import CHILD_ASIN_HEADERS, InputError, color_key, color_spelling, load_json, require, sha256, sku_color, xlsx_workbook
+from image_zip import (CHILD_ASIN_HEADERS, InputError, ambiguous_color_variants, color_key, color_spelling, load_json,
+                       require, sha256, sku_color, xlsx_workbook)
 from rename_files import durable_json
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
-CLEANER_SCHEMA = 5
+CLEANER_SCHEMA = 6
+CHILD_ASIN_SCHEMA = 5
 INCREMENTAL_SCHEMA = 2
 NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
 NO_USABLE_INCREMENTAL_MAPPINGS = "增量报告没有可用的款号颜色映射，请核对问题行或冲突。原有效报告保留"
@@ -35,25 +37,32 @@ def sheet_rows(sheet):
 def text_report_delimiter(stream):
     quoted = quote_pending = False
     field_start = True
+    meaningful = has_tab = False
     for line in stream:
-        if not quoted and not line.replace(",", "").strip():
-            continue
         for char in line:
             if quote_pending:
                 quote_pending = False
                 if char == '"':
+                    meaningful = True  # A doubled quote is literal field content.
                     continue
                 quoted = False
             if quoted:
                 quote_pending = char == '"'
+                meaningful |= not quote_pending and bool(char.strip())
             elif char == "\t":
-                return "\t"
+                has_tab = field_start = True
+            elif char == ",":
+                field_start = True
             else:
                 quoted = field_start and char == '"'
-                field_start = char == ","
+                meaningful |= not quoted and bool(char.strip())
+                field_start = False
         if not quoted:
-            break
-    return ","
+            if meaningful:
+                return "\t" if has_tab else ","
+            field_start = True
+            has_tab = False
+    return "\t" if meaningful and has_tab else ","
 
 
 def numbered_report_rows(source):
@@ -113,12 +122,21 @@ def report_columns(headers, sku_column=None, asin_column=None):
     return sku_column, asin_column
 
 
+def require_child_asin_header(headers, asin_column):
+    require(type(asin_column) is int and 0 <= asin_column < len(headers), "必须选择有效的子 ASIN 列")
+    keys = [header_key(header) for header in headers]
+    selected = keys[asin_column]
+    require("parent" not in selected and "父" not in headers[asin_column],
+            "不能选择父 ASIN 列，请选择子 ASIN")
+    require(selected not in ASIN_HEADERS - CHILD_ASIN_HEADERS or not CHILD_ASIN_HEADERS.intersection(keys),
+            "报告已有明确的子 ASIN 列，请选择子 ASIN 列")
+
+
 def clean_selected_rows(headers, rows, sku_column, asin_column):
     require(type(sku_column) is int and type(asin_column) is int and sku_column != asin_column
             and all(0 <= i < len(headers) for i in (sku_column, asin_column)),
             "SKU 与子 ASIN 必须选择两个不同的有效列")
-    require("parent" not in header_key(headers[asin_column]) and "父" not in headers[asin_column],
-            "不能选择父 ASIN 列，请选择子 ASIN")
+    require_child_asin_header(headers, asin_column)
     selected = ((number, [row[i] if i < len(row) else "" for i in (sku_column, asin_column)]) for number, row in rows)
     return clean_rows(["seller-sku", "asin1"], selected)
 
@@ -172,10 +190,22 @@ def clean_rows(headers, rows):
     conflicts = {s for s, a in sku_asins.items() if len(a) > 1}
     for entry in records:
         if entry["seller_sku"] in conflicts:
-            entry["usable"] = False
-            issues.append({"source_row": entry["source_row"], "seller_sku": entry["seller_sku"],
-                           "asin": entry["asin"], "reasons": ["sku_multiple_asins"]})
+            flag_catalog_row(entry, issues, "sku_multiple_asins")
+    flag_ambiguous_variants(records, issues)
     return records, issues
+
+
+def flag_catalog_row(row, issues, reason):
+    row["usable"] = False
+    issues.append({"source_row": row["source_row"], "seller_sku": row["seller_sku"],
+                   "asin": row["asin"], "reasons": [reason]})
+
+
+def flag_ambiguous_variants(records, issues):
+    ambiguous = ambiguous_color_variants((row["seller_sku"], row["spu"]) for row in records if row["usable"] and row["spu"])
+    for row in records:
+        if row["usable"] and row["seller_sku"] in ambiguous:
+            flag_catalog_row(row, issues, "ambiguous_color_variant")
 
 
 def build_index(records):
@@ -286,7 +316,7 @@ def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_colu
 
 def activate_catalog(source, workspace, source_hash, records, issues, *, incremental, selection=None, return_changes=False):
     for record in records:
-        record.update(source_sha256=source_hash, source_path=str(source))
+        record.update(source_sha256=source_hash, source_path=str(source), source_cleaner_schema=CLEANER_SCHEMA)
     old = {}
     if (workspace / "catalog-current.json").exists():
         old, _ = current_catalog(workspace)
@@ -301,10 +331,20 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
                 incoming_colors[row["spu"]].add(color_key(row["color"]))
         require(replacements, NO_USABLE_INCREMENTAL_MAPPINGS)
         combined = defaultdict(list)
+        previous_source = old["source"]
         for row in old["records"]:
-            combined[row["seller_sku"]].append(row)
+            inherited = dict(row)
+            if inherited.get("source_sha256", previous_source.get("sha256")) == previous_source.get("sha256"):
+                inherited.setdefault("source_sha256", previous_source.get("sha256"))
+                inherited.setdefault("source_path", previous_source.get("path"))
+                inherited.setdefault("source_cleaner_schema", old.get("cleaner_schema", 0))
+                if inherited["source_cleaner_schema"] < CHILD_ASIN_SCHEMA:
+                    inherited.setdefault("source_selection", previous_source.get("selection"))
+                    inherited.setdefault("source_first_sheet", previous_source.get("mode") == "full")
+            combined[row["seller_sku"]].append(inherited)
         combined.update(replacements)
         records = [row for group in combined.values() for row in group]
+        flag_ambiguous_variants(records, issues)
     index = build_index(records)
     require(usable_mapping_count(records, index["products"], selected_colors=incoming_colors),
             NO_USABLE_INCREMENTAL_MAPPINGS if incremental else NO_USABLE_MAPPINGS)
@@ -361,8 +401,80 @@ def resolve_product(catalog, sku):
     return candidates.pop()
 
 
+def product_for_catalog_switch(previous, current, product):
+    if product not in current["products"]:
+        siblings = {name for name in previous.get("products", {}) if name.casefold() == product.casefold()}
+        require(len(siblings) <= 1,
+                f"新报告缺少已确认的精确款号 {product}，旧报告中的大小写同名款不同，请核对商品报告")
+    return resolve_product(current, product)
+
+
+def _verify_legacy_asins(source, digest, selection, records, *, first_sheet=False):
+    require(source and digest and sha256(source) == digest, "找不到可核对的原商品报告或内容已变化")
+    rows, worksheets = report_rows_with_sheets(Path(source), selection.get("sheet") if selection else None)
+    require(first_sheet or selection is not None or len(worksheets) <= 1, "旧报告没有记录具体工作表")
+    rows = iter(rows)
+    headers = report_header(rows)
+    keys = [header_key(header) for header in headers]
+    child = [i for i, key in enumerate(keys) if key in CHILD_ASIN_HEADERS]
+    if selection is not None:
+        asin_column = selection.get("asin_column")
+        require(type(asin_column) is int and 0 <= asin_column < len(headers), "旧报告的子 ASIN 列无效")
+        if len(child) == 1 and keys[asin_column] in ASIN_HEADERS - CHILD_ASIN_HEADERS:
+            asin_columns = child  # Compare the old stored values to the authoritative child column.
+        else:
+            require_child_asin_header(headers, asin_column)
+            asin_columns = [asin_column]
+    else:
+        require(len(child) <= 1, "旧报告的子 ASIN 列无法唯一核对")
+        asin_columns = child or [i for i, key in enumerate(keys) if key in ASIN_HEADERS]
+    require(asin_columns, "找不到旧数据对应的子 ASIN 列")
+    expected = defaultdict(set)
+    for record in records:
+        expected[record["source_row"]].add(record["asin"])
+    for number, cells in rows:
+        if number not in expected:
+            continue
+        actual = {cells[i].strip().upper() for i in asin_columns if i < len(cells) and cells[i].strip()}
+        require(actual == expected.pop(number), "原报告的子 ASIN 与旧映射不同")
+    require(not expected and sha256(source) == digest, "旧报告的子 ASIN 行无法核对")
+
+
+def require_output_catalog(catalog, product, *, colors=None):
+    if "records" not in catalog:
+        return  # An index built from already-checked records has no provenance of its own.
+    all_rows = [row for row in catalog["records"] if row["spu"] == product]
+    wanted = {color_key(color) for color in colors} if colors is not None else None
+    relevant = [row for row in all_rows if wanted is None or color_key(row["color"]) in wanted]
+    rows = [row for row in relevant if row["usable"]]
+    ambiguous = ambiguous_color_variants((row["seller_sku"], product) for row in all_rows)
+    require(not any(row["seller_sku"] in ambiguous for row in relevant)
+            and not any(color_spelling(sku_color(row["seller_sku"], product) or "") != color_spelling(row["color"])
+                        for row in rows),
+            "SKU 的短前缀与颜色有歧义或旧颜色已变化，请重新导入商品报告或使用明确颜色的 JSON 映射")
+
+    active_source = catalog.get("source", {})
+    old_sources = defaultdict(list)
+    for row in rows:
+        origin = row.get("source_sha256", active_source.get("sha256"))
+        own_source = origin == active_source.get("sha256")
+        schema = row.get("source_cleaner_schema", catalog.get("cleaner_schema", 0) if own_source else 0)
+        if schema < CHILD_ASIN_SCHEMA:
+            selection = row.get("source_selection", active_source.get("selection") if own_source else None)
+            columns = (selection.get("sheet"), selection.get("asin_column")) if selection is not None else None
+            first_sheet = row.get("source_first_sheet", own_source and active_source.get("mode") == "full")
+            old_sources[(row.get("source_path", active_source.get("path")), origin, columns, first_sheet)].append(row)
+    for (path, digest, columns, first_sheet), records in old_sources.items():
+        try:
+            selection = dict(zip(("sheet", "asin_column"), columns)) if columns is not None else None
+            _verify_legacy_asins(path, digest, selection, records, first_sheet=first_sheet)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise InputError(f"旧商品报告的子 ASIN 无法核验（{exc}），请重新导入并选择明确的子 ASIN 列") from exc
+
+
 def mapping_for(catalog, sku):
     spu = resolve_product(catalog, sku)
+    require_output_catalog(catalog, spu)
     product = catalog["products"][spu]
     require(not product["blocked"], f"款号映射存在冲突：{product['blocked']}")
     return product["colors"]

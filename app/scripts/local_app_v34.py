@@ -1,10 +1,12 @@
 """Authenticated loopback service for the dedicated Windows drop window."""
 import argparse
+from functools import partial
 import hmac
 import json
 import os
 import secrets
 import threading
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import local_app_v33 as previous
@@ -12,7 +14,7 @@ from catalog_data import color_spelling
 from catalog_v31 import Reports
 from drops_v34 import Drops
 from image_zip import InputError, color_key, require
-from launch_support import SAFE_EXIT_PROTOCOL, source_fingerprint
+from launch_support import SAFE_EXIT_PROTOCOL, desktop_window_directory, source_fingerprint
 from local_app_v3 import ThreadingHTTPServer
 from local_app_v32 import ZipDownloadStatus, native_picker
 from pipeline_v34 import Pipeline
@@ -37,7 +39,7 @@ class LocalServer(previous.LocalServer):
     # The inherited exit route and batch admission share the pipeline guard.
     shutdown_protocol = SAFE_EXIT_PROTOCOL
 
-    def __init__(self, workspace, *, port=0, picker=None, token=None):
+    def __init__(self, workspace, *, port=0, picker=None, token=None, runtime_directory=None):
         self.source_fingerprint = source_fingerprint()
         self.sessions = Sessions(workspace)
         self.pipeline = Pipeline(self.sessions)
@@ -47,6 +49,7 @@ class LocalServer(previous.LocalServer):
         self.pick = picker or native_picker
         self.picker = lambda: self.pick('images')
         self.token = token or secrets.token_hex(32)
+        self.desktop_windows = desktop_window_directory(runtime_directory, self.token) if runtime_directory else None
         self.picker_lock = threading.Lock()
         self.zip_downloads = ZipDownloadStatus()
         ThreadingHTTPServer.__init__(self, ('127.0.0.1', port), Handler)
@@ -123,7 +126,8 @@ class Handler(previous.Handler):
 
 
 def serve(workspace, *, port=0, runtime=None):
-    return previous.serve(workspace, port=port, runtime=runtime, server_type=LocalServer)
+    server = partial(LocalServer, runtime_directory=Path(runtime).parent) if runtime else LocalServer
+    return previous.serve(workspace, port=port, runtime=runtime, server_type=server)
 
 
 if __name__ == '__main__':

@@ -15,6 +15,7 @@ SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).re
 sys.path.insert(0, str(SCRIPTS))
 
 from catalog_v31 import Reports
+from drops_v34 import Drops
 from image_zip import InputError, sha256
 from pipeline_v3 import Pipeline as OriginalPipeline
 from pipeline_v31 import Pipeline as OldPipeline
@@ -64,6 +65,85 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         self.assertEqual(completed['status'], 'organized')
         self.assertTrue((self.photos / 'Red-1.png').is_file())
         self.assertTrue(blue.is_file())
+
+    def test_cli_export_leaves_sibling_writing_file_and_can_use_that_extension(self):
+        session_id = self.sessions.open_root(self.photos)['session_id']
+        target = self.base / 'Draft.json'
+        sibling = target.with_suffix('.writing')
+        sibling.write_bytes(b'user notes')
+
+        self.cli('--workspace', self.workspace, 'export', '--session', session_id, '--output', target)
+        self.assertEqual(sibling.read_bytes(), b'user notes')
+        self.assertEqual(json.loads(target.read_text(encoding='utf8'))['task_id'], session_id)
+
+        self.cli('--workspace', self.workspace, 'export', '--session', session_id, '--output', sibling)
+        self.assertEqual(json.loads(sibling.read_text(encoding='utf8'))['task_id'], session_id)
+        self.assertFalse(list(self.base.glob('.json-*.writing')))
+
+    def test_ordinary_selection_rename_and_undo_preserve_sibling_slots(self):
+        Image.new('RGB', (3, 2), 'blue').save(self.photos / 'Blue 20.png')
+        full = self.sessions.open_root(self.photos)
+        slots = {'Red': 4, 'Blue': 2}
+        full = self.sessions.update(full['session_id'], {'revision': full['revision'], 'layout': [
+            {**row, 'position': slots[row['color']]} for row in full['files']
+        ]})
+
+        drops = Drops(self.sessions)
+        selected = drops.apply(drops.preview([str(self.original)])['preview_id'])['session']
+        plan = self.pipeline.prepare(selected['session_id'], 'organize')
+        task = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'organized', task)
+
+        reopened = Drops(Sessions(self.workspace))
+        resumed = reopened.apply(reopened.preview([str(self.photos)])['preview_id'], 'resume')['session']
+        red = next(row for row in resumed['files'] if row['color'] == 'Red')
+        self.assertEqual(resumed['session_id'], full['session_id'])
+        self.assertEqual(resumed['revision'], full['revision'] + 1)
+        self.assertEqual(Path(red['source_path']), self.photos / 'Red-1.png')
+        self.assertEqual({row['color']: row['position'] for row in resumed['files']}, slots)
+        self.sessions.verify(resumed)
+
+        self.pipeline.undo(task['task_id'])
+        restored = self.sessions.load(full['session_id'])
+        self.assertEqual(restored['revision'], resumed['revision'] + 1)
+        self.assertEqual({row['color']: row['position'] for row in restored['files']}, slots)
+        self.assertIn(str(self.original), [row['source_path'] for row in restored['files']])
+        self.sessions.verify(restored)
+
+    def test_shared_draft_keeps_its_slot_when_another_draft_archives_the_original(self):
+        Image.new('RGB', (3, 2), 'blue').save(self.photos / 'Blue 20.png')
+        saved = self.sessions.open_root(self.photos)
+        working = self.sessions.open_root(self.photos)
+        working = self.sessions.update(working['session_id'], {'revision': working['revision'], 'layout': [
+            {**row, 'position': None} if row['color'] == 'Red' else row for row in working['files']
+        ]})
+        plan = self.pipeline.prepare(working['session_id'], 'organize')
+        task = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'organized', task)
+        rebound = Sessions(self.workspace).load(saved['session_id'])
+        red = next(row for row in rebound['files'] if row['color'] == 'Red')
+        archive = Path(task['archive_roots'][0])
+        self.assertEqual(red['position'], 1)
+        self.assertEqual(Path(red['source_path']), archive / self.original.name)
+        self.assertIn(str(archive), rebound['archive_roots'])
+        self.sessions.verify(rebound)
+
+    def test_shared_draft_does_not_rebind_to_a_byte_identical_replacement(self):
+        saved = self.sessions.open_root(self.photos)
+        working = self.sessions.open_root(self.photos)
+        plan = self.pipeline.prepare(working['session_id'], 'organize')
+        task = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'organized', task)
+        destination = self.photos / 'Red-1.png'
+        held_original = self.base / 'held.png'
+        destination.rename(held_original)
+        destination.write_bytes(held_original.read_bytes())
+
+        retained = Sessions(self.workspace).load(saved['session_id'])
+        self.assertEqual(retained['revision'], saved['revision'])
+        self.assertEqual(retained['files'][0]['source_path'], str(self.original))
+        with self.assertRaisesRegex(InputError, '图片缺失或已改动'):
+            self.sessions.verify(retained)
 
     def test_status_keeps_readable_batches_with_unreadable_recent_entries(self):
         sid = self.sessions.open_root(self.photos)['session_id']

@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from image_zip import require
-from launch_support import OutdatedService, ensure_service, read_runtime, startup_lock
+from launch_support import OutdatedService, desktop_window_directory, ensure_service, read_runtime, startup_lock
 from project_paths import DEFAULT_RUNTIME, DEFAULT_WORKSPACE, PROJECT_ROOT
 
 
@@ -33,8 +33,9 @@ def launch(workspace, runtime_directory, *, open_browser=True, replace_outdated=
             info = active[0]
         if host:
             url = "http://127.0.0.1:{port}/?key={token}".format(**info)
-            subprocess.Popen([str(host), url, str(Path(runtime_directory).resolve() / "webview-profile")],
-                             cwd=host.parent)
+            profile = Path(runtime_directory).resolve() / "webview-profile"
+            windows = desktop_window_directory(runtime_directory, info["token"])
+            subprocess.Popen([str(host), url, str(profile), str(windows)], cwd=host.parent)
         return info
 
 

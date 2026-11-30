@@ -14,7 +14,7 @@ from session_v34 import VERSION
 
 
 COLOR_RETRY_VERSIONS = {'3.3.1', '3.4.0', '3.4.1'}
-OUTPUT_PREVIEW_REVISION = 2
+OUTPUT_PREVIEW_REVISION = 3
 
 
 class CompatibleSlotExport(SlotExport):

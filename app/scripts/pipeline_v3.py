@@ -15,7 +15,7 @@ import catalog_data
 import image_zip
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
 from rename_files import durable_json, valid_name
-from session_v3 import Sessions, check_file, identity, now, path_key, slot
+from session_v3 import Sessions, archive_directory, check_file, identity, now, path_key, slot
 import task_journal
 
 
@@ -266,38 +266,62 @@ class Pipeline:
             return None
         try:
             plan = load_json(job / 'plan-v3.json')
-            require(plan['job_id'] == task['task_id'] and plan['session_id'] == task['session_id']
-                    and plan['root'] == task['root'], '内部 ZIP 与本批不一致')
-            order_digest = sha256(job / 'package-order-v2.json')
+            require(plan['job_id'] == task['task_id'] == job.name and plan['session_id'] == task['session_id']
+                    and plan['root'] == task['root'] and plan['action'] == 'package'
+                    and plan['before']['product'] == task['product'] and str(job) == task['output']
+                    and job.resolve() == job, '内部 ZIP 与本批不一致')
+            order_path = job / 'package-order-v2.json'
+            require(order_path.resolve() == order_path, '内部 ZIP 清单路径越界')
+            order_digest = sha256(order_path)
+            order = load_json(order_path)
+            require(order['product'] == task['product'] and order['catalog_version'] == task['catalog_version'],
+                    '内部 ZIP 的排序清单与本批不一致')
+            root = Path(plan['root'])
+            _, files, groups = image_zip._order_inputs(root, order, verify_files=False)
+            expected = image_zip._assemble_plan(root, files, groups, order, plan['mapping'], 'full', None, 'sequential')
             storage = job / 'packages'
             require(storage.resolve() == storage, '内部 ZIP 路径越界')
         except (OSError, ValueError, KeyError, TypeError):
             return None
         for folder in sorted(storage.glob('image-zip-*')):
             try:
-                report = load_json(folder / 'report.json')
-                require(report['status'] == 'passed' and report['input_sha256']['order'] == order_digest
-                        and report['input_sha256']['mapping'] == plan['mapping_sha256'], '内部 ZIP 回执与本批不一致')
-                common = load_json(folder / 'plan.json')
-                require(common['root'] == task['root'], '内部 ZIP 原图目录不一致')
-                batches = image_zip.split_entries(common['entries'])
-                names = archive_stage.archive_names(task['product'], len(batches))
-                expected = dict(zip(names, batches))
-                packages = report['packages']
-                members = {path.name for path in archive_stage.direct_children(folder)}
-                require(len(packages) == len(names) and members == {*names, 'mapping.json', 'order.json', 'plan.json', 'report.json'},
-                        '内部 ZIP 尚未完整发布')
-                for name, entry in zip(names, packages):
-                    archive_stage.verify_zip(folder / name, expected[name])
-                    require((folder / name).stat().st_size == entry['bytes'] and sha256(folder / name) == entry['sha256'],
-                            '内部 ZIP 与回执摘要不一致')
-                packages = archive_stage.archive_report(folder, expected)
+                packages = self._verify_legacy_ordinary_zip(folder, plan, order, order_digest, expected)
                 return {'status': 'packaged', 'stage': 'done', 'zip_output': str(folder), 'packages': packages,
-                        'zip_files': [str(folder / name) for name in names], 'image_count': report['image_count'],
+                        'zip_files': [str(folder / item['name']) for item in packages], 'image_count': expected['image_count'],
                         'ordinary_output_recovered': True}
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return None
+
+    @staticmethod
+    def _verify_legacy_ordinary_zip(folder, plan, order, order_digest, common):
+        members = {path.name for path in archive_stage.direct_children(folder)}
+        report = load_json(folder / 'report.json')
+        require(report['status'] == 'passed' and report['input_sha256'] == {
+                    'order': order_digest, 'mapping': plan['mapping_sha256'], 'slots': None}
+                and report['image_count'] == common['image_count']
+                and load_json(folder / 'order.json') == order and load_json(folder / 'mapping.json') == plan['mapping']
+                and load_json(folder / 'plan.json') == common, '内部 ZIP 回执与本批不一致')
+        batches = image_zip.split_entries(common['entries'])
+        named = archive_stage.archive_names(order['product'], len(batches))
+        recorded = report['packages']
+        require(batches and len(recorded) == len(batches), '内部 ZIP 回执缺少本批文件')
+        packages = []
+        for index, (final, batch, item) in enumerate(zip(named, batches, recorded), 1):
+            aliases = {final, f'images-{index:03d}.zip'}
+            existing = aliases & members
+            require(len(existing) == 1 and item['name'] in aliases and item['images'] == len(batch),
+                    '内部 ZIP 名称或回执与本批不一致')
+            name = next(iter(existing))
+            archive = folder / name
+            before = archive_stage.file_fingerprint(archive)
+            require(before[2] == item['bytes'] and sha256(archive) == item['sha256'], '内部 ZIP 与回执摘要不一致')
+            archive_stage.verify_zip(archive, batch)
+            require(archive_stage.file_fingerprint(archive) == before, '核验期间 ZIP 文件发生变化')
+            packages.append({'name': name, 'images': item['images'], 'bytes': item['bytes'], 'sha256': item['sha256']})
+        require(members == {'mapping.json', 'order.json', 'plan.json', 'report.json', *(item['name'] for item in packages)},
+                '内部 ZIP 目录不完整或包含其他文件')
+        return packages
 
     def _finish_ordinary_recovery(self, path, task):
         return task
@@ -397,8 +421,9 @@ class Pipeline:
             root = Path(state["root"])
             require(len({tuple(f["file_id"]) for f in state["files"]}) == len(state["files"]), "多张图片指向同一文件，无法安全整理")
             job_id = "v3-" + uuid.uuid4().hex[:24]
-            archive = root.parent / (root.name + "-未选用图片") / job_id
-            require(archive.resolve().parent == (root.parent / (root.name + "-未选用图片")).resolve(), "备用目录不合法")
+            archive_parent = archive_directory(root)
+            archive = archive_parent / job_id
+            require(archive.resolve().parent == archive_parent.resolve(), "备用目录不合法")
             allowed = [str(p) for p in self.sessions.allowed(state)] + [str(archive)]
             desired = {}
             selected = [f for f in state["files"] if f["position"] is not None]

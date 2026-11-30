@@ -10,10 +10,12 @@ import uuid
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path, PurePosixPath
+from tempfile import mkstemp
 
 from image_zip import PHOTO_EXT, JSON_IO_LOCK, InputError, color_key, load_json, require, safe_source, sha256, validate_order, write_json
 from task_journal import ORIGINAL_FILE_JOURNALS, is_batch_task, require_recovered_sources, transaction
 from root_journal import track_rename, transaction as source_transaction
+from source_scan import recursive_files
 
 
 def durable_json(path, value):
@@ -28,9 +30,10 @@ def durable_json(path, value):
 def _durable_json(path, value):
     import json
     with JSON_IO_LOCK:
-        temporary = path.with_suffix(".writing")
+        fd, temporary_name = mkstemp(dir=path.parent, prefix='.json-', suffix='.writing')
+        temporary = Path(temporary_name)
         try:
-            with temporary.open("w", encoding="utf-8") as stream:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(value, stream, ensure_ascii=False, indent=2)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -67,7 +70,7 @@ def inventory(root, manifest):
                 and sha256(path) == row.get("sha256"), f"文件重复或内容变化：{row.get('path')}")
         files[row["path"]] = row
     require(files, "没有源图片")
-    current = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and p.suffix.lower() in PHOTO_EXT}
+    current = {p.relative_to(root).as_posix() for p in recursive_files(root, PHOTO_EXT)}
     require(current == set(files), "源图片目录的清单已变化，请重新读取图片")
     return root, files
 

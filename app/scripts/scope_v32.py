@@ -60,6 +60,7 @@ def mapping_for(catalog, product, scope, colors):
     if scope['mode'] == 'all':
         return catalog_data.mapping_for(catalog, product)
     product = catalog_data.resolve_product(catalog, product)
+    catalog_data.require_output_catalog(catalog, product, colors=colors)
     rows = [r for r in catalog['records'] if r['spu'] == product]
     return mapping_for_colors(rows, product, colors)
 

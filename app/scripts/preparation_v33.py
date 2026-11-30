@@ -18,9 +18,10 @@ from image_zip import InputError, load_json, require, sha256
 from pipeline_v3 import transition, process_alive
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
-from session_v3 import (BASIC_COLORS, available_copy_name, identity, infer_color_match, infer_product, natural, now,
-                        path_key, photo_inventory)
+from session_v3 import (BASIC_COLORS, available_copy_name, generated_component, identity, infer_color_match, infer_product,
+                        natural, now, path_key, photo_inventory)
 from session_v33 import merge_product_candidates, resolve_merge_product
+from source_scan import recursive_files
 
 
 def remove_owned_tree(path, parent, expected_name):
@@ -183,7 +184,8 @@ class Preparation:
         return root
 
     def _scan(self, root, active_session=None):
-        paths = sorted((p for p in root.rglob('*') if p.is_file()), key=lambda p: natural(p.relative_to(root).as_posix()))
+        paths = sorted(recursive_files(root, image_zip.PHOTO_EXT, include_other=True),
+                       key=lambda p: natural(p.relative_to(root).as_posix()))
         photos = [p for p in paths if p.suffix.lower() in image_zip.PHOTO_EXT]
         states = self._states(photos)
         active = next((s for s in states if s['session_id'] == active_session), states[0] if states else None)
@@ -312,7 +314,10 @@ class Preparation:
             rows = [r for _, items, _, _ in scans for r in items]
             require(rows, '源目录没有图片')
             job_id = 'prep-' + uuid.uuid4().hex[:24]
-            final = output / (roots[0].name + '-合并-' + datetime.now().strftime('%Y%m%d-%H%M%S-') + job_id[-6:]) if output else None
+            final = None
+            if output:
+                suffix = '-合并-' + datetime.now().strftime('%Y%m%d-%H%M%S-') + job_id[-6:]
+                final = output / generated_component(roots[0].name, suffix)
             used = set()
             for row in rows:
                 source = Path(row['source'])
@@ -357,7 +362,7 @@ class Preparation:
         actual = set()
         for root in roots:
             require(root.is_dir(), '源目录不存在')
-            actual.update(path_key(p) for p in root.rglob('*') if p.is_file() and p.suffix.lower() in image_zip.PHOTO_EXT)
+            actual.update(path_key(p) for p in recursive_files(root, image_zip.PHOTO_EXT))
         require(actual == set(expected), '源目录图片清单已变化，请重新预览')
         for key, row in expected.items():
             path = Path(row['source'])

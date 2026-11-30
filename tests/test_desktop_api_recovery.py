@@ -1,6 +1,7 @@
 """Synthetic loopback regressions for desktop operations and recovery."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
 import os
@@ -28,7 +29,7 @@ class DesktopApiRecoveryTests(unittest.TestCase):
     def setUp(self):
         base = self.enterContext(TemporaryDirectory(prefix='image-orderer-api-recovery-'))
         self.base = Path(base).resolve()
-        self.server = LocalServer(self.base / 'workspace')
+        self.server = LocalServer(self.base / 'workspace', runtime_directory=self.base / 'runtime')
         worker = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         worker.start()
 
@@ -186,6 +187,51 @@ class DesktopApiRecoveryTests(unittest.TestCase):
                 committing.set()
                 finish_reply.set()
                 finish_shutdown.set()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows native window registration uses file sharing')
+    def test_live_other_window_blocks_service_exit_until_it_can_save_and_leaves(self):
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                           wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        directory = self.server.desktop_windows
+        directory.mkdir(parents=True)
+
+        @contextmanager
+        def open_window(window_id):
+            handle = create(str(directory / (window_id + '.lock')), 0x40000000, 0, None, 1, 0x80, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                yield
+            finally:
+                kernel.CloseHandle(handle)
+
+        a, b = 'a' * 32, 'b' * 32
+        photo = self.photo('Synthetic', 'Red-1.png')
+        draft = self.server.sessions.open_root(photo.parent)
+        payload = {'session_id': draft['session_id'], 'revision': draft['revision'], 'layout': [
+            {'id': draft['files'][0]['id'], 'color': 'Red', 'position': 2},
+        ]}
+        with open_window(a):
+            with open_window(b):
+                status, response = self.request('/api/exit', {'window_id': a})
+                self.assertEqual(status, 400)
+                self.assertIn('可从标题栏关闭当前窗口', response['error'])
+                self.assertFalse(self.server.stopping)
+                status, saved = self.request('/api/save', payload)
+                self.assertEqual(status, 200, saved)
+                self.assertEqual(saved['files'][0]['position'], 2)
+            self.assertTrue((directory / (b + '.lock')).is_file(), 'stale file from closing B without cleanup')
+            status, response = self.request('/api/exit', {})
+            self.assertEqual(status, 400)
+            self.assertIn('其他图序窗口', response['error'])
+            self.assertEqual(self.request('/api/exit', {'window_id': a}), (200, {'status':'stopping'}))
+        self.assertEqual(self.server.sessions.load(draft['session_id'])['files'][0]['position'], 2)
 
     def test_recent_preparation_skips_bad_records_and_keeps_suffix_recovery(self):
         photo = self.photo('Original', 'Red-1.png')

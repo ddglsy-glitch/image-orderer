@@ -9,6 +9,7 @@ import hmac
 import json
 import mimetypes
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -39,6 +40,7 @@ class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
     stopping = False
     active_requests = 0
+    desktop_windows = None
 
     def __init__(self, workspace, *, port=0, picker=None, token=None):
         self.sessions = Sessions(workspace)
@@ -68,6 +70,27 @@ class LocalServer(ThreadingHTTPServer):
         finally:
             with self.pipeline.guard:
                 self.active_requests -= 1
+
+    def other_desktop_window_open(self, current_window):
+        if self.desktop_windows is None:
+            return False
+        try:
+            for path in self.desktop_windows.iterdir():
+                if not re.fullmatch(r"[0-9a-f]{32}\.lock", path.name) or path.stem == current_window:
+                    continue
+                try:
+                    # The native window opens its lifetime file with FileShare.None.
+                    with path.open("rb"):
+                        pass
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise InputError("暂时无法核对其他图序窗口。可从标题栏关闭当前窗口。") from exc
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -194,7 +217,8 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.sessions.lock:
                     parts = url.path.split("/")
                     require(len(parts) == 5, "图片标识无效")
-                    state = self.server.sessions.load(parts[3])
+                    load = getattr(self.server.sessions, "load_for_image", self.server.sessions.load)
+                    state = load(parts[3])
                     row = next((f for f in state["files"] if f["id"] == parts[4]), None)
                     require(row is not None, "图片不属于该任务")
                     from session_v3 import identity
@@ -280,6 +304,8 @@ class Handler(BaseHTTPRequestHandler):
                 busy_message = '任务正在运行，结束后再退出'
                 require(guard.acquire(blocking=False), busy_message)
                 try:
+                    require(not self.server.other_desktop_window_open(data.get("window_id")),
+                            "还有其他图序窗口在使用后台。可从标题栏关闭当前窗口，或关闭其他窗口后再退出后台。")
                     require(not self.server.active_requests and not self.server.sessions.busy and not self.server.pipeline.reviewed_pack_jobs,
                             busy_message)
                     self.send_data({"status": "stopping"})
