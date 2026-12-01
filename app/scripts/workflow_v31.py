@@ -8,7 +8,7 @@ from pathlib import Path
 
 import workflow as legacy
 from catalog_v31 import Reports
-from image_zip import InputError, load_json, require
+from image_zip import InputError, require
 from pipeline_v31 import Pipeline
 from rename_files import export_draft
 from session_v31 import VERSION, Sessions
@@ -28,19 +28,20 @@ def main():
     parser.add_argument("--sku-column", type=int, help="Zero-based column index")
     parser.add_argument("--asin-column", type=int, help="Zero-based child ASIN column index")
     parser.add_argument("--revision", type=int)
-    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--action", choices=["organize", "images", "package"])
     parser.add_argument("--only-organize", action="store_true")
     args = parser.parse_args(argv)
     try:
+        legacy.check_open_and_output_arguments(parser, args)
+        legacy.require_mapping_sheet_option(args, 'report-preview', {'preview', 'run'})
         sessions = Sessions(args.workspace)
         pipeline, reports = Pipeline(sessions), Reports(sessions)
         if args.command == "serve":
             from local_app_v31 import serve
-            serve(args.workspace, port=args.port, runtime=args.runtime)
+            serve(args.workspace, port=args.port or 0, runtime=args.runtime)
             return 0
         if args.command == "open":
-            require(args.root, "open 需要 --root")
             result = sessions.open_root(args.root)
         elif args.command == "settings":
             result = sessions.set_output(args.output_root) if args.output_root else sessions.settings()
@@ -70,10 +71,15 @@ def main():
         elif args.command == "output-package":
             result = pipeline.pack_output(args.preview_id, background=False)
         else:
-            paths = sorted(pipeline.tasks.glob("*/task.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
+            warnings = []
+            recent_tasks = legacy.recent_task_records(
+                pipeline.tasks, lambda task_id, record: pipeline.task(task_id) if task_id.startswith("v3-")
+                else legacy.refresh_legacy_task(pipeline.tasks / task_id / "task.json", record), warnings
+            )
             result = {"catalog": sessions.catalog_public(), "settings": sessions.settings(), "recent_sessions": sessions.recent(),
-                      "recent_tasks": [pipeline.task(p.parent.name) if p.parent.name.startswith("v3-")
-                                       else legacy.refresh_legacy_task(p, load_json(p)) for p in paths]}
+                      "recent_tasks": recent_tasks}
+            if warnings:
+                result["status_warnings"] = warnings
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 2 if result.get("status", "").endswith("failed") else 0
     except (InputError, OSError, ValueError, KeyError, TypeError) as exc:

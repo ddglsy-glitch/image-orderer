@@ -86,6 +86,22 @@ def track_drop(journal, root, preview_id, *, finished=False):
             durable_json(marker, reference)
 
 
+_RETIRED = object()
+
+
+def _read_registered_marker(marker):
+    try:
+        return load_json(marker)
+    except FileNotFoundError:
+        # Confirm the directory entry itself is gone. An existing dangling or
+        # unreadable entry still protects its transaction.
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return _RETIRED
+        raise
+
+
 def require_no_registered_drops(workspace, roots, *, allow_own=False):
     directory = state_directory() / 'pending-drops-v1'
     if not directory.is_dir():
@@ -94,7 +110,9 @@ def require_no_registered_drops(workspace, roots, *, allow_own=False):
     with registry_transaction(directory / 'index'):
         for marker in directory.glob('*.drop-pending'):
             try:
-                reference = load_json(marker)
+                reference = _read_registered_marker(marker)
+                if reference is _RETIRED:
+                    continue
                 root = Path(reference['root'])
                 require(root.is_absolute(), '补图登记中没有有效源目录')
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -157,7 +175,9 @@ def require_no_registered_renames(workspace, roots, *, excluding=None):
     with registry_transaction(directory / 'index'):
         for marker in directory.glob('*.rename-pending'):
             try:
-                reference = load_json(marker)
+                reference = _read_registered_marker(marker)
+                if reference is _RETIRED:
+                    continue
                 marker_roots = [Path(root) for root in reference['roots']]
                 require(marker_roots and all(root.is_absolute() for root in marker_roots), '登记中没有有效源目录')
             except (OSError, ValueError, KeyError, TypeError) as exc:

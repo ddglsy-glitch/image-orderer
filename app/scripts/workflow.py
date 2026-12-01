@@ -69,20 +69,22 @@ def legacy_package_product(workspace, order, requested, catalog=None):
 
 def require_executable_order(workspace, path, order):
     require(isinstance(order, dict), '清单必须是一个 JSON 对象')
-    message = '这是批次整理后的记录快照，不能执行。请从草稿重新预览并导出确认清单'
+    message = '这是批次内部的记录快照，不能执行。请从草稿重新预览并导出确认清单'
     require('batch_snapshot' not in order, message)
     if 'operation' in order or 'action' in order or order.get('kind') != 'confirmed':
         return
-    require(not path or Path(path).name.casefold() != 'order-after-organize-v3.json', message)
+    names = ('input-order-v3.json', 'order-after-organize-v3.json')
+    require(not path or Path(path).name.casefold() not in names, message)
     if not order.get('task_id') or not order.get('exported_at'):
         return
     # Before snapshots had a marker, a copied snapshot was identical to the saved batch record.
-    for snapshot in (Path(workspace) / 'tasks').glob('v3-*/order-after-organize-v3.json'):
-        try:
-            saved = load_json(snapshot)
-        except (OSError, ValueError):
-            continue
-        require(saved != order, message)
+    for name in names:
+        for snapshot in (Path(workspace) / 'tasks').glob(f'v3-*/{name}'):
+            try:
+                saved = load_json(snapshot)
+            except (OSError, ValueError):
+                continue
+            require(saved != order, message)
 
 
 def retained_draft_mapping(sessions, state, mapping, requested, *, sheet=None, colors=None):
@@ -201,6 +203,21 @@ def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
                                 **options)
 
 
+def undo_target(workspace, task, record):
+    require((task is None) != (record is None) and (task or record), "undo 需要 --task 或 --record，二选一")
+    if task is not None:
+        return task, None
+    path = Path(record).resolve()
+    data = load_json(path)
+    require(isinstance(data, dict) and type(data.get("format_version")) is int, "不是受支持的改名记录")
+    if data.get("format") == "glassbox-organize-record" and data.get("format_version") == 3:
+        job_id = path.parent.name
+        require(path == workspace / "tasks" / job_id / "organize-record.json", "改名记录不属于当前工作区的整理批次")
+        return job_id, None
+    require(data.get("format") == "glassbox-rename-record" and data["format_version"] == 1, "不是受支持的改名记录")
+    return None, path
+
+
 def undo_rename_record(path):
     path = Path(path).resolve()
     result = rename_files.undo(path)
@@ -236,6 +253,26 @@ def refresh_legacy_package_task(path, task):
                        order=str(path.with_name('input-order.json')), rename_record=order.get('rename_record'))
         updated.pop('error', None)
         return compare_and_write(path, task, updated, rename_files.durable_json)[1]
+
+
+def recent_task_records(directory, refresh, warnings):
+    candidates = []
+    for path in directory.glob("*/task.json"):
+        try:
+            candidates.append((path.stat().st_mtime, path))
+        except OSError as exc:
+            warnings.append({"task_id": path.parent.name, "error": "无法读取批次记录：" + str(exc)})
+    records = []
+    for _, path in sorted(candidates, reverse=True)[:20]:
+        task_id = path.parent.name
+        try:
+            record = load_json(path)
+            require(isinstance(record, dict) and record.get("task_id") == task_id
+                    and isinstance(record.get("status"), str), "任务日志与本批不符")
+            records.append(refresh(task_id, record))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            warnings.append({"task_id": task_id, "error": "无法读取批次记录：" + str(exc)})
+    return records
 
 
 def refresh_legacy_task(path, task):
@@ -298,6 +335,15 @@ def require_frozen_preview_arguments(parser, args):
     require(not extras, "按预览编号执行不能同时指定 " + "、".join(extras))
 
 
+def check_open_and_output_arguments(parser, args):
+    if args.command == 'open':
+        require(args.root, 'open 需要 --root')
+        require(args.sku is None, 'open 不支持 --sku。请打开目录后使用最新版 confirm-product 确认本任务的款号')
+    elif args.command == 'output-package':
+        require_frozen_preview_arguments(parser, args)
+        require(args.preview_id, 'output-package 需要 --preview-id 指定已确认的成品预览')
+
+
 def start_retained_preview(parser, args, pipeline, versions):
     require_frozen_preview_arguments(parser, args)
     plan = pipeline.preview(args.preview_id)
@@ -305,6 +351,12 @@ def start_retained_preview(parser, args, pipeline, versions):
     require(plan.get("tool_version") in versions, "预览版本与当前命令不匹配，请使用对应版本或重新预览")
     require(plan.get("operation") in {"organize", "rename-only"}, "预览操作类型不匹配")
     return pipeline.start(args.preview_id, background=False)
+
+
+def require_mapping_sheet_option(args, report_command, mapping_commands):
+    if args.sheet is not None and args.command != report_command:
+        require(args.command in mapping_commands and args.sheet and args.mapping
+                and Path(args.mapping).suffix.lower() == '.xlsx', '--sheet 仅用于报告或指定临时 XLSX 映射的工作表')
 
 
 def main(argv=None):
@@ -332,8 +384,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     workspace = Path(args.workspace).resolve()
     try:
-        require(args.command == "catalog" or all(value is None for value in (args.sheet, args.sku_column, args.asin_column)),
+        require(args.record is None or args.command == "undo", "--record 仅用于 undo")
+        require(args.command == "catalog" or all(value is None for value in (args.sku_column, args.asin_column)),
                 "这些报告字段选项仅用于 catalog --incremental")
+        require_mapping_sheet_option(args, 'catalog', {'package', 'preview', 'run'})
         if args.command == "serve":
             from local_app_v3 import serve
             serve(workspace, port=args.port, runtime=args.runtime)
@@ -381,21 +435,34 @@ def main(argv=None):
             catalog_data.publish_page(template, output, data, workspace=workspace)
             result = {"status": "passed", "page": str(output.resolve()), "catalog_version": data["version"], "sha256": sha256(output)}
         elif args.command == "undo":
-            if args.task or args.record and load_json(args.record).get("format_version") == 3:
+            job_id, record = undo_target(workspace, args.task, args.record)
+            if job_id:
                 from session_v3 import Sessions
                 from pipeline_v3 import Pipeline
-                job_id = args.task or Path(args.record).parent.name
                 state = Pipeline(Sessions(workspace)).undo(job_id)
                 print(json.dumps({"status": "undone", "session_id": state["session_id"], "root": state["root"]}, ensure_ascii=False, indent=2))
                 return 0
-            require(args.record, "undo 需要 --record 本次改名记录路径")
-            result = undo_rename_record(args.record)
+            result = undo_rename_record(record)
         elif args.command == "status":
-            tasks = sorted((workspace / "tasks").glob("*/task.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
-            current = load_json(workspace / "catalog-current.json") if (workspace / "catalog-current.json").exists() else None
+            from pipeline_v3 import Pipeline
             from session_v3 import Sessions
-            result = {"catalog": current, "recent_tasks": [refresh_legacy_task(p, load_json(p)) for p in tasks],
-                      "recent_sessions": Sessions(workspace).recent()}
+
+            sessions = Sessions(workspace)
+            pipeline = Pipeline(sessions)
+            current = load_json(workspace / "catalog-current.json") if (workspace / "catalog-current.json").exists() else None
+
+            def refresh(job_id, task):
+                if not job_id.startswith("v3-"):
+                    return refresh_legacy_task(pipeline.tasks / job_id / "task.json", task)
+                if task.get("version") == "3.0.0" and task.get("operation") != "export-only":
+                    return pipeline.task(job_id)
+                return task
+
+            warnings = []
+            recent_tasks = recent_task_records(pipeline.tasks, refresh, warnings)
+            result = {"catalog": current, "recent_tasks": recent_tasks, "recent_sessions": sessions.recent()}
+            if warnings:
+                result["status_warnings"] = warnings
         else:
             require(args.root and args.order, "需要 --root 原图目录和 --order 已确认清单")
             order, order_sha256 = image_zip.read_verified_input(args.order, load_json)
@@ -419,31 +486,29 @@ def main(argv=None):
                             rename_files.durable_json(job / "task.json", task)
             else:
                 require(order.get("operation") != "rename-only", "高级改名清单不能直接作为图片位置排序单，请先标记图片位置")
+                colors = [group['label'] for group in order.get('groups', [])
+                          if isinstance(group, dict) and group.get('order')]
                 if args.mapping:
                     product = legacy_package_product(workspace, order, args.sku)
-                    colors = [group['label'] for group in order.get('groups', [])
-                              if isinstance(group, dict) and group.get('order')]
                     mapping_path = Path(args.mapping)
-                    exact_product = False
+                    exact_product = bool((order.get('product') or '').strip() or order.get('catalog_version'))
                     known_products = ()
                     if product and mapping_path.suffix.lower() == '.xlsx':
                         catalog, _, _ = pinned_catalog(workspace, order, optional=True)
-                        if catalog is None:
-                            exact_product = bool(order.get('catalog_version'))
-                        else:
+                        if catalog is not None:
                             known_products = catalog['products']
-                            variants = [name for name in known_products if name.casefold() == product.casefold()]
-                            if len(variants) > 1:
-                                require(product in variants, '该款号有多个大小写写法，请明确确认清单中的款号')
-                                exact_product = True
+                            if not (order.get('product') or '').strip():
+                                product = catalog_data.workbook_product_selector(catalog, product)
+                            if order.get('catalog_version'):
+                                exact_product = False
                     mapping, mapping_sha256 = image_zip.read_verified_input(
-                        mapping_path, image_zip.read_mapping, product, colors=colors, exact_product=exact_product,
+                        mapping_path, image_zip.read_mapping, product, sheet=args.sheet, colors=colors, exact_product=exact_product,
                         known_products=known_products)
                 else:
                     data, mapping_path, mapping_sha256 = pinned_catalog(workspace, order)
                     product = legacy_package_product(workspace, order, args.sku, data)
                     require(product, "需要明确款号 --sku 或在网页输入款号后导出的清单")
-                    mapping = catalog_data.mapping_for(data, product)
+                    mapping = catalog_data.mapping_for(data, product, colors=colors)
                     if not order.get("catalog_version"):
                         order["catalog_version"] = data["version"]
                 if product:
@@ -456,14 +521,18 @@ def main(argv=None):
                 with worker_claim(journal, 'legacy-package') as claimed:
                     require(claimed, '本批正在打包')
                     rename_files.durable_json(job / "input-order.json", order)
-                    task['package_confirmation'] = image_zip.legacy_package_confirmation(order, plan, digests)
+                    if args.sheet is not None:
+                        task['mapping_sheet'] = args.sheet
+                    task['package_confirmation'] = image_zip.legacy_package_confirmation(order, plan, digests,
+                                                                                         mapping_sheet=args.sheet)
                     with task_transaction(journal):
                         rename_files.durable_json(journal, task)
                     try:
                         with source_transaction(args.root):
                             output, report = image_zip.build(
                                 args.root, order, mapping, job / "packages", mode=args.mode, slots=slots,
-                                order_path=args.order, mapping_path=mapping_path, slots_path=args.slots, input_hashes=digests)
+                                order_path=args.order, mapping_path=mapping_path, slots_path=args.slots,
+                                input_hashes=digests, legacy_workspace=workspace, mapping_sheet=args.sheet)
                         task.update(status="packaged", zip_output=str(output), packages=report["packages"],
                                     order=str(job / "input-order.json"), rename_record=order.get("rename_record"))
                         result = task

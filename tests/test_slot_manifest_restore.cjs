@@ -43,7 +43,7 @@ function slotFixture(action, {sharedRoot = 'C:/shared-default', pickedRoot = nul
       view.S.output_root = sharedRoot = pickedRoot;
       return true;
     },
-    async installSession(state) { view.S.session = state; },
+    async installSession(state) { view.S.session = state; return true; },
     async submitBatch(request, onAccepted) { const result = await request(); onAccepted(); return result; },
     async apiJson(route, body) {
       jsonCalls.push({route, body});
@@ -55,12 +55,14 @@ function slotFixture(action, {sharedRoot = 'C:/shared-default', pickedRoot = nul
       if (route === '/api/slot-preview') return {...plan, delivery_root:sharedRoot + '/DEMO'};
       if (route === '/api/slot-from-order') return plan;
       if (route === '/api/session/imported') return {session_id:'imported'};
+      if (route === '/api/session/different') return {session_id:'different'};
       if (route === '/api/import') return {session_id:'different'};
       if (route === '/api/run') return {session_id:'imported'};
       assert.fail('unexpected request ' + route);
     },
   };
-  vm.runInContext(baseImport + source, vm.createContext(view));
+  const outputGuard = baseSource.slice(baseSource.indexOf('function requireOutputProduct('), baseSource.indexOf('function notice('));
+  vm.runInContext(outputGuard + baseImport + source, vm.createContext(view));
   const order = {format_version:5, kind:'confirmed', task_id:'imported'};
   const input = {value: 'selection.json', files: [{text: async () => JSON.stringify(order)}]};
   return {
@@ -80,6 +82,8 @@ test('a new slot preview uses the shared output directory updated since the page
   await h.preview();
   assert.deepEqual(h.calls.map(({route}) => route), ['/api/settings','/api/slot-preview']);
   assert.equal(h.calls[1].body.output_root, undefined);
+  assert.equal(h.calls[1].body.session_id, 'different');
+  assert.equal(h.calls[1].body.revision, 4);
   assert.equal(h.view.S.output_root, 'C:/shared-default');
   assert.equal(h.$('slot-preview-path').textContent, '输出：C:/shared-default/DEMO');
 });
@@ -94,6 +98,25 @@ test('a new slot preview opens the output picker when the shared default is empt
   await canceled.preview();
   assert.deepEqual(canceled.calls.map(({route}) => route), ['/api/settings','chooseOutput']);
   assert.equal(canceled.$('slot-preview-dialog').open, false);
+});
+
+test('a slot preview uses the local saved revision and ignores a reply for a replaced draft', async () => {
+  const h = slotFixture('images');
+  const api = h.view.api;
+  let reply;
+  h.view.api = async (route, body) => {
+    if (route !== '/api/slot-preview') return api(route, body);
+    assert.equal(body.session_id, 'different');
+    assert.equal(body.revision, 5);
+    return new Promise(resolve => { reply = resolve; });
+  };
+  h.view.flush = async () => { h.view.S.session.revision = 5; };
+  const pending = h.preview();
+  await new Promise(resolve => setImmediate(resolve));
+  h.view.S.session = {session_id:'new-draft', revision:0};
+  reply({session_id:'different', preview_id:'old-preview'});
+  await pending;
+  assert.equal(h.$('slot-preview-dialog').open, false);
 });
 
 for (const action of ['images','package']) {
@@ -163,7 +186,7 @@ test('draft restore uses the revision returned by its own pending save', async (
   h.input.files = [{text: async () => '{"format_version":4,"revision":1}'}];
   h.view.flush = async () => { h.view.S.session.revision = 5; };
   await h.restore();
-  assert.deepEqual(h.calls.map(({route}) => route), ['/api/import']);
+  assert.deepEqual(h.calls.map(({route}) => route), ['/api/import','/api/session/different']);
   assert.equal(h.calls[0].body.revision, 5);
   assert.equal(h.calls[0].body.order.revision, 1);
 });
@@ -187,4 +210,26 @@ test('closing a restored preview cancels it without offering a rebuilt plan', as
   await h.$('slot-execute').onclick();
   assert.deepEqual(h.calls.map(item => item.route), ['/api/slot-from-order','/api/session/imported']);
   assert.equal(h.$('slot-dialog').open, false);
+});
+
+test('slot images, ZIP, reimported confirmation, and manifest export honor the visible product', async () => {
+  for (const action of ['images','package']) {
+    const h = slotFixture(action);
+    h.view.S.session.product = 'SAVED';
+    h.$('sku-input').value = 'CANDIDATE';
+    await assert.rejects(h.preview(), /确认款号/);
+    assert.deepEqual(h.calls, []);
+    await h.restore();
+    h.view.S.session.product = 'SAVED';
+    h.$('sku-input').value = 'CANDIDATE';
+    await assert.rejects(h.$('slot-execute').onclick(), /确认款号/);
+    await assert.rejects(h.$('slot-export-order').onclick(), /确认款号/);
+    assert.equal(h.calls.some(call=>call.route==='/api/run'),false);
+    h.$('sku-input').value = 'SAVED';
+    h.view.S.catalog = {reportError:'synthetic missing report'};
+    await assert.rejects(h.$('slot-execute').onclick(),/missing report/);
+    h.view.S.catalog = {products:{SAVED:{}}};
+    await h.$('slot-execute').onclick();
+    assert.equal(h.calls.at(-1).route,'/api/run');
+  }
 });

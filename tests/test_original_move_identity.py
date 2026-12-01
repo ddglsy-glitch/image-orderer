@@ -1,0 +1,186 @@
+"""Synthetic concurrent edits at approved original-file move boundaries."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+sys.path.insert(0, str(SCRIPTS))
+
+import picture_move
+from image_zip import InputError, load_json, sha256
+from pipeline_v34 import Pipeline
+from rename_files import apply_plan, undo
+from session_v3 import identity
+from session_v34 import Sessions
+
+
+class OriginalMoveIdentityTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(prefix='image-orderer-move-identity-')
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        patcher = patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.home / 'coordination'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.sessions = Sessions(self.home / 'workspace')
+        self.pipeline = Pipeline(self.sessions)
+
+    def photos(self, name):
+        root = self.home / name
+        root.mkdir()
+        red, blue = root / 'Red (1).png', root / 'Blue (1).png'
+        Image.new('RGB', (3, 4), 'red').save(red)
+        Image.new('RGB', (3, 4), 'blue').save(blue)
+        return root, (red, blue)
+
+    def external_edit(self, statement, *paths):
+        command = ['from pathlib import Path', 'from shutil import copyfile', 'import sys',
+                   'source, target = map(Path, sys.argv[1:])', statement]
+        return subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', '\n'.join(command), *map(str, paths)],
+                              capture_output=True, text=True, encoding='utf-8', timeout=15)
+
+    def displace(self, source, held):
+        expected = identity(source)
+        result = self.external_edit('source.rename(target); copyfile(target, source)', source, held)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(identity(source), expected)
+        self.assertEqual(identity(held), expected)
+        self.assertEqual(sha256(source), sha256(held))
+        return identity(source)
+
+    def test_ordinary_stage_and_final_move_reject_a_different_file_and_recover_known_originals(self):
+        for boundary in ('source', 'staged', 'known-name'):
+            with self.subTest(boundary=boundary):
+                root, photos = self.photos(boundary)
+                originals = {path: identity(path) for path in photos}
+                state = self.sessions.open_root(root)
+                plan = self.pipeline.prepare(state['session_id'], 'organize')
+                first, second = plan['entries']
+                allowed_source = Path(second['old'])
+                known_name = boundary == 'known-name'
+                held = Path(second['new']) if known_name else self.home / (boundary + '-held.png')
+                displaced = []
+
+                def replace_before_move(source, destination, entry):
+                    staged = source.name.startswith('.__glassbox_v3_')
+                    if entry['id'] == second['id'] and not displaced and staged == (boundary == 'staged'):
+                        self.assertFalse(Path(first['old']).exists())
+                        displaced.append((source, self.displace(source, held)))
+                    return picture_move.move_picture_verified(source, destination, entry)
+
+                with patch('pipeline_v3.move_picture_verified', side_effect=replace_before_move):
+                    failed = self.pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(failed['status'], 'organize-failed', failed)
+                self.assertEqual(failed['recovery_status'], 'needs-recovery')
+                self.assertIn('图片缺失或已改动', failed['error'])
+                replacement, foreign_id = displaced[0]
+                self.assertEqual(identity(replacement), foreign_id)
+                self.assertEqual(identity(Path(first['old'])), originals[Path(first['old'])])
+                self.assertFalse(Path(first['new']).exists())
+                self.assertEqual(Path(second['new']).exists(), known_name)
+
+                preserved = replacement.rename(self.home / (boundary + '-preserved.png'))
+                if not known_name:
+                    held.rename(replacement)
+                self.pipeline.undo(plan['job_id'])
+                self.assertEqual({path: identity(path) for path in photos}, originals)
+                self.assertEqual(identity(allowed_source), originals[allowed_source])
+                self.assertEqual(identity(preserved), foreign_id)
+                self.assertFalse(list(root.glob('.__glassbox_v3_*')))
+
+    def test_legacy_undo_retains_a_replaced_second_source_and_can_resume(self):
+        root, photos = self.photos('legacy')
+        originals = {path: identity(path) for path in photos}
+        targets = ['chosen-red.png', 'chosen-blue.png']
+        manifest = {
+            'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+            'operation': 'rename-only', 'folder_name': root.name,
+            'files': [{'path': p.name, 'size': p.stat().st_size, 'sha256': sha256(p)} for p in photos],
+            'renames': [{'source': p.name, 'target': target} for p, target in zip(photos, targets)],
+        }
+        log, _ = apply_plan(root, manifest, self.home / 'legacy-history')
+        replacement = root / targets[1]
+        held = self.home / 'legacy-held.png'
+        displaced = []
+
+        def replace_before_move(source, destination, entry):
+            if source == replacement and not displaced:
+                displaced.append(self.displace(source, held))
+            return picture_move.move_picture_verified(source, destination, entry)
+
+        with patch('rename_files.move_picture_verified', side_effect=replace_before_move):
+            with self.assertRaisesRegex(InputError, '图片缺失或已改动'):
+                undo(log)
+        self.assertEqual(load_json(log)['status'], 'needs-recovery')
+        self.assertEqual(identity(replacement), displaced[0])
+        temporary = root / load_json(log)['entries'][0]['temporary']
+        self.assertEqual(identity(temporary), originals[photos[0]])
+
+        with self.assertRaisesRegex(InputError, '找不到唯一且未改动'):
+            undo(log)
+        self.assertEqual(identity(photos[0]), originals[photos[0]])
+        self.assertFalse(temporary.exists())
+        self.assertEqual(identity(replacement), displaced[0])
+        parked = replacement.rename(self.home / 'legacy-preserved.png')
+        held.rename(replacement)
+        self.assertEqual(undo(log)['status'], 'undone')
+        self.assertEqual({path: identity(path) for path in photos}, originals)
+        self.assertEqual(identity(parked), displaced[0])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows handle-bound move')
+    def test_windows_handle_prevents_source_replacement_and_refuses_a_new_destination_occupant(self):
+        for create_destination in (False, True):
+            with self.subTest(create_destination=create_destination):
+                root, (source, _) = self.photos('attached' if create_destination else 'locked')
+                expected = {'file_id': identity(source), 'size': source.stat().st_size, 'sha256': sha256(source)}
+                destination = root / '核验-😀.png'
+                held = self.home / 'locked-preflight.png'
+                check = picture_move._require_verified
+                attempts = []
+
+                def compete_after_verification(stream, path, entry):
+                    result = check(stream, path, entry)
+                    blocked = self.external_edit(
+                        "try:\n    source.rename(target)\nexcept PermissionError as exc:\n    sys.exit(exc.winerror)",
+                        source, held,
+                    )
+                    attempts.append(blocked.returncode)
+                    self.assertEqual(blocked.returncode, 32, blocked.stdout + blocked.stderr)
+                    if create_destination:
+                        posted = self.external_edit("target.write_bytes(b'independent output')", source, destination)
+                        self.assertEqual(posted.returncode, 0, posted.stdout + posted.stderr)
+                    return result
+
+                with patch('picture_move._require_verified', side_effect=compete_after_verification):
+                    if create_destination:
+                        with self.assertRaises(FileExistsError):
+                            picture_move.move_picture_verified(source, destination, expected)
+                        self.assertEqual(identity(source), expected['file_id'])
+                        self.assertEqual(destination.read_bytes(), b'independent output')
+                    else:
+                        picture_move.move_picture_verified(source, destination, expected)
+                        self.assertFalse(source.exists())
+                        self.assertEqual(identity(destination), expected['file_id'])
+                self.assertEqual(attempts, [32])
+                self.assertFalse(held.exists())
+
+    def test_move_rechecks_hash_even_when_identity_and_size_still_match(self):
+        root, (source, _) = self.photos('changed bytes')
+        expected = {'file_id': identity(source), 'size': source.stat().st_size, 'sha256': sha256(source)}
+        contents = source.read_bytes()
+        changed = contents[:-1] + bytes([contents[-1] ^ 1])
+        source.write_bytes(changed)
+        self.assertEqual(identity(source), expected['file_id'])
+        destination = root / 'approved.png'
+        with self.assertRaisesRegex(InputError, '图片缺失或已改动'):
+            picture_move.move_picture_verified(source, destination, expected)
+        self.assertEqual(source.read_bytes(), changed)
+        self.assertFalse(destination.exists())

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from http.cookiejar import CookieJar
 from io import BytesIO
 import json
 import os
@@ -15,7 +16,9 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-from urllib.parse import unquote
+from urllib.error import HTTPError
+from urllib.parse import unquote, urlencode
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 from zipfile import ZipFile
 
 from PIL import Image
@@ -69,6 +72,114 @@ class DesktopApiRecoveryTests(unittest.TestCase):
         Image.new('RGB', (2, 2), color).save(photo)
         return photo
 
+    def test_missing_catalog_keeps_old_case_variants_readable_and_allows_undo(self):
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'locks')))
+        report = self.base / 'products.csv'
+        report.write_text('Seller SKU,Child ASIN\nME42-Red-S,B000000091\n', encoding='utf8')
+        reports = self.server.reports
+        reports.apply(reports.preview(report)['preview_id'])
+        first = self.photo('ME42', 'Red (1).png')
+        second = self.photo('ME42', 'Red (2).png')
+        original = {photo.name: (photo.stat().st_ino, photo.read_bytes()) for photo in (first, second)}
+        sessions = self.server.sessions
+        state = sessions.open_root(first.parent)
+        sid = state['session_id']
+        plan = self.server.pipeline.prepare(sid, 'organize')
+        job = self.server.pipeline.start(plan['preview_id'], background=False)
+        legacy = sessions.load(sid)
+        legacy['files'][1]['color'] = 'RED'
+        legacy.pop('product_proof', None)
+        durable_json(sessions.file(sid), legacy)
+        snapshot = sessions.workspace / 'catalogs' / state['catalog_version'] / 'catalog.json'
+        moved = snapshot.rename(self.base / 'temporarily-unavailable.json')
+        before = sessions.file(sid).read_bytes()
+
+        status, opened = self.request('/api/session/' + sid)
+        self.assertEqual(status, 200, opened)
+        self.assertEqual([row['color'] for row in opened['files']], [row['color'] for row in legacy['files']])
+        self.assertIn('商品数据', opened['product_warning'])
+        self.assertEqual(sessions.file(sid).read_bytes(), before)
+        status, undo = self.request('/api/undo', {'job_id': job['task_id']})
+        self.assertEqual(status, 200, undo)
+        self.assertEqual({p.name: (p.stat().st_ino, p.read_bytes()) for p in first.parent.iterdir()}, original)
+        moved.rename(snapshot)
+        self.assertEqual({row['color'] for row in sessions.load(sid)['files']}, {'Red'})
+
+    def test_one_cookie_jar_can_read_images_from_two_local_service_ports(self):
+        from local_app_v3 import LocalServer as LegacyServer
+
+        old_photo = self.photo('old-session', 'Red.png')
+        current_photo = self.photo('current-session', 'Blue.png', color='blue')
+        with LegacyServer(self.base / 'old-workspace') as old:
+            worker = threading.Thread(target=old.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            worker.start()
+            try:
+                opener = build_opener(HTTPCookieProcessor(CookieJar()))
+                images = []
+                for server, photo in ((old, old_photo), (self.server, current_photo)):
+                    state = server.sessions.open_root(photo.parent)
+                    path = f"/api/image/{state['session_id']}/{state['files'][0]['id']}"
+                    images.append((server.origin + path, photo.read_bytes()))
+                    with opener.open(server.origin + '/?' + urlencode({'key': server.token}), timeout=5) as response:
+                        self.assertEqual(response.status, 200)
+                        response.read()
+                for url, expected in images:
+                    with opener.open(url, timeout=5) as response:
+                        self.assertEqual(response.read(), expected)
+                request = Request(old.origin + '/api/save', data=b'{}', headers={'Content-Type': 'application/json'})
+                with self.assertRaises(HTTPError) as rejected:
+                    opener.open(request, timeout=5)
+                self.assertIn('本机会话已失效', json.loads(rejected.exception.read())['error'])
+            finally:
+                old.shutdown()
+                worker.join(timeout=5)
+
+    def test_scoped_layout_can_save_and_restore_its_last_photo_in_a_color(self):
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'scope-locks')))
+        photos = [self.photo('color-move', color + '-1.png', color.lower()) for color in ('Red', 'Blue', 'Green')]
+        state = self.server.sessions.open_root(photos[0].parent)
+        sid = state['session_id']
+        endpoint = f'/api/session/{sid}'
+        layout = [{key: row[key] for key in ('id', 'color', 'position')} for row in state['files']]
+        scoped = {'mode': 'colors', 'colors': ['Red', 'Blue']}
+        whole = {'mode': 'all', 'colors': []}
+        moved = [dict(row, color='Blue', position=2) if row['color'] == 'Red' else row for row in layout]
+
+        def save(current, next_layout, scope, expected=200):
+            status, result = self.request('/api/save', {'session_id': sid, 'revision': current['revision'],
+                                          'layout': next_layout, 'scope': scope, 'extra_colors': []})
+            self.assertEqual(status, expected, result)
+            return result
+
+        initial = save(state, layout, scoped)
+        last_red_moved = save(initial, moved, scoped)
+        self.assertEqual(last_red_moved['scope'], scoped)
+        self.assertEqual(last_red_moved['extra_colors'], ['Red'])
+        status, reopened = self.request(endpoint)
+        self.assertEqual(status, 200, reopened)
+        self.assertEqual(reopened['scope'], scoped)
+        self.assertEqual(reopened['extra_colors'], ['Red'])
+        self.assertEqual([{key: row[key] for key in ('id', 'color', 'position')} for row in reopened['files']], moved)
+
+        still_scoped = save(reopened, moved, scoped)
+        status, preview = self.request('/api/preview', {'session_id': sid, 'revision': still_scoped['revision'],
+                                       'scope': scoped, 'action': 'organize'})
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview['scope'], scoped)
+        green = next(row for row in layout if row['color'] == 'Green')
+        self.assertEqual(preview['untouched_ids'], [green['id']])
+        self.assertEqual(preview['handled_colors'], ['Blue'])
+
+        undone = save(still_scoped, layout, scoped)
+        self.assertEqual(undone['extra_colors'], [])
+        self.assertEqual([{key: row[key] for key in ('id', 'color', 'position')} for row in undone['files']], layout)
+        emptied_again = save(undone, moved, scoped)
+        all_colors = save(emptied_again, moved, whole)
+        self.assertEqual(all_colors['scope'], whole)
+        self.assertEqual(all_colors['extra_colors'], [])
+        rejected = save(all_colors, moved, {'mode': 'colors', 'colors': ['Orange']}, expected=400)
+        self.assertIn('本任务找不到唯一颜色：Orange', rejected['error'])
+
     def test_import_checks_the_open_windows_revision_for_v3_v4_and_v6(self):
         sessions = self.server.sessions
         self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'restore-locks')))
@@ -113,6 +224,193 @@ class DesktopApiRecoveryTests(unittest.TestCase):
                 self.assertEqual((restored['revision'], restored['files'][0]['position']), (updated['revision'] + 1, 1))
                 self.assertEqual(restored['files'][0]['file_id'], file_row['file_id'])
 
+    def test_import_restores_layout_without_switching_the_confirmed_catalog(self):
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'report-restore-locks')))
+        reports = self.base / 'reports'
+        reports.mkdir()
+
+        def install(name, asin):
+            path = reports / (name + '.csv')
+            path.write_text('Seller SKU,Child ASIN\nME42-Red-S,' + asin + '\n', encoding='utf-8')
+            status, plan = self.request('/api/report/preview', {'path': str(path)})
+            self.assertEqual(status, 200, plan)
+            status, report = self.request('/api/report/apply', {'preview_id': plan['preview_id']})
+            self.assertEqual(status, 200, report)
+            return report['version']
+
+        for version in (3, 4, 6):
+            with self.subTest(format_version=version):
+                old_report = install('old', 'B000000081')
+                folder = self.base / f'format-{version}' / 'ME42'
+                folder.mkdir(parents=True)
+                photo = folder / 'Red-1.png'
+                Image.new('RGB', (3, 3), 'red').save(photo)
+                options = {'paths': [photo], 'session_id': 'sel-' + 'd' * 32} if version == 6 else {}
+                draft = self.server.sessions.open_root(folder, **options)
+                sid = draft['session_id']
+                if version == 4:
+                    draft = self.server.sessions.update(sid, {'revision': draft['revision'], 'layout': draft['files'],
+                                                               'scope': {'mode': 'colors', 'colors': ['Red']}})
+                status, order = self.request('/api/export', {'session_id': sid})
+                self.assertEqual(status, 200, order)
+                self.assertEqual((order['format_version'], order['catalog_version']), (version, old_report))
+                row, = draft['files']
+                status, changed = self.request('/api/save', {'session_id': sid, 'revision': draft['revision'],
+                                               'layout': [{'id': row['id'], 'color': 'Red', 'position': 2}]})
+                self.assertEqual(status, 200, changed)
+                new_report = install('corrected', 'B000000091')
+                status, change = self.request('/api/catalog-switch/preview', {'session_id': sid})
+                self.assertEqual(status, 200, change)
+                status, switched = self.request('/api/catalog-switch/apply', {'session_id': sid,
+                                                'revision': change['revision'], 'version': new_report})
+                self.assertEqual(status, 200, switched)
+                self.assertEqual(switched['catalog_version'], new_report)
+                status, restored = self.request('/api/import', {'session_id': sid, 'revision': switched['revision'], 'order': order})
+                self.assertEqual(status, 200, restored)
+                self.assertEqual((restored['catalog_version'], restored['files'][0]['position']), (new_report, 1))
+                self.assertEqual(restored['revision'], switched['revision'] + 1)
+                output = folder.parent / 'deliveries'
+                output.mkdir()
+                pipeline = self.server.pipeline
+                output_plan = pipeline.exports.prepare(sid, 'package', slots=['MAIN'], output_root=output)
+                task = pipeline.start(output_plan['preview_id'], background=False)
+                self.assertEqual(task['status'], 'packaged', task)
+                with ZipFile(task['zip_files'][0]) as archive:
+                    self.assertEqual(archive.namelist(), ['B000000091.MAIN.png'])
+                    self.assertEqual(archive.read('B000000091.MAIN.png'), photo.read_bytes())
+
+    def test_scoped_import_keeps_the_current_layout_of_unselected_colors(self):
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'scope-restore-locks')))
+        for version in (4, 6):
+            with self.subTest(format_version=version):
+                red = self.photo(f'Scoped-{version}', 'Red-1.png')
+                blue = self.photo(f'Scoped-{version}', 'Blue-1.png', 'blue')
+                extra_blue = self.photo(f'Scoped-{version}', 'Blue-2.png', 'navy')
+                options = {'paths': [red, blue, extra_blue], 'session_id': 'sel-' + 'e' * 32} if version == 6 else {}
+                draft = self.server.sessions.open_root(red.parent, **options)
+                sid = draft['session_id']
+                red_scope = {'mode': 'colors', 'colors': ['Red']}
+                status, scoped = self.request('/api/save', {'session_id': sid, 'revision': draft['revision'],
+                                              'layout': draft['files'], 'scope': red_scope})
+                self.assertEqual(status, 200, scoped)
+                status, order = self.request('/api/export', {'session_id': sid})
+                self.assertEqual(status, 200, order)
+                self.assertEqual(order['format_version'], version)
+
+                recent = list(reversed(scoped['files']))
+                for index, row in enumerate(recent, 3):
+                    row['position'] = index
+                status, changed = self.request('/api/save', {'session_id': sid, 'revision': scoped['revision'],
+                                               'layout': recent, 'scope': {'mode': 'all'}, 'extra_colors': ['Green']})
+                self.assertEqual(status, 200, changed)
+                status, restored = self.request('/api/import', {'session_id': sid, 'revision': changed['revision'], 'order': order})
+                self.assertEqual(status, 200, restored)
+                self.assertEqual(restored['scope'], red_scope)
+                self.assertEqual(restored['extra_colors'], ['Green'])
+                self.assertEqual([row['position'] for row in restored['files'] if row['color'] == 'Red'], [1])
+                self.assertEqual([row for row in restored['files'] if row['color'] == 'Blue'],
+                                 [row for row in changed['files'] if row['color'] == 'Blue'])
+
+    def test_retained_desktop_cannot_change_a_product_and_keep_old_confirmation(self):
+        from local_app_v3 import LocalServer as ServerV30
+        from local_app_v31 import LocalServer as ServerV31
+        from local_app_v32 import LocalServer as ServerV32
+
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'product-confirmation-locks')))
+        report = self.base / 'products.csv'
+        report.write_text('Seller SKU,Child ASIN\nA1-Red-S,B000000091\nB2-Red-S,B000000092\n', encoding='utf-8')
+        reports = self.server.reports
+        reports.apply(reports.preview(report)['preview_id'])
+        photo = self.photo('A1', 'Red-1.png')
+        sessions = self.server.sessions
+        initial = sessions.open_root(photo.parent)
+        sid = initial['session_id']
+        confirmed = sessions.confirm_product(sid, 'A1')
+        self.assertEqual(confirmed['product_proof']['product'], 'A1')
+        saved = sessions.file(sid)
+        before = saved.read_bytes()
+        data = {'session_id': sid, 'revision': confirmed['revision'], 'product': 'B2',
+                'confirm_product': True, 'layout': confirmed['files']}
+
+        for Server in (ServerV30, ServerV31, ServerV32):
+            with self.subTest(server=Server.__module__), Server(sessions.workspace) as retained:
+                worker = threading.Thread(target=retained.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+                try:
+                    status, _, response = self.response('/api/save', data, server=retained)
+                    self.assertEqual(status, 400, response)
+                    self.assertIn('请使用当前版本图序确认款号', json.loads(response)['error'])
+                    self.assertEqual(saved.read_bytes(), before)
+                finally:
+                    retained.shutdown()
+                    worker.join(timeout=5)
+
+        status, current = self.request('/api/save', data)
+        self.assertEqual(status, 200, current)
+        self.assertEqual(current['product'], 'B2')
+        self.assertEqual(sessions.load(sid)['product_proof']['product'], 'B2')
+        out = self.base / 'out'
+        out.mkdir()
+        pipeline = self.server.pipeline
+        plan = pipeline.exports.prepare(sid, 'package', slots=['MAIN'], output_root=out)
+        packaged = pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(packaged['status'], 'packaged', packaged)
+        with ZipFile(packaged['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000092.MAIN.png'])
+            self.assertEqual(archive.read('B000000092.MAIN.png'), photo.read_bytes())
+
+    def test_retained_first_product_choice_binds_the_report_and_can_be_cleared(self):
+        from catalog_v31 import Reports
+        from local_app_v3 import LocalServer as ServerV30
+        from local_app_v31 import LocalServer as ServerV31
+        from local_app_v32 import LocalServer as ServerV32
+
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'first-product-locks')))
+        report = self.base / 'products.csv'
+        report.write_text('Seller SKU,Child ASIN\nA1-Red-S,B000000091\n', encoding='utf-8')
+        for Server in (ServerV30, ServerV31, ServerV32):
+            with self.subTest(server=Server.__module__), Server(self.base / Server.__module__) as retained:
+                photo = self.photo('photos-' + Server.__module__, 'Red (7).png')
+                original = photo.read_bytes()
+                sessions = retained.sessions
+                draft = sessions.open_root(photo.parent)
+                sid = draft['session_id']
+                self.assertEqual((draft['product'], draft['catalog_version']), ('', None))
+                reports = Reports(sessions)
+                report_version = reports.apply(reports.preview(report)['preview_id'])['version']
+                worker = threading.Thread(target=retained.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+
+                def save_product(state, choice):
+                    command = {'session_id': sid, 'revision': state['revision'], 'product': choice, 'layout': state['files']}
+                    status, _, response = self.response('/api/save', command, server=retained)
+                    self.assertEqual(status, 200, response)
+                    return json.loads(response)
+
+                try:
+                    confirmed = save_product(draft, 'a1-red-s')
+                    self.assertEqual((confirmed['product'], confirmed['catalog_version']), ('A1', report_version))
+                    cleared = save_product(confirmed, '')
+                    self.assertEqual((cleared['product'], cleared['catalog_version']), ('', report_version))
+                    persisted = load_json(sessions.file(sid))
+                    self.assertEqual((persisted['product'], persisted['catalog_version']), ('', report_version))
+                    state = save_product(cleared, 'A1')
+                    self.assertEqual(state['catalog_version'], report_version)
+                    options = {}
+                    if Server is not ServerV30:
+                        output = self.base / ('delivery-' + Server.__module__)
+                        output.mkdir()
+                        options['output_root'] = output
+                    plan = retained.pipeline.prepare(sid, 'package', **options)
+                    task = retained.pipeline.start(plan['preview_id'], background=False)
+                    self.assertEqual(task['status'], 'packaged', task)
+                    with ZipFile(task['zip_files'][0]) as archive:
+                        self.assertEqual(archive.namelist(), ['B000000091.MAIN.png'])
+                        self.assertEqual(archive.read('B000000091.MAIN.png'), original)
+                finally:
+                    retained.shutdown()
+                    worker.join(timeout=5)
+
     def test_import_does_not_use_another_drafts_newer_revision(self):
         sessions = self.server.sessions
         self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'restore-locks')))
@@ -134,6 +432,131 @@ class DesktopApiRecoveryTests(unittest.TestCase):
                 self.assertEqual(status, 400, refused)
                 self.assertIn('清单对应的草稿', refused['error'])
                 self.assertEqual(sessions.file(sid).read_bytes(), saved)
+
+    def test_previews_require_the_revision_visible_in_the_requesting_window(self):
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'preview-locks')))
+        report = self.base / 'report.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000001\n', encoding='utf8')
+        self.server.reports.apply(self.server.reports.preview(report)['preview_id'])
+        main = self.photo('ME42', 'Red-1.png')
+        new_main = self.photo('ME42', 'Red-2.png', 'purple')
+        output = self.base / 'output'
+        output.mkdir()
+        self.server.sessions.set_output(output)
+        sid = self.server.sessions.open_root(main.parent)['session_id']
+        endpoint = '/api/session/' + sid
+        _, window_a = self.request(endpoint)
+        _, window_b = self.request(endpoint)
+        status, saved = self.request('/api/save', {'session_id': sid, 'revision': window_b['revision'],
+                                     'layout': [{**row, 'position': 3 - row['position']} for row in window_b['files']]})
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(next(row['source_path'] for row in window_a['files'] if row['position'] == 1), str(main))
+        main_id = next(row['id'] for row in window_a['files'] if row['position'] == 1)
+        previews = self.server.pipeline.previews
+        before = list(previews.iterdir())
+        original = {path: path.read_bytes() for path in (main, new_main)}
+        for route, options in (('/api/preview', {'action': 'organize'}),
+                               ('/api/preview', {'action': 'organize', 'operation': 'rename-only',
+                                                 'targets': [{'id': main_id, 'name': 'Red-approved.png'}]}),
+                               ('/api/slot-preview', {'action': 'package', 'slots': ['MAIN']})):
+            with self.subTest(route=route, options=options):
+                for revision in (window_a['revision'], str(saved['revision']), None, True):
+                    status, refused = self.request(route, {'session_id': sid, 'revision': revision, **options})
+                    self.assertEqual(status, 400, refused)
+                    self.assertIn('请重新载入任务', refused['error'])
+        self.assertEqual(list(previews.iterdir()), before)
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+        self.assertFalse(list(output.iterdir()))
+
+        _, reloaded = self.request(endpoint)
+        current = {'session_id': sid, 'revision': reloaded['revision']}
+        status, ordinary = self.request('/api/preview', {**current, 'action': 'organize'})
+        self.assertEqual(status, 200, ordinary)
+        self.assertEqual(next(row['old'] for row in ordinary['summary'] if row['slot'] == 'MAIN'), str(new_main))
+        status, rename = self.request('/api/preview', {**current, 'action': 'organize', 'operation': 'rename-only',
+                                                       'targets': [{'id': main_id, 'name': 'Red-approved.png'}]})
+        self.assertEqual(status, 200, rename)
+        self.assertEqual(Path(rename['summary'][0]['new']).name, 'Red-approved.png')
+        status, slot = self.request('/api/slot-preview', {**current, 'action': 'package', 'slots': ['MAIN']})
+        self.assertEqual(status, 200, slot)
+        self.assertEqual(slot['entries'][0]['source'], str(new_main))
+        result = self.server.pipeline.start(slot['preview_id'], background=False)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.read('B000000001.MAIN.png'), original[new_main])
+
+    def test_retained_preview_servers_accept_legacy_requests_and_reject_explicit_stale_revisions(self):
+        from local_app_v3 import LocalServer as ServerV3
+        from local_app_v31 import LocalServer as ServerV31
+        from local_app_v32 import LocalServer as ServerV32
+        from local_app_v33 import LocalServer as ServerV33
+
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'preview-locks')))
+        for server_type in (ServerV3, ServerV31, ServerV32, ServerV33):
+            with self.subTest(version=server_type.__module__), server_type(self.base / server_type.__module__) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+                try:
+                    photo = self.photo('photos-' + server_type.__module__, 'Red-1.png')
+                    draft = server.sessions.open_root(photo.parent)
+                    sid = draft['session_id']
+                    server.sessions.update(sid, {'revision': draft['revision'], 'layout': [
+                        {**draft['files'][0], 'position': 2}
+                    ]})
+                    data = {'session_id': sid, 'action': 'organize'}
+                    status, _, body = self.response('/api/preview', {**data, 'revision': draft['revision']}, server=server)
+                    self.assertEqual(status, 400, body)
+                    self.assertIn('请重新载入任务', json.loads(body)['error'])
+                    status, _, body = self.response('/api/preview', data, server=server)
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(json.loads(body)['summary'][0]['slot'], 'PT01')
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
+
+    def test_retained_desktop_cannot_save_a_modern_scoped_draft(self):
+        from local_app_v3 import LocalServer as ServerV3
+        from local_app_v31 import LocalServer as ServerV31
+
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'scope-locks')))
+        sessions = self.server.sessions
+        for server_type in (ServerV3, ServerV31):
+            with self.subTest(version=server_type.__module__), server_type(sessions.workspace) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+                try:
+                    folder = 'photos-' + server_type.__module__
+                    red = self.photo(folder, 'Red-1.png')
+                    blue = self.photo(folder, 'Blue-1.png', 'blue')
+                    initial = sessions.open_root(red.parent)
+                    sid = initial['session_id']
+                    scoped = sessions.update(sid, {'revision': initial['revision'], 'layout': initial['files'],
+                                                   'scope': {'mode': 'colors', 'colors': ['Red']}})
+                    draft = sessions.file(sid)
+                    before = draft.read_bytes()
+                    status, _, response = self.response('/api/session/' + sid, server=server)
+                    self.assertEqual(status, 200, response)
+                    old_view = json.loads(response)
+                    self.assertEqual(old_view['scope'], scoped['scope'])
+                    moved = [{**row, 'position': 3} if row['color'] == 'Blue' else row for row in old_view['files']]
+                    for layout in (moved, [{**row, 'position': None} for row in old_view['files']]):
+                        save = {'session_id': sid, 'revision': old_view['revision'], 'layout': layout}
+                        status, _, response = self.response('/api/save', save, server=server)
+                        self.assertEqual(status, 400, response)
+                        self.assertIn('请使用当前版本图序', json.loads(response)['error'])
+                    self.assertEqual(draft.read_bytes(), before)
+                    self.assertTrue(red.is_file())
+                    self.assertTrue(blue.is_file())
+
+                    later = self.photo('all-' + server_type.__module__, 'Red-1.png')
+                    old_draft = server.sessions.open_root(later.parent)
+                    save = {'session_id': old_draft['session_id'], 'revision': old_draft['revision'],
+                            'layout': [{**old_draft['files'][0], 'position': 3}]}
+                    status, _, response = self.response('/api/save', save, server=server)
+                    self.assertEqual(status, 200, response)
+                    self.assertEqual(json.loads(response)['files'][0]['position'], 3)
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
 
     def test_image_preview_rejects_same_size_edits_in_place_and_serves_restored_bytes(self):
         photo = self.photo('Synthetic', 'Red-1.bmp')
@@ -641,6 +1064,87 @@ class DesktopApiRecoveryTests(unittest.TestCase):
                     self.assertEqual((status, body), (200, path.read_bytes()))
                     self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
                     snapshot.assert_not_called()
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
+
+    def test_legacy_desktop_checks_a_recorded_zip_before_downloading(self):
+        from catalog_data import update_catalog
+        from local_app_v3 import LocalServer as LegacyV3
+        from local_app_v31 import LocalServer as LegacyV31
+
+        source = self.base / 'S100 images'
+        source.mkdir()
+        Image.new('RGB', (9, 7), 'red').save(source / 'Red.png')
+        report = self.base / 'legacy.tsv'
+        report.write_text('seller-sku\tasin1\nS100-Red-S\tSYNTH00001\n', encoding='utf8')
+        workspace = self.base / 'legacy-delivery'
+        update_catalog(report, workspace)
+        for Server in (LegacyV3, LegacyV31):
+            with self.subTest(version=Server.__module__), Server(workspace) as server:
+                if Server is LegacyV3:
+                    state = server.sessions.open_root(source)
+                    plan = server.pipeline.prepare(state['session_id'], 'package')
+                    task = server.pipeline.start(plan['preview_id'], background=False)
+                    self.assertEqual(task['status'], 'packaged', task)
+                    path = Path(task['zip_files'][0])
+                    original = path.read_bytes()
+                    self.assertEqual(task['packages'][0]['bytes'], len(original))
+                    endpoint = f"/api/download/{task['task_id']}/0"
+                worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+                try:
+                    status, headers, body = self.response(endpoint, server=server)
+                    self.assertEqual((status, body), (200, original))
+                    self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
+                    # Keep the original filename and length so only the digest can detect the change.
+                    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                    status, headers, body = self.response(endpoint, server=server)
+                    self.assertIn(status, (400, 403))
+                    self.assertIsNone(headers.get('Content-Disposition'))
+                    self.assertIn('ZIP 已变化', json.loads(body)['error'])
+                finally:
+                    path.write_bytes(original)
+                    server.shutdown()
+                    worker.join(timeout=5)
+
+    def test_current_desktop_downloads_a_completed_legacy_zip_without_a_digest(self):
+        from local_app_v32 import LocalServer as ServerV32
+        from local_app_v33 import LocalServer as ServerV33
+
+        for Server in (ServerV32, ServerV33, LocalServer):
+            with self.subTest(server=Server.__module__), Server(self.base / Server.__module__) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+                try:
+                    task_id = 'v3-' + 'a' * 24
+                    job = server.pipeline.task_path(task_id)
+                    job.mkdir()
+                    archive = job / 'legacy' / 'result.zip'
+                    archive.parent.mkdir()
+                    with ZipFile(archive, 'w') as zipped:
+                        zipped.writestr('synthetic.txt', 'recorded historical ZIP')
+                    record = job / 'task.json'
+                    old_task = {'task_id': task_id, 'version': '3.0.0', 'status': 'packaged', 'stage': 'done',
+                                'action': 'package', 'zip_files': [str(archive)]}
+                    durable_json(record, old_task)
+                    before = record.read_bytes(), archive.read_bytes()
+                    endpoint = f'/api/download/{task_id}/0'
+                    tracked = 'a' * 32
+                    for query in ('', f'?version={job.name}', f'?request={tracked}'):
+                        status, headers, output = self.response(endpoint + query, server=server)
+                        self.assertEqual((status, output), (200, before[1]))
+                        self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
+                    self.assertEqual((record.read_bytes(), archive.read_bytes()), before)
+                    status, _, body = self.response('/api/download-status/' + tracked, server=server)
+                    self.assertEqual((status, json.loads(body)), (200, {'status': 'started'}))
+
+                    durable_json(record, dict(old_task, ordinary_receipt_version=1))
+                    self.assertEqual(self.response(endpoint, server=server)[0], 400)
+                    foreign = self.base / 'other.zip'
+                    foreign.write_bytes(before[1])
+                    durable_json(record, dict(old_task, zip_files=[str(foreign)]))
+                    self.assertEqual(self.response(endpoint, server=server)[0], 400)
                 finally:
                     server.shutdown()
                     worker.join(timeout=5)

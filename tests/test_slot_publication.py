@@ -26,6 +26,8 @@ sys.path.insert(0, str(SCRIPTS))
 from catalog_v31 import Reports
 from export_v33 import COMPLETION_RECEIPT, SLOT_WORKER
 from image_zip import InputError, load_json, sha256
+from pipeline_v3 import INTERRUPTED_ORGANIZE_ERROR
+from pipeline_v33 import Pipeline as RetainedSlotPipeline
 from pipeline_v34 import Pipeline
 from rename_files import durable_json
 from session_v34 import Sessions
@@ -59,7 +61,7 @@ if boundary == 'alias-v331':
     print(json.dumps(task, ensure_ascii=True))
     sys.exit(0)
 
-if boundary == 'legacy-publication':
+if boundary in {'legacy-publication', 'after-v33-publication'}:
     from pipeline_v33 import Pipeline
     from session_v33 import Sessions
 
@@ -79,7 +81,7 @@ rename = Path.rename
 
 def stop_at_publication(source, target):
     if Path(target) == final:
-        if boundary == 'after-publication':
+        if boundary in {'after-publication', 'after-v33-publication'}:
             rename(source, target)
         os._exit(73)
     return rename(source, target)
@@ -157,6 +159,91 @@ class SlotPublicationTests(unittest.TestCase):
             for entry in plan['entries']:
                 self.assertEqual(hashlib.sha256(archive.read(entry['target'])).hexdigest(), entry['sha256'])
 
+    def test_old_unpublished_delivery_fields_are_hidden_from_http_cli_and_still_retry(self):
+        from http.client import HTTPConnection
+        from threading import Thread
+
+        from local_app_v34 import LocalServer
+
+        def cli(command, *args):
+            proc = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                                   command, '--workspace', str(self.workspace), *args],
+                                  capture_output=True, text=True, encoding='utf8', timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        with LocalServer(self.workspace, runtime_directory=self.workspace / 'synthetic-runtime') as server:
+            worker = Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            worker.start()
+            conn = HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+            try:
+                for action in ('package', 'images'):
+                    with self.subTest(action=action):
+                        plan = self.plan(action)
+                        with patch.object(self.pipeline.exports, '_publish', side_effect=OSError('old failed publication')):
+                            task = self.pipeline.start(plan['preview_id'], background=False)
+                        folder = Path(task['delivery_root'])
+                        job = task['task_id']
+                        journal = self.pipeline.task_path(job) / 'task.json'
+                        ghost = {'zip_files': [str(folder / 'ME42_ASIN_01.zip')], 'zip_output': str(folder), 'packages': []}
+                        if action == 'images':
+                            ghost = {'images_dir': str(folder / 'ASIN图片'), 'generated_inventory': {},
+                                     'allowed_asins': ['SYNTH00001']}
+                        durable_json(journal, {**task, **ghost})
+                        before = journal.read_bytes()
+                        self.assertFalse(folder.exists())
+
+                        results = [next(row for row in cli('status')['recent_tasks'] if row['task_id'] == job)]
+                        conn.request('GET', f'/api/task/{job}', headers={'X-Glassbox-Token': server.token})
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        results.append(json.loads(response.read()))
+                        for result in results:
+                            self.assertEqual(result['status'], 'package-failed')
+                            self.assertEqual(result['delivery_root'], str(folder))
+                            self.assertEqual(result['zip_files'], [])
+                            self.assertFalse((ghost.keys() - {'zip_files'}) & result.keys())
+                        self.assertEqual(journal.read_bytes(), before)
+
+                        completed = cli('retry', '--task', job)
+                        if action == 'package':
+                            self.assert_zip_matches(completed, plan)
+                        else:
+                            self.assertTrue(Path(completed['images_dir']).is_dir())
+                            self.assertEqual(len(completed['generated_inventory']), 2)
+                        self.assertTrue(folder.is_dir())
+            finally:
+                conn.close()
+                server.shutdown()
+                worker.join(timeout=5)
+
+    def test_failed_publication_has_no_delivery_fields_but_committed_output_can_recover(self):
+        hidden = {'images_dir', 'generated_inventory', 'allowed_asins', 'zip_output', 'packages'}
+        for action, success in (('images', 'images-ready'), ('package', 'packaged')):
+            with self.subTest(action=action):
+                plan = self.plan(action)
+                folder = Path(plan['delivery_root'])
+                with patch.object(self.pipeline.exports, '_publish', side_effect=OSError('synthetic publication failure')):
+                    failed = self.pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(failed['status'], 'package-failed')
+                self.assertEqual(failed['zip_files'], [])
+                self.assertFalse(hidden & failed.keys())
+                self.assertFalse(folder.exists())
+                self.assertEqual(load_json(self.pipeline.task_path(plan['job_id']) / 'task.json'), failed)
+
+                with patch.object(self.pipeline.exports, '_finish', side_effect=OSError('synthetic journal failure')):
+                    recovered = self.retry(plan, success)
+                self.assertTrue(recovered['recovered_slot_publication'])
+                before = {path: (sha256(path), path.stat().st_mtime_ns) for path in folder.rglob('*') if path.is_file()}
+                self.assertTrue(before)
+                if action == 'package':
+                    self.assert_zip_matches(recovered, plan)
+                else:
+                    self.assertTrue(Path(recovered['images_dir']).is_dir())
+                    self.assertEqual(len(recovered['generated_inventory']), 2)
+                self.assertEqual(self.pipeline.task(plan['job_id']), recovered)
+                self.assertEqual({path: (sha256(path), path.stat().st_mtime_ns) for path in before}, before)
+
     def test_interruption_before_publication_keeps_stage_owner_and_retry_succeeds(self):
         plan = self.plan()
         stage = self.interrupt(plan, 'before-publication')
@@ -166,6 +253,96 @@ class SlotPublicationTests(unittest.TestCase):
         task = self.retry(plan)
         self.assert_zip_matches(task, plan)
         self.assertFalse(stage.exists())
+
+    def test_old_cli_status_leaves_interrupted_slot_delivery_for_current_recovery(self):
+        def status(script, task_id):
+            run = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / script),
+                 'status', '--workspace', str(self.workspace)],
+                capture_output=True, encoding='utf-8', timeout=60,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            return next(row for row in json.loads(run.stdout)['recent_tasks'] if row['task_id'] == task_id)
+
+        for pipeline, boundary in ((RetainedSlotPipeline(self.sessions), 'after-v33-publication'),
+                                   (self.pipeline, 'after-publication')):
+            with self.subTest(engine=pipeline.version):
+                plan = pipeline.exports.prepare(self.session, slots=['MAIN', 'PT01'])
+                run = self.worker(plan['preview_id'], boundary)
+                self.assertEqual(run.returncode, 73, run.stderr)
+                job_id = plan['job_id']
+                journal = pipeline.task_path(job_id) / 'task.json'
+                observed = journal.read_bytes()
+                self.assertEqual(json.loads(observed)['status'], 'running')
+                self.assertFalse(journal.with_name('organize-record.json').exists())
+                package, = Path(plan['delivery_root']).glob('*.zip')
+                fingerprint = package.stat().st_ino, sha256(package)
+
+                for script in ('workflow_v31.py', 'workflow_v32.py'):
+                    self.assertEqual(status(script, job_id)['status'], 'running')
+                    self.assertEqual(journal.read_bytes(), observed)
+
+                if boundary == 'after-publication':
+                    # Earlier retained readers made this exact change.
+                    legacy = dict(json.loads(observed), status='organize-failed', recovery_status='prepared',
+                                  error='上次执行意外中断；请按本批记录恢复，或在整理成功后只重试输出')
+                    durable_json(journal, legacy)
+                    receipt = journal.with_name(COMPLETION_RECEIPT)
+                    original = receipt.read_bytes()
+                    durable_json(receipt, {})
+                    self.assertEqual(status('workflow_v34.py', job_id), legacy)
+                    self.assertEqual(load_json(journal), legacy)
+                    receipt.write_bytes(original)
+
+                recovered = status('workflow_v34.py', job_id)
+                self.assertEqual(recovered['status'], 'packaged')
+                self.assertTrue(recovered['recovered_slot_publication'])
+                self.assertNotIn('error', recovered)
+                self.assertNotIn('recovery_status', recovered)
+                self.assertEqual((package.stat().st_ino, sha256(package)), fingerprint)
+                self.assert_zip_matches(recovered, plan)
+
+    def test_prepublication_slot_wrong_legacy_status_can_retry_original_batch(self):
+        plan = self.plan()
+        run = self.worker(plan['preview_id'], 'before-publication')
+        self.assertEqual(run.returncode, 73, run.stderr)
+        job = self.pipeline.task_path(plan['job_id'])
+        journal = job / 'task.json'
+        observed = load_json(journal)
+        self.assertEqual(observed['status'], 'running')
+        self.assertFalse(Path(plan['delivery_root']).exists())
+        staged, = (self.stage(plan) / 'delivery').glob('*.zip')
+        expected_sha = sha256(staged)
+        legacy = dict(observed, status='organize-failed', recovery_status='prepared', error=INTERRUPTED_ORGANIZE_ERROR)
+        durable_json(journal, legacy)
+
+        approval = job / 'input-order-v5.json'
+        original = approval.read_bytes()
+        durable_json(approval, {})
+        self.assertEqual(self.pipeline.task(plan['job_id']), legacy)
+        self.assertEqual(load_json(journal), legacy)
+        approval.write_bytes(original)
+
+        command = [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py')]
+        status = subprocess.run([*command, 'status', '--workspace', str(self.workspace)], capture_output=True,
+                                encoding='utf-8', timeout=60)
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        task = next(row for row in json.loads(status.stdout)['recent_tasks'] if row['task_id'] == plan['job_id'])
+        self.assertEqual(task['status'], 'package-failed', task)
+        self.assertNotIn('recovery_status', task)
+        self.assertFalse(task.get('zip_files'))
+        self.assertFalse(Path(plan['delivery_root']).exists())
+
+        # Retry can also repair the old classification without a prior status call.
+        durable_json(journal, legacy)
+        frozen = (job / 'plan-v33.json').read_bytes()
+        retried = subprocess.run([*command, 'retry', '--workspace', str(self.workspace), '--task', plan['job_id']],
+                                 capture_output=True, encoding='utf-8', timeout=60)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        result = json.loads(retried.stdout)
+        self.assert_zip_matches(result, plan)
+        self.assertEqual(sha256(Path(result['zip_files'][0])), expected_sha)
+        self.assertEqual((job / 'plan-v33.json').read_bytes(), frozen)
 
     def test_interruption_after_image_publication_adopts_exact_output(self):
         plan = self.plan('images')

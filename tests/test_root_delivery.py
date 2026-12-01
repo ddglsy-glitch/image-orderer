@@ -491,6 +491,119 @@ Sessions(sys.argv[2]).load(sys.argv[3])
         self.assertEqual(self.sessions.load(sid)['revision'], saved['revision'])
         self.assertEqual(self.sessions.load(sid)['files'][0]['position'], 2)
 
+    def test_changed_legacy_extra_keeps_draft_export_and_other_slots_available(self):
+        from rename_files import durable_json
+        from session_v33 import LEGACY_ERROR
+
+        missing = self.root / 'Red-11.png'
+        replaced = self.root / 'Red-12.png'
+        intact = self.root / 'Red-13.png'
+        for path in (missing, replaced, intact):
+            Image.new('RGB', (9, 7), 'blue').save(path)
+        state = self.sessions.open_root(self.root)
+        sid = state['session_id']
+        for row in state['files']:
+            if row['source_path'] != str(self.original):
+                row.update(position=None, supported=False, preview_error=LEGACY_ERROR)
+        durable_json(self.sessions.file(sid), state)
+        backup = missing.rename(self.base / 'parked.png')
+        original_replaced = replaced.rename(self.base / 'replaced.png')
+        Image.new('RGB', (9, 7), 'green').save(replaced)
+
+        def by_path(layout):
+            return {row['source_path']: row for row in layout['files']}
+
+        with self.service() as server:
+            loaded = json.loads(self.request(server, '/api/session/' + sid))
+            rows = by_path(loaded)
+            self.assertEqual(rows[str(self.original)]['position'], 1)
+            for path in (missing, replaced):
+                self.assertFalse(rows[str(path)]['supported'])
+                self.assertIn('缺失或已改动', rows[str(path)]['preview_error'])
+            self.assertTrue(rows[str(intact)]['supported'])
+            self.assertIsNone(rows[str(intact)]['position'])
+            exported = json.loads(self.request(server, '/api/export', {'session_id': sid, 'kind': 'draft'}))
+            for path, prior in by_path(state).items():
+                saved = by_path(exported)[path]
+                self.assertEqual((saved['id'], saved['file_id'], saved['sha256'], saved['position']),
+                                 (prior['id'], prior['file_id'], prior['sha256'], prior['position']))
+
+        command = [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), 'slot-run',
+                   '--workspace', str(self.sessions.workspace), '--session', sid, '--slot', 'MAIN',
+                   '--output-root', str(self.output)]
+        result = subprocess.run(command, capture_output=True, encoding='utf8', timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with ZipFile(json.loads(result.stdout)['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+            self.assertEqual(archive.read(archive.namelist()[0]), self.bytes)
+
+        backup.rename(missing)
+        original_replaced.replace(replaced)
+        with self.service() as server:
+            restored = json.loads(self.request(server, '/api/session/' + sid))
+            rows = by_path(restored)
+            for path in (missing, replaced):
+                self.assertTrue(rows[str(path)]['supported'])
+                self.assertIsNone(rows[str(path)]['preview_error'])
+                self.assertIsNone(rows[str(path)]['position'])
+
+    def test_cli_refuses_to_create_an_unrestorable_draft_from_equivalent_paths(self):
+        source = self.base / 'S100 path variants'
+        source.mkdir()
+        names = ('Red Straße.png', 'Red Strasse.png')
+        for index, name in enumerate(names):
+            Image.new('RGB', (9, 7), (index * 100, 20, 50)).save(source / name)
+        images = {path.name: path.read_bytes() for path in source.iterdir()}
+        self.assertEqual(set(images), set(names))
+        command = [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py')]
+        shared = ['--workspace', str(self.sessions.workspace)]
+        drafts = set(self.sessions.session_paths())
+        rejected = subprocess.run([*command, 'open', *shared, '--root', str(source)],
+                                  capture_output=True, encoding='utf8', timeout=12)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        error = json.loads(rejected.stdout)['error']
+        self.assertIn('无法区分', error)
+        for name in names:
+            self.assertIn(name, error)
+        self.assertEqual(set(self.sessions.session_paths()), drafts)
+        self.assertEqual({path.name: path.read_bytes() for path in source.iterdir()}, images)
+
+        # A draft created before the early guard is still readable. Give the
+        # same path diagnosis for its export, before producing a broken manifest.
+        from rename_files import durable_json
+        from session_v3 import scan_photo
+
+        second = source / names[1]
+        parked = second.rename(self.base / 'parked-variant.png')
+        state = self.sessions.open_root(source)
+        parked.rename(second)
+        sid = state['session_id']
+        prior_manifest = self.sessions.export(state)
+        second_row = scan_photo(second, source, ['Red'])
+        state['files'].append(second_row)
+        prior_manifest['files'].append(second_row)
+        durable_json(self.sessions.file(sid), state)
+        manifest = self.base / 'ambiguous.json'
+        rejected = subprocess.run([*command, 'export', *shared, '--session', sid, '--output', str(manifest)],
+                                  capture_output=True, encoding='utf8', timeout=12)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        error = json.loads(rejected.stdout)['error']
+        self.assertIn('无法区分', error)
+        for name in names:
+            self.assertIn(name, error)
+        self.assertFalse(manifest.exists())
+        self.assertEqual(len(self.sessions.load(sid)['files']), 2)
+        before = self.sessions.file(sid).read_bytes()
+        with self.service() as server:
+            with self.assertRaises(HTTPError) as rejected:
+                self.request(server, '/api/import', {'session_id': sid, 'revision': state['revision'],
+                                                     'order': prior_manifest})
+            error = json.loads(rejected.exception.read())['error']
+            self.assertIn('无法区分', error)
+            for name in names:
+                self.assertIn(name, error)
+        self.assertEqual(self.sessions.file(sid).read_bytes(), before)
+
     @contextmanager
     def service(self, server_type=LocalServer):
         server = server_type(self.sessions.workspace)
@@ -604,21 +717,431 @@ Sessions(sys.argv[2]).load(sys.argv[3])
             self.assertEqual(error.exception.code, 400)
             error.exception.close()
 
+    @unittest.skipUnless(shutil.which('node'), 'requires Node for the retained desktop scripts')
+    def test_retained_desktop_follows_an_organized_batch_until_zip_success_or_failure(self):
+        from local_app_v3 import LocalServer as ServerV3
+        from local_app_v31 import LocalServer as ServerV31
+
+        script = '''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const {writeFileSync} = require('node:fs');
+const [origin, token, asset, session, job, mode, release] = process.argv.slice(1);
+(async () => {
+  const source = await (await fetch(origin + '/assets/' + asset, {headers:{'X-Glassbox-Token':token, Connection:'close'}})).text();
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const S = {}, notices = [], requests = [], stages = [];
+  const result = {
+    set innerHTML(markup) {
+      this.markup = markup;
+      stages.push({status:S.job.status, stage:S.job.stage, markup});
+      if (S.job.status === 'organized' && S.job.action === 'package') writeFileSync(release, 'checked');
+    },
+    get innerHTML() {return this.markup;},
+  };
+  const view = vm.createContext({
+    S, $:id => result, esc:String, BOOT:{token}, render(){}, busy(){}, async flush(){}, async syncCatalog(){},
+    async recent(){}, notice:message=>notices.push(message), setSession:state=>S.session=state,
+    setTimeout:(fn, ms)=>setTimeout(fn, Math.min(ms, 25)),
+    fetch(path, options) {
+      requests.push(path);
+      return fetch(origin + path, {...options, headers:{...options.headers, Connection:'close'}});
+    },
+  });
+  const resultStart = asset === 'app-v31.js' ? 'function outputVersion(' : 'function renderResult(';
+  vm.runInContext([
+    section('async function apiJson(', 'function titleOf('),
+    section('async function loadSession(', 'async function openFolder('),
+    section(resultStart, 'async function preview('),
+    section('async function pollJob(', 'async function execute('),
+  ].join('\\n'), view);
+  const verifyPanel = () => {
+    assert.equal(S.job.task_id, job);
+    assert.equal(S.job.status, 'package-failed');
+    assert.equal(result.hidden, false);
+    assert.equal(result.className, 'result error');
+    assert.match(result.innerHTML, /synthetic ZIP write failed/);
+    assert.match(result.innerHTML, /data-job-action="retry"/);
+    assert.match(result.innerHTML, /data-job-action="undo"/);
+  };
+  // Direct polling follows execution in an open draft. The success case reopens it via loadSession.
+  if (mode !== 'success') view.setSession(await view.api('/api/session/' + session));
+  if (mode === 'organize') {
+    await view.pollJob(job);
+    assert.equal(S.job.status, 'organized');
+    assert.equal(S.working, false);
+    assert.doesNotMatch(result.innerHTML, /progress-bar/);
+    assert.match(result.innerHTML, /data-job-action="undo"/);
+    assert.equal(requests.filter(path => path === '/api/task/' + job).length, 1);
+  } else {
+    if (mode === 'failure') {
+      await view.pollJob(job);
+      verifyPanel();
+      assert.match(notices.at(-1), /synthetic ZIP write failed/);
+      S.job = null;
+      await view.loadSession(session);
+      verifyPanel();
+    } else {
+      await view.loadSession(session);
+      assert.equal(S.job.status, 'packaged');
+      assert.equal(S.working, false);
+      assert(result.innerHTML.includes('href="/api/download/'));
+    }
+    const intermediate = stages.find(value => value.status === 'organized');
+    assert(intermediate);
+    assert.match(intermediate.markup, /progress-bar/);
+    assert.doesNotMatch(intermediate.markup, /data-job-action="(?:undo|open)"/);
+  }
+  await assert.rejects(view.api('/api/save',{session_id:session,revision:-1,layout:[]}), /页面数据已过期/);
+})().catch(error=>{console.error(error);process.exitCode=1;});
+'''
+        for server_type, asset in ((ServerV3, 'app-v3.js'), (ServerV31, 'app-v31.js')):
+            with self.service(server_type) as server:
+                for mode in ('failure', 'success', 'organize'):
+                    with self.subTest(version=server_type.__module__, mode=mode):
+                        root = self.base / server_type.__module__ / mode / 'S100'
+                        root.mkdir(parents=True)
+                        (root / 'Red-1.png').write_bytes(self.bytes)
+                        draft = server.sessions.open_root(root)
+                        sid = draft['session_id']
+                        pipeline = server.pipeline
+                        action = 'organize' if mode == 'organize' else 'package'
+                        options = {'output_root': self.output} if server_type is ServerV31 else {}
+                        plan = pipeline.prepare(sid, action, **options)
+                        release = root.parent / 'saw-organized'
+                        package = pipeline._package
+
+                        def pause_after_organizing(*args):
+                            deadline = time.monotonic() + 8
+                            while not release.exists() and time.monotonic() < deadline:
+                                time.sleep(.01)
+                            if not release.exists():
+                                raise RuntimeError('browser did not observe the pre-ZIP stage')
+                            return package(*args)
+
+                        def run_browser():
+                            task = json.loads(self.request(server, '/api/run', {'preview_id': plan['preview_id']}))
+                            return subprocess.run([shutil.which('node'), '-e', script, server.origin, server.token, asset,
+                                                   sid, task['task_id'], mode, str(release)], capture_output=True,
+                                                  encoding='utf8', timeout=15)
+
+                        with patch.object(pipeline, '_package', side_effect=pause_after_organizing):
+                            if mode == 'failure':
+                                with (patch('image_zip.build', side_effect=OSError('synthetic ZIP write failed')),
+                                      patch('archive_stage.ArchiveStage.build', side_effect=OSError('synthetic ZIP write failed'))):
+                                    result = run_browser()
+                            else:
+                                result = run_browser()
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_v31_layout_keeps_exact_color_slots_and_refuses_ambiguous_zip_mapping(self):
+        from local_app_v31 import LocalServer as ServerV31
+
+        with self.service(ServerV31) as server:
+            report = self.base / 'legacy-colors.tsv'
+            report.write_text('seller-sku\tasin1\nS100-Blue-Green-S\tSYNTH00002\n'
+                              'S100-Blue Green-S\tSYNTH00003\nS200-Black-S\tSYNTH00004\n', encoding='utf8')
+            server.reports.apply(server.reports.preview(report)['preview_id'])
+            server.sessions.set_output(self.output)
+            root = self.base / 'legacy-colors' / 'S100'
+            root.mkdir(parents=True)
+            for name in ['Photo-1.png', 'Photo-2.png']:
+                (root / name).write_bytes(self.bytes)
+            draft = server.sessions.open_root(root)
+            sid = draft['session_id']
+
+            def save(state, rows):
+                return json.loads(self.request(server, '/api/save', {'session_id': sid, 'revision': state['revision'],
+                                                                    'layout': rows}))
+
+            rows = [{**row, 'color': color, 'position': 1}
+                    for row, color in zip(draft['files'], ['Blue-Green', 'Blue Green'])]
+            saved = save(draft, rows)
+            self.assertEqual([(row['color'], row['position']) for row in saved['files']],
+                             [('Blue-Green', 1), ('Blue Green', 1)])
+            with self.assertRaises(HTTPError) as duplicate:
+                save(saved, [rows[0], {**rows[1], 'color': rows[0]['color']}])
+            with duplicate.exception as refused:
+                self.assertIn('同色同位置', json.loads(refused.read())['error'])
+            with self.assertRaises(HTTPError) as conflict:
+                self.request(server, '/api/preview', {'session_id': sid, 'revision': saved['revision'],
+                                                      'action': 'package'})
+            with conflict.exception as refused:
+                self.assertRegex(json.loads(refused.read())['error'], '颜色.*冲突')
+            self.assertEqual({path.name for path in root.iterdir()}, {'Photo-1.png', 'Photo-2.png'})
+
+            plan = server.pipeline.prepare(sid, 'organize')
+            organized = server.pipeline.start(plan['preview_id'], background=False)
+            self.assertEqual(organized['status'], 'organized', organized)
+            self.assertEqual({path.name for path in root.iterdir()}, {'Blue-Green-1.png', 'Blue Green-1.png'})
+            updated = server.sessions.load(sid)
+            selected = save(updated, [row if row['color'] == 'Blue-Green' else {**row, 'position': None}
+                                      for row in updated['files']])
+            unambiguous = self.base / 'unambiguous-colors.tsv'
+            unambiguous.write_text('seller-sku\tasin1\nS100-Blue-Green-S\tSYNTH00002\n', encoding='utf8')
+            version = server.reports.apply(server.reports.preview(unambiguous)['preview_id'])['version']
+            server.sessions.switch_catalog(sid, version, selected['revision'])
+            plan = server.pipeline.prepare(selected['session_id'], 'package')
+            result = server.pipeline.start(plan['preview_id'], background=False)
+            self.assertEqual(result['status'], 'packaged', result)
+            with ZipFile(result['zip_files'][0]) as archive:
+                self.assertEqual(archive.namelist(), ['SYNTH00002.MAIN.png'])
+                self.assertEqual(archive.read(archive.namelist()[0]), self.bytes)
+
+    def test_desktop_restores_legacy_overflow_without_changing_confirmed_operations(self):
+        from local_app_v3 import LocalServer as ServerV3
+        from local_app_v31 import LocalServer as ServerV31
+        from local_app_v32 import LocalServer as ServerV32
+        from image_zip import sha256
+
+        red = [f'Red-{index:02d}.png' for index in range(1, 13)]
+        blue = ['Blue-01.png', 'Blue-02.png']
+        records = [{'path': name, 'size': len(self.bytes), 'sha256': sha256(self.original)} for name in red + blue]
+        implicit = red[:9] + [red[11], red[9], red[10]]
+        explicit = [red[10], red[11], *red[:7], red[9], red[8], red[7]]
+        explicit_slots = dict(zip(red, ['MAIN', 'PT01', 'PT03', 'PT04', 'PT05', 'PT06',
+                                             'PT07', 'PT08', 'PT09', 'PT11', 'PT20', 'PT99']))
+        common = {'format': 'glassbox-image-order', 'kind': 'confirmed', 'folder_name': 'S100', 'files': records}
+        group_base = {'confirmed': True, 'confirmed_at': '2026-11-24T01:02:03Z', 'excluded': []}
+        for server_type in (ServerV3, ServerV31, ServerV32, LocalServer):
+            with self.subTest(server=server_type.__module__), self.service(server_type) as server:
+                root = self.base / server_type.__module__ / 'S100'
+                root.mkdir(parents=True)
+                for name in red + blue:
+                    (root / name).write_bytes(self.bytes)
+                state = server.sessions.open_root(root)
+                sid, pinned = state['session_id'], state['catalog_version']
+                for version, order in ((1, implicit), (2, explicit)):
+                    red_group = {**group_base, 'id': 'red', 'label': 'Red', 'order': order}
+                    blue_group = {**group_base, 'id': 'blue', 'label': 'Blue', 'order': [blue[0]], 'excluded': [blue[1]]}
+                    manifest = {**common, 'format_version': version, 'groups': [red_group, blue_group]}
+                    if version == 1:
+                        manifest['unassigned'] = []
+                        expected = {name: index for index, name in enumerate(order[:9], 1)}
+                    else:
+                        red_group['slots'] = explicit_slots
+                        blue_group['slots'] = {blue[0]: 'PT03'}
+                        manifest.update(unmarked_policy='keep', untouched=[])
+                        expected = {name: int(slot[2:])+1 if slot != 'MAIN' else 1
+                                    for name, slot in explicit_slots.items() if slot == 'MAIN' or int(slot[2:]) <= 8}
+                    before = server.sessions.file(sid).read_bytes()
+                    with self.assertRaisesRegex(ValueError, 'PT09.*先恢复'):
+                        server.sessions.import_order(sid, manifest, save=False)
+                    self.assertEqual(server.sessions.file(sid).read_bytes(), before)
+
+                    result = json.loads(self.request(server, '/api/import', {'session_id': sid,
+                        'revision': state['revision'], 'order': manifest}))
+                    state = json.loads(self.request(server, '/api/session/' + sid))
+                    overflow = [name for name in order if name not in expected]
+                    self.assertIn(f'{len(overflow)} 张图片超出九格', result['restore_warning'])
+                    self.assertNotIn('restore_warning', state)
+                    self.assertEqual(state['catalog_version'], pinned)
+                    self.assertEqual([row['origin_relative'] for row in state['files'] if row['color'] == 'Red' and row['position'] is None], overflow)
+                    self.assertEqual({row['origin_relative']: row['position'] for row in state['files']
+                                      if row['color'] == 'Red' and row['position'] is not None}, expected)
+                    self.assertEqual([(row['origin_relative'], row['position']) for row in state['files'] if row['color'] == 'Blue'],
+                                     [(blue[0], 1 if version == 1 else 4), (blue[1], None)])
+                    self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()},
+                                     {name: self.bytes for name in red + blue})
+
+                if server_type is LocalServer:
+                    order_file, mapping = self.base / 'legacy-overflow.json', self.base / 'legacy-mapping.json'
+                    order_file.write_text(json.dumps(manifest), encoding='utf8')
+                    mapping.write_text(json.dumps({'Red':['SYNTH00001'], 'Blue':['SYNTH00002']}), encoding='utf8')
+                    packaged = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow.py'), 'package',
+                                               '--workspace', str(server.sessions.workspace), '--root', str(root),
+                                               '--order', str(order_file), '--mapping', str(mapping)],
+                                              capture_output=True, encoding='utf8', timeout=12)
+                    self.assertEqual(packaged.returncode, 0, packaged.stdout + packaged.stderr)
+                    task = json.loads(packaged.stdout)
+                    with ZipFile(Path(task['zip_output']) / task['packages'][0]['name']) as archive:
+                        self.assertEqual(set(archive.namelist()), {f'SYNTH00001.{slot}.png' for slot in explicit_slots.values()}
+                                         | {'SYNTH00002.PT03.png'})
+
+                manifest['groups'][0]['slots'] = {**explicit_slots, red[0]: 'PT100'}
+                with self.assertRaises(HTTPError) as invalid:
+                    self.request(server, '/api/import', {'session_id': sid, 'revision':state['revision'], 'order':manifest})
+                with invalid.exception as refused:
+                    self.assertIn('旧清单槽位无效', json.loads(refused.read())['error'])
+
+    def test_modern_desktop_persists_a_legacy_color_repair_one_slot_at_a_time(self):
+        from local_app_v31 import LocalServer as LegacyServer
+        from pipeline_v32 import Pipeline as RetainedPipeline
+        from session_v32 import Sessions as RetainedSessions
+
+        report = self.base / 'legacy-light-blue.tsv'
+        report.write_text('seller-sku\tasin1\nS100-Light Blue-S\tSYNTH00001\nS100-Blue-S\tSYNTH00002\n', encoding='utf8')
+        root = self.base / 'legacy-layout' / 'S100'
+        root.mkdir(parents=True)
+        for name in ['Photo-1.png', 'Photo-2.png', 'Photo-3.png', 'Photo-4.png', 'Photo-5.png']:
+            (root / name).write_bytes(self.bytes)
+        placements = [('Light Blue', 1), ('LightBlue', 1), ('Light Blue', 2), ('LightBlue', 2), ('Blue', 1)]
+        with self.service(LegacyServer) as legacy:
+            legacy.reports.apply(legacy.reports.preview(report)['preview_id'])
+            draft = legacy.sessions.open_root(root)
+            sid = draft['session_id']
+            old = [{**row, 'color': color, 'position': position}
+                   for row, (color, position) in zip(draft['files'], placements)]
+            self.request(legacy, '/api/save', {'session_id':sid,'revision':draft['revision'],'layout':old})
+
+        with self.service() as modern:
+            session = '/api/session/' + sid
+
+            def layout(*positions):
+                return [{**row, 'position': position} for row, position in zip(old, positions)]
+
+            def save(state, rows, **options):
+                return json.loads(self.request(modern, '/api/save', {'session_id':sid,'revision':state['revision'],
+                                                                   'layout':rows,**options}))
+
+            def refused(request):
+                with self.assertRaises(HTTPError) as rejected:
+                    request()
+                with rejected.exception as failure:
+                    self.assertIn('同色同位置', json.loads(failure.read())['error'])
+
+            loaded = json.loads(self.request(modern, session))
+            self.assertIn('2 处重复槽位', loaded['color_layout_warning'])
+            original_draft = modern.sessions.file(sid).read_bytes()
+            refused(lambda: save(loaded, layout(1, 3, 2, 2, 1), scope={'mode':'colors','colors':['Light Blue']}))
+            refused(lambda: save(loaded, layout(1, 2, 2, 4, 1)))  # Replace an unresolved member.
+            refused(lambda: save(loaded, layout(1, 2, 3, 3, 1)))  # Move a whole duplicate group.
+            self.assertEqual(modern.sessions.file(sid).read_bytes(), original_draft)
+
+            scope = {'mode':'colors','colors':['Blue']}
+            retained = RetainedPipeline(RetainedSessions(modern.sessions.workspace))
+            frozen = retained.prepare(sid, 'organize', scope=scope)
+            refused(lambda: self.request(modern, '/api/run', {'preview_id':frozen['preview_id']}))
+            first = save(loaded, layout(1, 3, 2, 2, 1))
+            self.assertIn('1 处重复槽位', first['color_layout_warning'])
+            self.assertNotIn('color_layout_warning', json.loads(modern.sessions.file(sid).read_bytes()))
+            reloaded = json.loads(self.request(modern, session))
+            self.assertEqual(reloaded['files'], first['files'])
+            self.assertEqual([(row['color'], row['position']) for row in reloaded['files']],
+                             [('Light Blue',1),('LightBlue',3),('Light Blue',2),('LightBlue',2),('Blue',1)])
+            refused(lambda: save(reloaded, layout(1, 1, 2, 4, 1)))  # A removed group cannot be restored.
+            refused(lambda: self.request(modern, '/api/preview', {'session_id':sid,'revision':reloaded['revision'],
+                                                                'action':'organize','scope':scope}))
+            slot_plan = json.loads(self.request(modern, '/api/slot-preview', {'session_id':sid,
+                'revision':reloaded['revision'],'action':'package','colors':['Blue'],'slots':['MAIN'],
+                'output_root':str(self.output)}))
+            self.assertEqual([row['target'] for row in slot_plan['entries']], ['SYNTH00002.MAIN.png'])
+
+            second = save(reloaded, layout(1, 3, 2, 4, 1))
+            self.assertNotIn('color_layout_warning', second)
+            self.assertEqual([(row['color'], row['position']) for row in second['files']],
+                             [('Light Blue',1),('Light Blue',3),('Light Blue',2),('Light Blue',4),('Blue',1)])
+            plan = json.loads(self.request(modern, '/api/preview', {'session_id':sid,'revision':second['revision'],
+                                                                  'action':'organize'}))
+            self.assertEqual(len(plan['summary']), 5)
+            self.assertEqual({path.name:path.read_bytes() for path in root.iterdir()},
+                             {f'Photo-{index}.png':self.bytes for index in range(1,6)})
+
+    def test_v1_manifest_ignores_only_extensions_the_offline_page_could_not_list(self):
+        from image_zip import sha256
+
+        ignored = [self.root / 'Red edit.psd', self.root / 'Red source.jfif']
+        ignored[0].write_bytes(b'synthetic Photoshop working copy')
+        Image.new('RGB', (9, 7), 'green').save(ignored[1], format='JPEG')
+        state = self.sessions.open_root(self.root)
+        sid = state['session_id']
+        files = [{'path': self.original.name, 'size': len(self.bytes), 'sha256': sha256(self.original)}]
+        manifest = {'format': 'glassbox-image-order', 'format_version': 1, 'tool_version': '1.0.0',
+                    'kind': 'confirmed', 'folder_name': self.root.name, 'product': 'S100', 'files': files,
+                    'unassigned': [], 'groups': [{'id': 'red', 'label': 'Red', 'order': [self.original.name],
+                        'excluded': [], 'confirmed': True, 'confirmed_at': '2026-11-24T01:02:03Z'}]}
+        baseline = {path: path.read_bytes() for path in (self.original, *ignored)}
+        with self.service() as server:
+            restored = json.loads(self.request(server, '/api/import', {'session_id': sid,
+                                'revision': state['revision'], 'order': manifest}))
+        after = {Path(row['source_path']): row for row in restored['files']}
+        self.assertEqual(after[self.original]['position'], 1)
+        before = {Path(row['source_path']): row for row in state['files']}
+        self.assertEqual([after[path] for path in ignored], [before[path] for path in ignored])
+
+        order, mapping = self.base / 'v1-order.json', self.base / 'v1-mapping.json'
+        order.write_text(json.dumps(manifest), encoding='utf8')
+        mapping.write_text(json.dumps({'Red': ['SYNTH00001']}), encoding='utf8')
+        command = [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow.py'), 'package',
+                   '--workspace', str(self.sessions.workspace), '--root', str(self.root),
+                   '--order', str(order), '--mapping', str(mapping)]
+        result = subprocess.run(command, capture_output=True, encoding='utf8', timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        published = json.loads(result.stdout)
+        with ZipFile(Path(published['zip_output']) / published['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+            self.assertEqual(archive.read(archive.namelist()[0]), self.bytes)
+        self.assertEqual({path: path.read_bytes() for path in baseline}, baseline)
+
+        known = self.root / 'new.gif'
+        Image.new('RGB', (9, 7), 'blue').save(known)
+        refused = subprocess.run(command, capture_output=True, encoding='utf8', timeout=15)
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertIn(known.name, json.loads(refused.stdout)['error'])
+        current = self.sessions.open_root(self.root)
+        with self.service() as server:
+            with self.assertRaises(HTTPError) as rejected:
+                self.request(server, '/api/import', {'session_id': current['session_id'],
+                                                      'revision': current['revision'], 'order': manifest})
+            with rejected.exception as response:
+                self.assertIn('旧清单图片数量不一致', json.loads(response.read())['error'])
+
+    def test_retained_save_resolves_the_original_sku_and_refuses_ambiguous_case(self):
+        from local_app_v3 import LocalServer as ServerV3
+        from local_app_v31 import LocalServer as ServerV31
+
+        report = self.base / 'ambiguous-case.tsv'
+        report.write_text('seller-sku\tasin1\nME123-Red-S\tSYNTH00001\nme123-Red-S\tSYNTH00002\n'
+                          'ME124-Red-S\tSYNTH00003\n', encoding='utf8')
+        for server_type in (ServerV3, ServerV31):
+            with self.subTest(version=server_type.__module__), self.service(server_type) as server:
+                catalog = Reports(server.sessions)
+                catalog.apply(catalog.preview(report)['preview_id'])
+                root = self.base / server_type.__module__ / 'ME123'
+                root.mkdir(parents=True)
+                (root / 'Red-1.png').write_bytes(self.bytes)
+                state = server.sessions.open_root(root)
+                sid = state['session_id']
+                draft = server.sessions.file(sid)
+                before = draft.read_bytes()
+                payload = {'session_id': sid, 'revision': state['revision'], 'layout': state['files']}
+                with self.assertRaises(HTTPError) as ambiguous:
+                    self.request(server, '/api/save', {**payload, 'product': 'Me123'})
+                with ambiguous.exception as refused:
+                    self.assertEqual(refused.code, 400)
+                    self.assertIn('找不到唯一款号/SKU', json.loads(refused.read())['error'])
+                self.assertEqual(draft.read_bytes(), before)
+
+                exact = json.loads(self.request(server, '/api/save', {**payload, 'product': 'me123'}))
+                self.assertEqual(exact['product'], 'me123')
+                unique = json.loads(self.request(server, '/api/save', {**payload, 'revision': exact['revision'],
+                                          'product': 'mE124-red-s'}))
+                self.assertEqual(unique['product'], 'ME124')
+                self.assertEqual(server.sessions.load(sid)['product'], 'ME124')
+                options = {'output_root': self.output} if server_type is ServerV31 else {}
+                plan = server.pipeline.prepare(sid, 'package', **options)
+                task = server.pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(task['status'], 'packaged', task)
+                with ZipFile(task['zip_files'][0]) as archive:
+                    self.assertEqual(archive.namelist(), ['SYNTH00003.MAIN.png'])
+                    self.assertEqual(archive.read('SYNTH00003.MAIN.png'), self.bytes)
+
     def test_retained_services_serve_the_displayed_zip_after_another_review(self):
+        from local_app_v31 import LocalServer as ServerV31
         from local_app_v32 import LocalServer as ServerV32
         from local_app_v33 import LocalServer as ServerV33
 
-        for server_type in (ServerV32, ServerV33):
+        for server_type in (ServerV31, ServerV32, ServerV33):
             with self.subTest(version=server_type.__module__), self.service(server_type) as server:
                 root = self.base / server_type.__module__ / 'S100'
                 root.mkdir(parents=True)
                 (root / 'Red-1.png').write_bytes(self.bytes)
                 sid = server.sessions.open_root(root)['session_id']
                 pipeline = server.pipeline
-                if server_type is ServerV32:
-                    plan = pipeline.prepare(sid, 'images', output_root=self.output)
-                else:
+                if server_type is ServerV33:
                     plan = pipeline.exports.prepare(sid, 'images', colors=['Red'], slots=['MAIN'], output_root=self.output)
+                else:
+                    plan = pipeline.prepare(sid, 'images', output_root=self.output)
                 images = pipeline.start(plan['preview_id'], background=False)
                 self.assertEqual(images['status'], 'images-ready', images)
                 job = images['task_id']
@@ -648,12 +1171,38 @@ Sessions(sys.argv[2]).load(sys.argv[3])
                 with ZipFile(io.BytesIO(second_bytes)) as zipped:
                     self.assertEqual(zipped.namelist(), ['SYNTH00001.MAIN.png', 'SYNTH00001.PT01.png'])
 
+                if server_type is ServerV31:
+                    receipt = pipeline.task_path(job) / ('pack-' + first['pack_preview_id'] + '.json')
+                    saved = json.loads(receipt.read_bytes())
+                    saved.pop('packages')
+                    receipt.write_text(json.dumps(saved), encoding='utf8')
+                    self.assertEqual(self.request(server, first_url), first_bytes)
+                    for folder in (first['zip_output'], second['zip_output'], None):
+                        data = {'job_id': job}
+                        if folder:
+                            data['version'] = Path(folder).name
+                        expected_folder = folder or second['zip_output']
+                        with patch('local_app_v31.os.startfile', create=True) as open_folder:
+                            opened = json.loads(self.request(server, '/api/open-output', data))
+                        self.assertEqual(opened['path'], expected_folder)
+                        if os.name == 'nt':
+                            open_folder.assert_called_once_with(expected_folder)
+                    with self.assertRaises(HTTPError) as missing:
+                        self.request(server, download + '?version=ZIP-000000000000')
+                    self.assertEqual(missing.exception.code, 400)
+                    missing.exception.close()
+
                 old_path = pipeline.task_path(job) / 'S100_ASIN_01.zip'
                 old_path.write_bytes(first_bytes)
                 old_task = {'task_id': job, 'zip_files': [str(old_path)],
                             'packages': [{**first['packages'][0], 'name': 'images-001.zip'}]}
                 with patch.object(pipeline, 'task', return_value=old_task):
                     self.assertEqual(self.request(server, download), first_bytes)
+                if server_type is ServerV31:
+                    old_task.pop('packages')
+                    with patch.object(pipeline, 'task', return_value=old_task):
+                        self.assertEqual(self.request(server, download + '?' + urlencode({'version': old_path.parent.name})),
+                                         first_bytes)
 
 
 if __name__ == '__main__':

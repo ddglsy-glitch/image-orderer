@@ -222,6 +222,68 @@ class OutputRecoveryEdgesTests(unittest.TestCase):
                 completed = self.pipeline.retry_package(job_id, background=False)
                 self.assertEqual(completed['status'], 'images-ready', completed)
 
+    def test_ordinary_asin_copy_failure_keeps_rewritten_partial(self):
+        plan = self.plan()
+        changed = b'synthetic synchronized contents'
+        observed = []
+        def inspect(path):
+            path = Path(path)
+            if path.suffix == '.partial' and not observed:
+                path.write_bytes(changed)
+                observed.append((path, path.stat().st_ino))
+            return sha256(path)
+
+        with patch('pipeline_v32.sha256', side_effect=inspect):
+            result = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(result['status'], 'package-failed', result)
+        path, file_id = observed[0]
+        self.assertTrue(path.is_file())
+        self.assertEqual((path.stat().st_ino, path.read_bytes()), (file_id, changed))
+        blocked = self.pipeline.retry_package(plan['job_id'], background=False)
+        self.assertEqual(blocked['status'], 'package-failed', blocked)
+        parked = self.root / 'retained contents'
+        path.rename(parked)
+        recovered = self.pipeline.retry_package(plan['job_id'], background=False)
+        self.assertEqual(recovered['status'], 'images-ready', recovered)
+        self.assertEqual(sha256(next(Path(recovered['images_dir']).iterdir())), self.red_hash)
+        self.assertEqual((parked.stat().st_ino, parked.read_bytes()), (file_id, changed))
+
+    def test_retired_stage_rechecks_ordinary_image_and_zip_partials_at_removal(self):
+        import archive_stage
+        for action, boundary in [('images', 'during-image-copy'), ('package', 'during-slot-zip')]:
+            with self.subTest(action=action):
+                plan = self.plan(action)
+                self.hard_exit(plan, boundary)
+                job_id = plan['job_id']
+                fingerprint = archive_stage.file_fingerprint
+                observed = []
+                parked = self.root / (action + '-approved')
+                changed = self.root / (action + '-new')
+                def synchronize(path):
+                    previous = fingerprint(path)
+                    if not observed and path.suffix == '.partial' and any('-retired-' in p.name for p in path.parents):
+                        changed.write_bytes(path.read_bytes())
+                        changed_id = changed.stat().st_ino
+                        self.assertNotEqual(changed_id, previous[1])
+                        path.rename(parked)
+                        changed.rename(path)
+                        observed.append((path, changed_id))
+                    return previous
+
+                with patch.object(archive_stage, 'file_fingerprint', side_effect=synchronize):
+                    failed = self.pipeline.retry_package(job_id, background=False)
+                self.assertEqual(len(observed), 1)
+                path, new_id = observed[0]
+                self.assertTrue(path.is_file())
+                self.assertEqual((path.stat().st_ino, path.read_bytes()), (new_id, parked.read_bytes()))
+                self.assertEqual(failed['status'], 'package-failed', failed)
+                path.rename(changed)
+                parked.rename(path)
+                complete = self.pipeline.retry_package(job_id, background=False)
+                self.assertEqual(complete['status'], 'images-ready' if action == 'images' else 'packaged', complete)
+                self.assertTrue(changed.is_file())
+
+
     def test_interrupted_image_stage_initialization_is_safely_removed(self):
         plan = self.plan()
         job_id = plan['job_id']

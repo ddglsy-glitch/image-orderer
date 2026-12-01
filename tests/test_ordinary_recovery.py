@@ -41,11 +41,13 @@ sys.path.insert(0, scripts)
 from archive_stage import AppendOnly
 from pipeline_v34 import Pipeline
 from session_v34 import Sessions
+import pipeline_v3
 import pipeline_v32
 
 pipeline = Pipeline(Sessions(workspace))
 target = Path(target)
 rename, write, durable = Path.rename, AppendOnly.write, pipeline_v32.durable_json
+move_picture = pipeline_v3.move_picture_verified
 
 def exit_during_zip_write(writer, data):
     written = write(writer, data)
@@ -58,14 +60,18 @@ def exit_at_rename(path, destination):
     if boundary in {'before-ordinary-publication', 'before-reviewed-publication',
                     'before-ordinary-retry-publication'} and destination == target:
         os._exit(73)
-    if boundary == 'during-undo-resume' and destination == target and path.suffix == '.tmp':
-        os._exit(73)
     result = rename(path, destination)
     if boundary == 'cleanup-retired' and path == target and '-retired-' in destination.name:
         os._exit(73)
     if boundary in {'after-ordinary-publication', 'after-reviewed-publication'} and destination == target:
         os._exit(73)
-    if boundary in {'during-undo', 'during-ordinary-move'} and path == target and destination.suffix == '.tmp':
+    return result
+
+def exit_at_picture_move(path, destination, entry):
+    if boundary == 'during-undo-resume' and destination == target and path.suffix == '.tmp':
+        os._exit(73)
+    result = move_picture(path, destination, entry)
+    if path == target and destination.suffix == '.tmp':
         os._exit(73)
     return result
 
@@ -88,7 +94,7 @@ elif boundary in {'cleanup-retired', 'before-ordinary-retry-publication'}:
     with patch.object(Path, 'rename', exit_at_rename):
         pipeline.retry_package(token, background=False)
 elif boundary == 'during-ordinary-move':
-    with patch.object(Path, 'rename', exit_at_rename):
+    with patch.object(pipeline_v3, 'move_picture_verified', exit_at_picture_move):
         pipeline.start(token, background=False)
 elif boundary == 'after-ordinary-journal':
     with patch.object(pipeline, '_resume_zip_cleanup', exit_after_success):
@@ -112,7 +118,7 @@ elif boundary == 'after-undo-state':
     with patch.object(pipeline_v32, 'durable_json', exit_after_undo_state):
         pipeline.undo(token)
 else:
-    with patch.object(Path, 'rename', exit_at_rename):
+    with patch.object(pipeline_v3, 'move_picture_verified', exit_at_picture_move):
         pipeline.undo(token)
 """
 
@@ -611,6 +617,29 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assert_zip(recovered)
         self.assertFalse(stage.exists())
         self.assertFalse(any('cleanup' in key for key in recovered))
+
+    def test_public_zip_cleanup_keeps_staged_member_bytes_with_a_new_archive_comment(self):
+        plan = self.plan()
+        job_id = plan['job_id']
+        delivery = Path(plan['delivery_root'])
+        self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
+        stage = self.output / ('.building-zip-' + job_id)
+        shutil.copytree(delivery, stage / PAYLOAD)
+        self.stop_child(job_id, 'after-adoption-journal', delivery)
+        staged, = (stage / PAYLOAD).glob('*.zip')
+        original, = delivery.glob('*.zip')
+        public_hash = sha256(original)
+        with ZipFile(staged, 'a') as archive:
+            archive.comment = b'synthetic local annotation'
+        changed = staged.read_bytes()
+        recovered = self.pipeline.task(job_id)
+        self.assert_zip(recovered)
+        retained = [p for folder in self.output.glob(stage.name + '*') for p in folder.rglob(staged.name)]
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(retained[0].read_bytes(), changed)
+        self.assertEqual(sha256(original), public_hash)
+        self.assertIn('暂存清理未完成', recovered['warning'])
+
 
     def test_ordinary_status_recovery_serializes_against_cli_retry(self):
         plan = self.plan()

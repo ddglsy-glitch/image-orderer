@@ -7,11 +7,14 @@ import os
 import re
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import catalog_data
 import image_zip
+import scope_v32
+from archive_stage import file_fingerprint
 from image_validation import inspect_image
 from image_zip import InputError, color_key, load_json, require, sha256
 from rename_files import durable_json, valid_name
@@ -35,7 +38,17 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def set_layout_row(row, color, position):
+    if catalog_data.color_spelling(row['color'] or '') != catalog_data.color_spelling(color or ''):
+        row['color_selected_at'] = now()
+    row.update(color=color, position=position)
+
+
 class DraftUnavailable(InputError):
+    pass
+
+
+class CatalogUnavailable(InputError):
     pass
 
 
@@ -77,6 +90,14 @@ def archive_directory(root):
     return root.parent / generated_component(root.name, suffix)
 
 
+def require_output_outside_sources(output, root, allowed=()):
+    root = Path(root)
+    output = Path(output).resolve()
+    require(not any(output.is_relative_to(Path(path).resolve())
+                    for path in (root, archive_directory(root), *allowed)),
+            "输出目录必须位于原图和备用目录之外")
+
+
 def available_copy_name(source, reserved):
     name = source.name
     number = 2
@@ -96,6 +117,12 @@ def position(value):
     return 1 if value == "MAIN" else int(value[2:]) + 1
 
 
+def legacy_position(value):
+    require(isinstance(value, str) and (value == "MAIN" or re.fullmatch(r"PT(?:0[1-9]|[1-9][0-9])", value)),
+            f"旧清单槽位无效：{value}")
+    return 1 if value == "MAIN" else int(value[2:]) + 1
+
+
 def infer_product(catalog, folder_name):
     match = re.match(r"^[A-Za-z]+\d[A-Za-z0-9_]*", folder_name)
     if match:
@@ -104,6 +131,10 @@ def infer_product(catalog, folder_name):
         except InputError:
             pass
     return ""
+
+
+def is_drop_import_root(root, workspace):
+    return Path(root).resolve().parent == workspace / 'drop-imports-v34'
 
 
 def infer_color_match(filename, colors):
@@ -136,16 +167,28 @@ def path_key(path):
     return os.path.normcase(str(Path(path).absolute())).casefold()
 
 
+def index_photo_paths(rows):
+    indexed = {}
+    for row in rows:
+        path = row['source_path']
+        key = path_key(path)
+        if key in indexed:
+            previous = indexed[key]['source_path']
+            raise InputError(f'无法区分以下图片路径，请核对文件名后重新打开：{previous}、{path}')
+        indexed[key] = row
+    return indexed
+
+
 def photo_inventory(rows, path_field="source_path"):
     return {path_key(row[path_field]): (row["file_id"], row["size"], row["sha256"]) for row in rows}
 
 
-def restore_v1_membership(data, actual, assignments):
+def restore_v1_membership(data, actual, assignments, inventory_only):
     """Restore the color of ranked, excluded and waiting images in a v1 layout."""
     labels, membership = {}, {}
 
     def assign(path, group_id):
-        require(isinstance(path, str) and path in actual and (group_id is None or group_id in labels),
+        require(isinstance(path, str) and (path in actual or path in inventory_only) and (group_id is None or group_id in labels),
                 "旧清单颜色分组无效")
         require(membership.setdefault(path, group_id) == group_id, "旧清单图片分组冲突")
 
@@ -164,7 +207,8 @@ def restore_v1_membership(data, actual, assignments):
             require(group_id is None or isinstance(group_id, str), "旧草稿颜色分组无效")
             assign(path, group_id)
     for path, group_id in membership.items():
-        assignments[actual[path]["id"]]["color"] = labels.get(group_id)
+        if path in actual:
+            assignments[actual[path]["id"]]["color"] = labels.get(group_id)
 
 
 def check_file(row, allowed):
@@ -218,7 +262,23 @@ def scan_photo(path, root, known):
     return row
 
 
+def require_color_confirmation(row):
+    candidates = row.get('color_candidates')
+    require(row['color'] or not candidates,
+            f"请先确认图片颜色：{Path(row['source_path']).name}（{' / '.join(candidates or [])}）")
+
+
+def require_safe_retained_product_change(state, product):
+    if product != state['product']:
+        require(not (state.get('product_proof') or state.get('exact_product_catalog_version')
+                     or state.get('drop_product_conflicts')),
+                '此草稿已有款号确认依据，请使用当前版本图序确认款号')
+
+
 class Sessions:
+    records_product_proof = False
+    supports_scoped_exports = False
+
     @staticmethod
     def lock_root(root, *, required=True):
         from root_journal import transaction
@@ -251,8 +311,20 @@ class Sessions:
         require(path.is_file(), "找不到这个任务，请重新选择目录")
         return load_json(path)
 
+    def lock_draft_evidence(self):
+        from task_journal import transaction
+        return transaction(self.directory / 'draft-evidence')
+
+    @contextmanager
+    def verify_product_for_publication(self, verify):
+        # A different draft may confirm an external source while this batch is
+        # building. Keep the final evidence check and delivery in one order.
+        with self.lock_draft_evidence():
+            verify()
+            yield
+
     def persist(self, state):
-        with self.lock, self.lock_root(state['root']):
+        with self.lock, self.lock_root(state['root']), self.lock_draft_evidence():
             path = self.file(state["session_id"])
             path.parent.mkdir(parents=True, exist_ok=True)
             state["updated_at"] = now()
@@ -265,11 +337,20 @@ class Sessions:
                 return {"version": None, "source": {}, "products": {}, "sku_lookup": {}, "all_colors": []}
             version = load_json(pointer)["version"]
         require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
-        if version not in self.catalog_cache:
-            path = self.workspace / "catalogs" / version / "catalog.json"
-            require(path.is_file(), "任务所用的商品数据版本找不到")
-            self.catalog_cache[version] = load_json(path)
-        return self.catalog_cache[version]
+        path = self.workspace / "catalogs" / version / "catalog.json"
+        try:
+            stamp = file_fingerprint(path)
+            cached = self.catalog_cache.get(version)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            data = catalog_data.read_catalog_version(path, version)
+            require(file_fingerprint(path) == stamp, "读取期间商品数据发生变化，请重试")
+        except FileNotFoundError as exc:
+            raise CatalogUnavailable("任务所用的商品数据版本找不到") from exc
+        except (OSError, ValueError) as exc:
+            raise CatalogUnavailable(f"无法读取商品数据版本 {version}：{exc}") from exc
+        self.catalog_cache[version] = stamp, data
+        return data
 
     def catalog_public(self, version=None):
         data = self.catalog(version)
@@ -299,15 +380,26 @@ class Sessions:
     def session_paths(self):
         return self.directory.glob("*/session.json")
 
-    def open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
-                  product_override=None, catalog_version=None, product_inventory=None, product_proof=None,
-                  file_snapshot=None):
+    def open_root(self, root, **options):
+        from task_journal import require_recovered_sources
+
         root = Path(root).resolve()
         require(root.is_dir(), "原图目录不存在")
         require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
+        committing_drop = options.get('initial_rows') is not None and bool(options.get('receipt'))
+        with self.lock, self.lock_root(root):
+            require_recovered_sources(self.workspace, [root], allow_own_drops=committing_drop)
+            return self._open_root(root, **options)
+
+    def _open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
+                   product_override=None, catalog_version=None, product_inventory=None, product_proof=None,
+                   file_snapshot=None, finalize=None):
         root_file_id = identity(root)
         catalog = self.catalog(catalog_version)
-        product = infer_product(catalog, root.name) if product_override is None else product_override
+        product = product_override
+        if product is None:
+            # The copied folder name can come from just the first of several source products.
+            product = "" if is_drop_import_root(root, self.workspace) else infer_product(catalog, root.name)
         colors = list(catalog["products"].get(product, {}).get("colors", {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + catalog["all_colors"]))
         files, counters = [], {}
@@ -324,6 +416,7 @@ class Sessions:
             row["position"] = n if n and n <= 9 else None
             files.append(row)
         require(files, "这个目录没有可识别的图片文件")
+        index_photo_paths(files)
         if file_snapshot is not None:
             require(len(files) == len(file_snapshot) and photo_inventory(files) == photo_inventory(file_snapshot),
                     '拖入图片的身份或内容已变化，请重新拖入')
@@ -343,6 +436,8 @@ class Sessions:
             state["drop_receipts"] = [receipt]
         if product_proof is not None:
             state["product_proof"] = {**product_proof, "product": product}
+        if finalize is not None:
+            finalize(state)
         require(identity(root) == root_file_id, '原图目录在读取期间已变化，请重新打开')
         self.persist(state)
         return state
@@ -369,10 +464,24 @@ class Sessions:
         expected = {path_key(f["source_path"]) for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root.resolve())}
         require(actual == expected, "原目录图片清单变化，请重新读取目录或恢复对应草稿")
 
+    @staticmethod
+    def require_legacy_editable_scope(state):
+        require(scope_v32.normalize(state.get('scope'))['mode'] == 'all',
+                '旧版图序无法保存指定颜色草稿，请使用当前版本图序继续排图。')
+
+    def version_for_update(self, state, payload):
+        version = payload.get('catalog_version', state['catalog_version'])
+        if not version and payload.get('product') and (
+                not self.records_product_proof or payload.get('confirm_product') is not False):
+            version = self.catalog()['version']
+            require(version, '请先导入商品报告，再确认款号')
+        return version
+
     def update(self, session_id, payload, *, save=True):
         with self.lock, self.lock_session(session_id):
             require(session_id not in self.busy, "该任务正在执行，请稍候")
             state = self.load(session_id)
+            self.require_legacy_editable_scope(state)
             require(payload.get("revision") == state["revision"], "页面数据已过期，请刷新任务后重试")
             rows = payload.get("layout")
             require(isinstance(rows, list) and len(rows) == len(state["files"]), "图片布局不完整")
@@ -389,17 +498,20 @@ class Sessions:
                     key = (color_key(color), n)
                     require(key not in positions, f"同色同位置有多张图片：{color} {slot(n)}")
                     positions.add(key)
-                original[uid].update(color=color, position=n)
-            version = payload.get("catalog_version", state["catalog_version"])
+                set_layout_row(original[uid], color, n)
+            version = self.version_for_update(state, payload)
             if version:
                 self.catalog(version)
             product = payload.get("product", state["product"])
             if product != state["product"]:
-                data = self.catalog(version)
-                product = catalog_data.resolve_product(data, product)
+                require(isinstance(product, str), '请输入款号或 seller SKU')
+                if product:
+                    product = catalog_data.resolve_product(self.catalog(version), product)
+                require_safe_retained_product_change(state, product)
             extra = payload.get("extra_colors", state["extra_colors"])
             require(isinstance(extra, list) and all(isinstance(c, str) and color_key(c) for c in extra), "新增颜色列表无效")
-            state.update(product=product, catalog_version=version, extra_colors=list(dict.fromkeys(extra)),
+            state.update(files=[original[row['id']] for row in rows], product=product,
+                         catalog_version=version, extra_colors=list(dict.fromkeys(extra)),
                          mode="click" if payload.get("mode") == "click" else "drag",
                          display="slots" if payload.get("display") == "slots" else "numbers",
                          active_color=payload.get("active_color"))
@@ -409,6 +521,9 @@ class Sessions:
             return state
 
     def export(self, state, *, confirmed=False):
+        if not self.supports_scoped_exports:
+            self.require_legacy_editable_scope(state)
+        index_photo_paths(state['files'])
         groups = []
         colors = list(dict.fromkeys(f["color"] for f in state["files"] if f["position"] is not None))
         for i, color in enumerate(colors):
@@ -437,7 +552,8 @@ class Sessions:
                    else "页面数据已过期，请重新载入任务")
         require(type(revision) is int and revision == state["revision"], message)
 
-    def import_order(self, session_id, data, *, preserve_scope=False, save=True, expected_revision=None):
+    def import_order(self, session_id, data, *, preserve_scope=False, save=True, expected_revision=None,
+                     retain_unselected=None):
         with self.lock, self.lock_session(session_id):
             state = self.load(session_id)
             if expected_revision is not None:
@@ -455,14 +571,15 @@ class Sessions:
             require(session_id not in self.busy, "任务正在执行")
             self.verify(state)
             require(data.get("format") == "glassbox-image-order" and data.get("format_version") in {1, 2, 3}, "不支持的清单格式")
-            actual = {Path(f["source_path"]).relative_to(Path(state["root"])).as_posix(): f
-                      for f in state["files"] if Path(f["source_path"]).is_relative_to(Path(state["root"]))}
             by_id = {f["id"]: f for f in state["files"]}
             assignments = {}
+            overflow = []
             if data["format_version"] == 3:
                 require(data.get("source_root") == state["root"], "清单原图目录不一致，请选择正确目录")
+                if retain_unselected is not None:
+                    retain_unselected(state)
                 source_records = data.get("files", [])
-                by_path = {path_key(f["source_path"]): f for f in state["files"]}
+                by_path = index_photo_paths(state["files"])
                 require(len(source_records) == len(state["files"]), "图片数量不一致")
                 seen = set()
                 for row in source_records:
@@ -478,43 +595,62 @@ class Sessions:
                     assignments[found["id"]] = {"id": found["id"], "color": row.get("color"), "position": n}
             else:
                 require(data.get("folder_name") == Path(state["root"]).name, "清单文件夹名称不一致")
-                records = data.get("files", [])
+                root = Path(state['root'])
+                legacy_v1 = data['format_version'] == 1
+                actual = {}
+                for row in state['files']:
+                    path = Path(row['source_path'])
+                    if path.is_relative_to(root) and (not legacy_v1 or path.suffix.lower() in image_zip.V1_PHOTO_EXT):
+                        actual[path.relative_to(root).as_posix()] = row
+                inventory_only = image_zip.legacy_inventory_only(root, data)
+                records = [row for row in data.get("files", []) if row['path'] not in inventory_only]
                 require(len(records) == len(actual), "旧清单图片数量不一致")
                 seen = set()
                 for row in records:
                     f = actual.get(row["path"])
                     require(f and row["path"] not in seen and f["sha256"] == row.get("sha256") and f["size"] == row.get("size"), "旧清单图片缺失或内容变化")
                     seen.add(row["path"])
-                assignments = {f["id"]: {"id": f["id"], "color": f["color"], "position": None} for f in state["files"]}
+                restored_ids = {row['id'] for row in actual.values()}
+                assignments = {uid: {'id': uid, 'color': row['color'],
+                                     'position': row['position'] if save and uid not in restored_ids else None}
+                               for uid, row in by_id.items()}
                 chosen = set()
                 for group in data.get("groups", []):
-                    for i, path in enumerate(group["order"]):
+                    slots = group.get("slots", {})
+                    require(isinstance(slots, dict), "旧清单槽位记录无效")
+                    occupied = set()
+                    for rank, path in enumerate(group["order"], 1):
                         require(path in actual and path not in chosen, "旧清单源图重复或不存在")
                         chosen.add(path)
-                        n = position(group.get("slots", {}).get(path, slot(i + 1)))
+                        n = legacy_position(slots[path]) if path in slots else rank
+                        require(n not in occupied, f"旧清单中颜色 {group['label']} 的槽位重复")
+                        occupied.add(n)
                         f = actual[path]
+                        if n > 9:
+                            require(save, "旧确认清单包含 PT09 或更后槽位，请先恢复为草稿并核对额外图后重新确认")
+                            overflow.append(f["id"])
+                            n = None
                         assignments[f["id"]] = {"id": f["id"], "color": group["label"], "position": n}
                 if data["format_version"] == 1:
-                    restore_v1_membership(data, actual, assignments)
-            version = data.get("catalog_version")
+                    restore_v1_membership(data, actual, assignments, inventory_only)
+                for uid in overflow:
+                    assignments[uid] = assignments.pop(uid)
+            # Restoring a layout keeps the draft's confirmed report. A CLI
+            # run from an approved manifest can still use its frozen report.
+            version = data.get("catalog_version") if not save else None
             if version:
-                self.catalog(version)  # Verify before updating the stored session.
+                self.catalog(version)
                 state["catalog_version"] = version
             ui = dict(data.get("ui", {}))
             if data["format_version"] == 2:
                 for old, current in (("extra", "extra_colors"), ("active", "active_color")):
                     if old in ui:
                         ui.setdefault(current, ui[old])
-            # Update operates on the stored version; persist the catalog pin only after all layout checks succeed.
             payload = {**ui, "revision": state["revision"], "layout": list(assignments.values()),
-                       "catalog_version": version or state["catalog_version"], "product": self.import_product(state, data),
+                       "catalog_version": state["catalog_version"], "product": self.import_product(state, data),
                        "confirm_product": False}
-            if not save:
-                return (self.update(session_id, payload, preserve_scope=True, save=False) if preserve_scope
-                        else self.update(session_id, payload, save=False))
-            updated = (self.update(session_id, payload, preserve_scope=True) if preserve_scope
-                       else self.update(session_id, payload))
-            if version:
-                updated["catalog_version"] = version
-                self.persist(updated)
-            return updated
+            restored = (self.update(session_id, payload, preserve_scope=True, save=save) if preserve_scope
+                        else self.update(session_id, payload, save=save))
+            if overflow:
+                return {**restored, "restore_warning": f"已恢复九格内的原槽位和空格。旧清单有 {len(overflow)} 张图片超出九格，已按清单顺序放在额外区。请在整理或出图前核对。"}
+            return restored

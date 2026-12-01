@@ -1,6 +1,8 @@
 """Exercise a real interrupted organize transaction with synthetic local images."""
 from pathlib import Path
+import json
 import os
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,7 +11,8 @@ from unittest.mock import patch
 from PIL import Image
 
 DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
-sys.path.insert(0, str(Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()))
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+sys.path.insert(0, str(SCRIPTS))
 
 from drops_v34 import Drops
 from image_zip import InputError, load_json, sha256
@@ -56,6 +59,42 @@ class RecoveryWithNewPhotosTests(unittest.TestCase):
 
     def organize_record(self, job_id):
         return load_json(self.pipeline.task_path(job_id) / 'organize-record.json')
+
+    def test_interrupted_main_rename_blocks_new_drafts_but_existing_draft_can_resume(self):
+        alternative = self.image('Red (2).png', 76)
+        self.original = self.sessions.open_root(self.root)
+        self.sid = self.original['session_id']
+        job_id = self.interrupt_organize()
+        staged = Path(self.organize_record(job_id)['entries'][0]['temporary'])
+        before = self.sessions.file(self.sid).read_bytes()
+        drafts = set(self.sessions.session_paths())
+        alternative_bytes = alternative.read_bytes()
+
+        for entry in ('workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
+            with self.subTest(entry=entry):
+                rejected = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / entry), 'open',
+                                           '--workspace', str(self.sessions.workspace), '--root', str(self.root)],
+                                          capture_output=True, encoding='utf8', timeout=15)
+                self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+                self.assertIn(job_id, json.loads(rejected.stdout)['error'])
+
+        drag = self.drops.preview([str(self.root)])
+        with self.assertRaisesRegex(InputError, job_id):
+            self.drops.apply(drag['preview_id'], 'new')
+        resumed = self.drops.apply(drag['preview_id'], 'resume')['session']
+        self.assertEqual(resumed['session_id'], self.sid)
+        self.assertEqual(self.sessions.file(self.sid).read_bytes(), before)
+        self.assertEqual(set(self.sessions.session_paths()), drafts)
+        self.assertTrue(staged.is_file())
+        self.assertEqual(alternative.read_bytes(), alternative_bytes)
+
+        unrelated = self.root.with_name('Unrelated images')
+        unrelated.mkdir()
+        Image.new('RGB', (5, 4), 'white').save(unrelated / 'White.png')
+        self.assertEqual(len(self.sessions.open_root(unrelated)['files']), 1)
+        self.pipeline.undo(job_id)
+        restored = self.sessions.open_root(self.root)
+        self.assertEqual([row['position'] for row in restored['files'] if row['color'] == 'Red'], [1, 2])
 
     def test_resume_recover_and_append_with_unregistered_photo_on_disk(self):
         job_id = self.interrupt_organize()

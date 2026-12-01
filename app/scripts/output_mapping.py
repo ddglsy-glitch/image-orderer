@@ -9,7 +9,7 @@ from session_v3 import DraftUnavailable, read_draft_record
 from session_v33 import Sessions as ProvenanceSessions
 
 
-OUTPUT_PREVIEW_REVISION = 6
+OUTPUT_PREVIEW_REVISION = 12
 RETAINED_OUTPUT_VERSIONS = {'3.1.0', '3.2.1'}
 
 
@@ -34,27 +34,61 @@ def validate_reviewed_mapping(pipeline, task):
             and plan['output_mode'] == 'images' and frozen['product'] == task['product']
             and frozen['catalog_version'] == task['catalog_version'],
             '已生成图片与本批的原输出计划不一致，请重新预览并核对 ASIN')
-    if (current_output_preview(pipeline, plan)
+    state, selected_ids = reviewed_product_state(pipeline, task, plan, slot_export, frozen)
+    if not (current_output_preview(pipeline, plan)
             or (plan.get('tool_version') == task.get('version') in RETAINED_OUTPUT_VERSIONS
                 and plan.get('output_preview_revision') == pipeline.output_preview_revision)):
-        return
-    state = task.get('export_snapshot', frozen)
-    exact_excel = False
-    if slot_export:
-        state = {**state, 'files': plan['source_files'], 'extra_colors': []}
-        pinned = pipeline.sessions.workspace / 'catalogs' / str(task['catalog_version']) / 'catalog.json'
-        if Path(plan['catalog_file']).resolve() != pinned.resolve():
-            # Old slot plans did not record exact-product evidence. The
-            # original draft revision can still supply it if it exists.
-            try:
-                draft = read_draft_record(pipeline.sessions.file(task['session_id']))
-            except DraftUnavailable:
-                draft = {}
-            if all(draft.get(key) == frozen[key] for key in ('root', 'product', 'catalog_version', 'revision')):
-                state = draft
-            else:
-                exact_excel = True
-    pipeline.validate_previous_mapping(plan, state, exact_excel=exact_excel)
+        exact_excel = False
+        mapping_state = state
+        if slot_export:
+            pinned = pipeline.sessions.workspace / 'catalogs' / str(task['catalog_version']) / 'catalog.json'
+            if Path(plan['catalog_file']).resolve() != pinned.resolve():
+                # Old slot plans did not record exact-product evidence. The
+                # original draft revision can still supply it if it exists.
+                try:
+                    draft = read_draft_record(pipeline.sessions.file(task['session_id']))
+                except DraftUnavailable:
+                    draft = {}
+                if all(draft.get(key) == frozen[key] for key in ('root', 'product', 'catalog_version', 'revision')):
+                    mapping_state = draft
+                else:
+                    exact_excel = True
+        pipeline.validate_previous_mapping(plan, mapping_state, exact_excel=exact_excel)
+    conflicts = state.get('drop_product_conflicts') or (state.get('product_proof') or {}).get('drop_product_conflicts')
+    if conflicts:
+        products = '、'.join(sorted({item['product'] for item in conflicts}, key=str.casefold))
+        raise InputError(f'补图来源款号与当前款号不同（{products}），请核对款号后重新生成 ASIN 图片')
+    pipeline.product_provenance.check_retry_product(state, plan.get('created_at') or task.get('created_at'),
+                                                    selected_ids=selected_ids)
+
+
+def reviewed_product_state(pipeline, task, plan, slot_export, frozen):
+    if not slot_export:
+        state = task.get('export_snapshot', frozen)
+        return state, {row['id'] for row in plan['summary'] if row.get('slot')}
+
+    state = {**frozen, 'files': plan['source_files'], 'extra_colors': [],
+             'archive_roots': plan['allowed_roots'][1:]}
+    selected_ids = {row['id'] for row in state['files']}
+    if 'review_product_evidence' in plan:
+        state.update(plan['review_product_evidence'])
+        return state, selected_ids
+
+    # Retained slot plans already bind the selected rows. Recover an older
+    # manual choice only if it predates the plan and covers these same photos.
+    try:
+        old = read_draft_record(pipeline.sessions.file(task['session_id']))
+    except DraftUnavailable:
+        old = {}
+    if all(old.get(key) == state[key] for key in ('root', 'product', 'catalog_version')):
+        proof = old.get('product_proof')
+        if proof and proof['kind'] == 'manual' and proof['confirmed_at'] <= plan['created_at']:
+            accepted = {(tuple(row['file_id']), row['size'], row['sha256']) for row in proof['files']}
+            if all((tuple(row['file_id']), row['size'], row['sha256']) in accepted for row in state['files']):
+                state['product_proof'] = proof
+        if old.get('exact_product_catalog_version'):
+            state['exact_product_catalog_version'] = old['exact_product_catalog_version']
+    return state, selected_ids
 
 
 def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):

@@ -91,14 +91,15 @@ class Reports:
                 "source": {"path": str(source), "name": source.name, "sha256": source_hash, "imported_at": base.now(),
                            "mode": "full", "selection": selection}, "records": records, "issues": issues, **index}
         changes = base.diff_catalog(old, index)
+        conflicts = base.report_conflicts(records, index['products'])
         public = {**info, "needs_columns": False, "preview_id": preview_id, "version": version,
                   "records": len(records), "usable": sum(row["usable"] for row in records),
                   "usable_mappings": base.usable_mapping_count(records, index["products"]),
                   "products": len(index["products"]), "issues": len(issues),
-                  "conflicts": sum(bool(p["blocked"]) for p in index["products"].values()),
+                  "conflicts": len(conflicts),
                   "changes": {k: len(v) for k, v in changes.items()},
                   "change_details": {k: v[:50] for k, v in changes.items()},
-                  "conflict_details": {k: p["blocked"] for k, p in index["products"].items() if p["blocked"]},
+                  "conflict_details": conflicts,
                   "issue_details": issues[:50]}
         durable_json(self.staging / (preview_id + ".json"), {"public": public, "data": data, "changes": changes,
                      "previous_version": old["version"]})
@@ -110,6 +111,7 @@ class Reports:
             require(not self.sessions.busy, "请等待当前文件操作完成后更新报告")
             saved = load_json(self.staging / (preview_id + ".json"))
             data = saved["data"]
+            conflicts = base.report_conflicts(data['records'], data['products'])
             usable_mappings = base.usable_mapping_count(data["records"], data["products"])
             require(usable_mappings, base.NO_USABLE_MAPPINGS)
             source = Path(data['source']['path'])
@@ -118,6 +120,8 @@ class Reports:
             current = self.sessions.catalog()
             require(current["version"] in {saved["previous_version"], data["version"]}, "已有其他报告更新，请重新查看差异")
             if current['version'] != data['version']:
+                require(conflicts == saved['public'].get('conflict_details', {}),
+                        '报告的 ASIN 冲突需重新确认，请重新预览')
                 _require_workbook_sheet(source, saved['public'].get('sheet'))
                 if data.get('cleaner_schema', 0) < base.CLEANER_SCHEMA:
                     _verify_legacy_preview(saved, source)
@@ -125,9 +129,10 @@ class Reports:
             directory = self.workspace / "catalogs" / data["version"]
             directory.mkdir(parents=True, exist_ok=True)
             documents = {"catalog.json": data, "changes.json": saved["changes"], "issues.json": data["issues"],
-                         "mapping-conflicts.json": {k: v["blocked"] for k, v in data["products"].items() if v["blocked"]}}
+                         "mapping-conflicts.json": conflicts}
             for name, document in documents.items():
                 if not (directory / name).exists():
                     durable_json(directory / name, document)
             durable_json(self.workspace / "catalog-current.json", {"version": data["version"], "catalog": str(directory / "catalog.json"), "activated_at": base.now()})
-            return {**saved["public"], "usable_mappings": usable_mappings}
+            return {**saved["public"], "usable_mappings": usable_mappings,
+                    "conflicts": len(conflicts), "conflict_details": conflicts}

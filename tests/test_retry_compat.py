@@ -127,6 +127,86 @@ class RetryCompatibilityTests(unittest.TestCase):
         row[field] = value
         durable_json(pipeline.sessions.file(sid), state)
 
+    def test_321_ordinary_retry_remains_visible_after_only_cosmetic_color_migration(self):
+        import json
+        import subprocess
+        from http.client import HTTPConnection
+        from threading import Thread
+        from local_app_v34 import LocalServer
+        from pipeline_v32 import Pipeline as RetainedPipeline
+        from session_v32 import Sessions as RetainedSessions
+
+        previous = RetainedSessions(self.workspace)
+        state = previous.open_root(self.input)
+        purple = sorted((row for row in state['files'] if row['color'] == PURPLE), key=lambda row: row['position'])
+        purple[1]['position'] = 3
+        purple[2].update(color=ALIAS, position=None)
+        sid = state['session_id']
+        state = previous.update(sid, {'revision': state['revision'], 'layout': state['files']})
+        engine = RetainedPipeline(previous)
+        plan = engine.prepare(sid, 'package', output_root=self.output)
+        with patch('archive_stage.ArchiveStage.build', side_effect=OSError('synthetic ZIP failure')):
+            task = engine.start(plan['preview_id'], background=False)
+        self.assertEqual((task['status'], task['version']), ('package-failed', '3.2.1'))
+        self.assertIn(ALIAS, {row['color'] for row in task['export_snapshot']['files']})
+        job = engine.task_path(task['task_id'])
+        saved = job / 'plan-v3.json'
+        frozen = saved.read_bytes()
+
+        def retry(expected_exit):
+            scripts = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+            result = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(scripts / 'workflow_v34.py'),
+                 'retry', '--workspace', str(self.workspace), '--task', task['task_id']],
+                capture_output=True, encoding='utf8', text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        with LocalServer(self.workspace, runtime_directory=self.workspace.parent / 'retry-runtime') as server:
+            worker = Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            worker.start()
+            try:
+                connection = HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+                try:
+                    connection.request('GET', '/api/session/' + sid, headers={'X-Glassbox-Token': server.token})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    shown = json.loads(response.read())
+                finally:
+                    connection.close()
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
+        self.assertEqual(shown['retry_job'], task['task_id'])
+        self.assertNotIn(ALIAS, {row['color'] for row in shown['files']})
+
+        pipeline = self.current_pipeline()
+        draft = pipeline.sessions.file(sid)
+        reopened = draft.read_bytes()
+        self.changed_snapshot(pipeline, sid, 'position', 4)
+        self.assertIsNone(pipeline.session_batch_links(sid)['retry_job'])
+        self.assertIn('重新预览', retry(2)['error'])
+        self.assertFalse(list(self.output.rglob('*.zip')))
+        draft.write_bytes(reopened)
+
+        mapping = Path(plan['catalog_file'])
+        original_mapping = mapping.read_bytes()
+        mapping.write_bytes(original_mapping + b'\n')
+        self.assertIn('映射数据发生变化', retry(2)['error'])
+        self.assertFalse(list(self.output.rglob('*.zip')))
+        mapping.write_bytes(original_mapping)
+
+        complete = retry(0)
+        self.assertEqual(complete['status'], 'packaged', complete.get('error'))
+        actual = {}
+        for path in complete['zip_files']:
+            with ZipFile(path) as archive:
+                actual.update({name: sha256(archive.read(name)).hexdigest() for name in archive.namelist()})
+        self.assertEqual(actual, self.output_expected(state, slot_only=False))
+        self.assertEqual(saved.read_bytes(), frozen)
+        self.assertEqual(pipeline.sessions.load(sid)['files'], shown['files'])
+
     def test_whole_batch_retry_recovers_after_341_reopened_draft(self):
         original, plan, task = self.fail_previous_batch()
         original_plan = (self.previous_pipeline.task_path(task['task_id']) / 'plan-v3.json').read_bytes()

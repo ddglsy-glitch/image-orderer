@@ -1,9 +1,13 @@
 """Validate dependency errors and local backend identity without opening a desktop window."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import re
+from queue import Empty, Queue
 import runpy
 import shutil
 import socket
@@ -14,6 +18,7 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'app' / 'scripts'
@@ -72,6 +77,52 @@ class DesktopLaunchTests(unittest.TestCase):
         self.assertNotIn('Traceback', result.stderr)
         self.assertFalse(self.workspace.exists())
         self.assertFalse(self.runtime.exists())
+
+    def test_cli_serve_prints_an_authenticated_loopback_entry(self):
+        for entry in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
+            with self.subTest(entry=entry), subprocess.Popen(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / entry), 'serve',
+                 '--workspace', str(self.workspace)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, encoding='utf8',
+            ) as process:
+                lines = Queue()
+                reader = threading.Thread(target=lambda: lines.put(process.stdout.readline()), daemon=True)
+                reader.start()
+                try:
+                    try:
+                        line = lines.get(timeout=6)
+                    except Empty:
+                        self.fail('serve did not announce the loopback entry')
+                    parts = line.split()
+                    self.assertTrue(parts, 'serve exited before announcing the loopback entry')
+                    entry_url = urlsplit(parts[-1])
+                    self.assertEqual((entry_url.scheme, entry_url.hostname, entry_url.path),
+                                     ('http', '127.0.0.1', '/'))
+                    self.assertIsNotNone(entry_url.port)
+                    with closing(HTTPConnection(entry_url.hostname, entry_url.port, timeout=5)) as connection:
+                        connection.request('GET', '/')
+                        denied = connection.getresponse()
+                        self.assertIn(denied.status, (400, 403))
+                        self.assertNotIn('nonce-', denied.getheader('Content-Security-Policy', ''))
+                        self.assertIsNone(denied.getheader('Set-Cookie'))
+                        denied.read()
+                        nonces = set()
+                        for _ in range(2):
+                            connection.request('GET', '/?' + entry_url.query)
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, 200)
+                            self.assertTrue(response.getheader('Set-Cookie', '').startswith(f'glassbox_{entry_url.port}='))
+                            script = re.search(r'<script nonce="([0-9a-f]+)">window\.BOOT=', response.read().decode())
+                            self.assertIsNotNone(script)
+                            nonce = script[1]
+                            self.assertIn(f"'nonce-{nonce}'", response.getheader('Content-Security-Policy', ''))
+                            self.assertNotIn(nonce, entry_url.query)
+                            nonces.add(nonce)
+                        self.assertEqual(len(nonces), 2)
+                finally:
+                    process.terminate()
+                    process.wait(timeout=5)
+                    reader.join(timeout=5)
 
     def test_fingerprint_uses_source_and_ignores_workspace_data(self):
         project = self.base / 'project'

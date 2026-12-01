@@ -98,13 +98,12 @@ class Handler(legacy.Handler):
             files = task.get('zip_files', [])
             require(0 <= index < len(files), "本批没有该 ZIP")
             path = Path(files[index])
-            packages = task.get('packages', [])
-            matched = next((item for item in packages if item['name'] == path.name), None)
-            # Some older versions kept the staging names in delivery order.
-            if matched is None and len(packages) == len(files):
-                matched = packages[index]
-            require(matched is not None, '找不到该 ZIP 的交付校验记录')
-            return path, matched
+            expected = legacy.Handler.zip_receipt(task, path, index)
+            if expected is None:
+                # Completed ordinary batches from before delivery receipts retained only their paths.
+                require(task.get('status') in {'packaged', 'undone'} and task.get('operation') != 'export-only'
+                        and path.suffix.lower() == '.zip', '找不到该 ZIP 的交付校验记录')
+            return path, expected
         packages = receipt.get('packages')
         if packages is None:
             # Older reviewed receipts saved the approved image inventory only.
@@ -136,9 +135,7 @@ class Handler(legacy.Handler):
                 if not hmac.compare_digest(key, self.server.token):
                     self.authenticate()
                 template = (ASSETS / "image-orderer-v32.html").read_text(encoding="utf-8")
-                boot = json.dumps({"token": self.server.token, "version": VERSION}).replace("<", "\\u003c")
-                template = template.replace("<!--BOOT-->", '<script nonce="' + self.server.token + '">window.BOOT=' + boot + ';</script>')
-                self.send_data(template, content_type="text/html; charset=utf-8", cookie=True)
+                self.send_page(template, VERSION)
                 return
             self.authenticate()
             if url.path.startswith("/assets/"):
@@ -197,7 +194,7 @@ class Handler(legacy.Handler):
             self.authenticate(write=True)
             data = self.body()
             if path == "/api/preview":
-                plan = self.server.pipeline.prepare(data["session_id"], data.get("action", "package"),
+                plan = self.preview_draft(data, self.server.pipeline.prepare,
                     operation=data.get("operation", "organize"), targets=data.get("targets"), scope=data.get("scope"))
                 result = {k: plan[k] for k in ("preview_id", "job_id", "revision", "action", "operation", "root", "archive_root", "summary", "output_count", "asin_count", "output_mode", "scope", "handled_colors", "untouched_colors", "untouched_ids")}
                 result["delivery_root"] = plan.get("delivery_root")
@@ -270,6 +267,8 @@ def serve(workspace, *, port=0, runtime=None):
         durable_json(runtime, {"port": server.server_port, "token": server.token, **runtime_process_fields(),
                                "workspace": str(server.sessions.workspace), "version": VERSION})
     try:
+        if not runtime:
+            legacy.announce_server(server)
         server.serve_forever(poll_interval=0.2)
     finally:
         server.server_close()

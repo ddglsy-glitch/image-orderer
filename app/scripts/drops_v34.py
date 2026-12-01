@@ -1,11 +1,18 @@
 """Explorer drop previews. Only confirmed external additions create working copies."""
 from __future__ import annotations
 
+from contextlib import ExitStack
+import hashlib
+from os import fstat, name as os_name
 from pathlib import Path
 import re
+from stat import S_ISDIR, S_ISREG
+from time import sleep
 import uuid
 
+from archive_stage import partial_file_identity
 from image_zip import InputError, PHOTO_EXT, load_json, require, sha256
+from picture_move import open_stable_reader, remove_empty_directory_verified, remove_file_verified
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
 from root_journal import track_drop
@@ -13,6 +20,11 @@ from session_v3 import (BASIC_COLORS, available_copy_name, check_file, generated
                         read_draft_record, scan_photo)
 from source_scan import recursive_files
 from task_journal import rename_roots_overlap
+
+
+def _add_path(found, path):
+    previous = found.setdefault(path_key(path), path)
+    require(str(previous) == str(path), f'无法区分两个拖入路径，请修改名称后重新拖入：{previous}、{path}')
 
 
 def _inputs(values, workspace):
@@ -23,7 +35,7 @@ def _inputs(values, workspace):
         path = Path(value).resolve(strict=True)
         require(not workspace.is_relative_to(path), '请选择商品图片目录，不能包含工作流自身')
         require(path.is_dir() or path.is_file() and path.suffix.lower() in PHOTO_EXT, '不支持此拖入项目：' + path.name)
-        result[path_key(path)] = path
+        _add_path(result, path)
     return list(result.values())
 
 
@@ -33,9 +45,9 @@ def _photos(inputs):
         if item.is_dir():
             for path in recursive_files(item, PHOTO_EXT):
                 require(path.resolve().is_relative_to(item), '图片链接指向所拖目录之外：' + str(path))
-                found[path_key(path)] = path
+                _add_path(found, path)
         else:
-            found[path_key(item)] = item
+            _add_path(found, item)
     return sorted(found.values(), key=lambda p: natural(str(p)))
 
 
@@ -224,34 +236,74 @@ def _paths_for_copy(sessions, plan):
 
 
 def _clear_empty_stage(stage):
-    if stage.is_symlink():
-        return False
-    if not stage.exists():
+    try:
+        stat = stage.lstat()
+    except FileNotFoundError:
         return True
-    if not stage.is_dir() or any(stage.iterdir()):
+    if not S_ISDIR(stat.st_mode) or stage.resolve() != stage or any(stage.iterdir()):
         return False
-    stage.rmdir()
+    remove_empty_directory_verified(stage, [stat.st_dev, stat.st_ino])
     return True
+
+
+def _verify_partial_source(path, receipt, row, handles):
+    source = Path(row['source_path'])
+    error = f'补图半成品与登记原图无法核对，已保留：{path}（原图：{source}）'
+    stream = handles.enter_context(open_stable_reader(source))
+    info = fstat(stream.fileno())
+    remaining = receipt['size']
+    require(S_ISREG(info.st_mode) and [info.st_dev, info.st_ino] == row['file_id']
+            and info.st_size == row['size'] and remaining <= info.st_size, error)
+    whole, prefix = hashlib.sha256(), hashlib.sha256()
+    while chunk := stream.read(1024 * 1024):
+        whole.update(chunk)
+        if remaining:
+            length = min(remaining, len(chunk))
+            prefix.update(memoryview(chunk)[:length])
+            remaining -= length
+    current = source.lstat()
+    require([current.st_dev, current.st_ino] == row['file_id'] and current.st_mtime_ns == info.st_mtime_ns
+            and current.st_size == info.st_size and remaining == 0 and whole.hexdigest() == row['sha256']
+            and prefix.hexdigest() == receipt['sha256'], error)
 
 
 def _verify_copy_members(directory, plan, copy_file_ids, *, marker=None, complete=False):
     allowed = {Path(row['destination']).name: row for row in plan['rows'] if row['copy']}
     partial_names = {name + '.partial': name for name in allowed}
     partial_names.update({copy_temporary_name(name): name for name in allowed})
-    copied = [path for path in directory.iterdir() if path != marker]
-    unrecorded = []
-    for path in copied:
+    copied, unrecorded = {}, []
+    for path in directory.iterdir():
+        if path == marker:
+            continue
         partial = path.name not in allowed and path.name in partial_names
         name = partial_names[path.name] if partial else path.name
+        try:
+            stat = path.lstat()
+            if os_name == 'nt' and name not in allowed:
+                # A brief Windows rename trace can outlive enumeration. Only
+                # disregard it after the path actually disappears.
+                for delay in (.025, .05, .075):
+                    sleep(delay)
+                    stat = path.lstat()
+        except FileNotFoundError:
+            continue  # A directory listing can include an entry already being retired.
         error = '补图临时内容归属无法确认，已保留，请检查：' + str(path)
-        require(name in allowed and path.is_file() and not path.is_symlink(), error)
+        require(name in allowed and S_ISREG(stat.st_mode), error)
+        actual = partial_file_identity(stat)
         if partial and marker is None and name not in (copy_file_ids or {}):
             unrecorded.append(str(path))
             continue
         if partial or copy_file_ids is not None:
-            require((copy_file_ids or {}).get(name) == identity(path), error)
+            recorded = (copy_file_ids or {}).get(name)
+            # Older drop receipts predate the creation-time check.
+            require(recorded in (actual, actual[:2]), error)
+        digest = sha256(path)
         if not partial:
-            require(sha256(path) == allowed[name]['sha256'], '补图临时内容已改变，请检查：' + str(path))
+            require(stat.st_size == allowed[name]['size'] and digest == allowed[name]['sha256'],
+                    '补图临时内容已改变，请检查：' + str(path))
+        copied[path] = {'file_id': actual[:2], 'birthtime_ns': actual[2], 'size': stat.st_size, 'sha256': digest}
+        if partial:
+            copied[path]['partial_source'] = allowed[name]
     if unrecorded:
         raise InputError('补图临时内容归属无法确认，已保留：' + '、'.join(unrecorded))
     if complete:
@@ -264,19 +316,41 @@ def _clean_copy(directory, plan, *, keep=False, stage_file_id=None, copy_file_id
         return
     error = '补图目录归属无法确认：' + str(directory)
     require(directory.is_dir() and not directory.is_symlink(), error)
+    directory_id = identity(directory)
     marker = None
     if stage_file_id is None:
         marker = directory / '.glassbox-drop'
-        require(marker.is_file() and not marker.is_symlink() and marker.read_text() == plan['preview_id'], error)
+        require(marker.is_file() and not marker.is_symlink(), error)
+        marker_stat = marker.lstat()
+        content = plan['preview_id'].encode('ascii')
+        require(S_ISREG(marker_stat.st_mode) and marker.read_bytes() == content, error)
+        marker_id = partial_file_identity(marker_stat)
+        marker_receipt = {'file_id': marker_id[:2], 'birthtime_ns': marker_id[2], 'size': len(content),
+                          'sha256': hashlib.sha256(content).hexdigest()}
     else:
-        require(identity(directory) == stage_file_id, error)
+        require(directory_id == stage_file_id, error)
     if not keep:
-        for path in _verify_copy_members(directory, plan, copy_file_ids, marker=marker):
-            path.unlink()
+        receipts = _verify_copy_members(directory, plan, copy_file_ids, marker=marker)
+        with ExitStack() as sources:
+            for path, receipt in receipts.items():
+                if 'partial_source' in receipt:
+                    _verify_partial_source(path, receipt, receipt['partial_source'], sources)
+            for path, receipt in receipts.items():
+                require(directory.resolve() == directory and identity(directory) == directory_id, error)
+                remove_file_verified(path, receipt)
     if marker is not None:
-        marker.unlink()
+        remove_file_verified(marker, marker_receipt)
     if not keep:
-        directory.rmdir()
+        # Windows can defer unlinking an entry until its last open handle closes.
+        for attempt in range(4):
+            require(directory.resolve() == directory and identity(directory) == directory_id, error)
+            try:
+                remove_empty_directory_verified(directory, directory_id)
+                break
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) not in (32, 145) or attempt == 3:
+                    raise
+                sleep(.025 * (attempt + 1))
 
 
 def recover_pending(sessions, state, *, reopen_draft=False):
@@ -509,14 +583,15 @@ class Drops:
         if not rows:
             return state
         root = Path(plan['root'])
+        copied = plan['copy_count'] > 0
         s.require_recovered_sources([root, *inputs])
-        for row in rows:
-            check_file(row, allowed)
+        if copied:
+            for row in rows:
+                check_file(row, allowed)
         expected_conflicts = plan.get('product_conflicts', [])
         require(_product_conflicts(inputs, rows, state, s) == expected_conflicts,
                 '补图来源款号依据已变化，请重新拖入核对')
         pending = s.file(sid).parent / 'drop-pending.json'
-        copied = plan['copy_count'] > 0
         if copied:
             stage, final = _paths_for_copy(s, plan)
             final.parent.mkdir(parents=True, exist_ok=True)
@@ -565,6 +640,11 @@ class Drops:
             else:
                 require(_product_conflicts(inputs, rows, state, s) == expected_conflicts,
                         '补图来源款号依据已变化，请重新拖入核对')
+                # Local additions stay in place, so the copy step has not
+                # verified their identities or bytes again before saving.
+                for row in rows:
+                    if not row['copy']:
+                        check_file(row, allowed)
                 if expected_conflicts:
                     pending_conflicts = state.setdefault('drop_product_conflicts', [])
                     pending_conflicts.extend(row for row in expected_conflicts if row not in pending_conflicts)

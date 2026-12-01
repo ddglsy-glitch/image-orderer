@@ -1,10 +1,14 @@
 """Synthetic regression for one logical color across layout, recovery and packaging."""
+from contextlib import closing, contextmanager
 from hashlib import sha256
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 import uuid
@@ -13,7 +17,8 @@ from zipfile import ZipFile
 from PIL import Image
 
 DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
-sys.path.insert(0, str(Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()))
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+sys.path.insert(0, str(SCRIPTS))
 
 from catalog_v31 import Reports
 from drops_v34 import Drops
@@ -119,6 +124,81 @@ class ColorTests(unittest.TestCase):
         self.assertEqual(self.sessions.load(sid), result)
         self.sessions.verify(result)
 
+    def test_legacy_desktop_aliases_in_one_slot_survive_reopen_and_can_be_repositioned(self):
+        from local_app_v31 import LocalServer as LegacyServer
+        from local_app_v34 import LocalServer
+
+        @contextmanager
+        def desktop(server_class):
+            server = server_class(self.sessions.workspace)
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02})
+            thread.start()
+            try:
+                yield server
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+        def request(server, route, payload=None, *, status=200):
+            with closing(HTTPConnection('127.0.0.1', server.server_port, timeout=8)) as connection:
+                connection.request('GET' if payload is None else 'POST', route,
+                                   body=None if payload is None else json.dumps(payload),
+                                   headers={'X-Glassbox-Token': server.token, 'Origin': server.origin,
+                                            'Content-Type': 'application/json'})
+                response = connection.getresponse()
+                result = json.load(response)
+                self.assertEqual(response.status, status, result)
+                return result
+
+        labels = ('Light Blue', 'LightBlue')
+        for index, label in enumerate(labels, 1):
+            self.photo(self.root / (label + '-1.png'), index)
+        opened = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v31.py'),
+             'open', '--workspace', str(self.sessions.workspace), '--root', str(self.root)],
+            capture_output=True, text=True, encoding='utf-8', timeout=20,
+        )
+        self.assertEqual(opened.returncode, 0, opened.stdout + opened.stderr)
+        initial = json.loads(opened.stdout)
+        sid = initial['session_id']
+        path = self.sessions.file(sid)
+        layout = [{'id': row['id'], 'color': Path(row['source_path']).stem[:-2], 'position': 1}
+                  for row in initial['files']]
+        with desktop(LegacyServer) as server:
+            saved = request(server, '/api/save', {'session_id': sid, 'revision': initial['revision'], 'layout': layout})
+        self.assertEqual(saved['tool_version'], '3.1.0')
+        self.assertEqual({(row['color'], row['position']) for row in saved['files']}, {(label, 1) for label in labels})
+        original_bytes = path.read_bytes()
+
+        with desktop(LocalServer) as server:
+            current = request(server, '/api/session/' + sid)
+            self.assertEqual(current['files'], saved['files'])
+            self.assertEqual(current['revision'], saved['revision'])
+            self.assertEqual(path.read_bytes(), original_bytes)
+            warning = current['color_layout_warning']
+            for word in (*labels, 'MAIN', '全量排图'):
+                self.assertIn(word, warning)
+
+            self.sessions.persist(self.sessions.load(sid))
+            persisted = json.loads(path.read_bytes())
+            self.assertEqual(persisted['files'], saved['files'])
+            self.assertNotIn('color_layout_warning', persisted)
+
+            payload = {'session_id': sid, 'revision': current['revision'], 'layout': layout}
+            rejected = request(server, '/api/save', payload, status=400)
+            self.assertIn('同色同位置', rejected['error'])
+            self.assertEqual(json.loads(path.read_bytes()), persisted)
+            layout[1]['position'] = 2
+            repaired = request(server, '/api/save', payload)
+            self.assertNotIn('color_layout_warning', repaired)
+            self.assertNotIn('color_layout_warning', request(server, '/api/session/' + sid))
+        self.assertEqual({row['position'] for row in repaired['files']}, {1, 2})
+        self.assertEqual(len({row['color'] for row in repaired['files']}), 1)
+        self.assertEqual([row['id'] for row in repaired['files']], [row['id'] for row in saved['files']])
+        self.assertEqual([row['sha256'] for row in repaired['files']], [row['sha256'] for row in saved['files']])
+        self.assertEqual(len(self.pipeline.prepare(sid, 'organize')['summary']), 2)
+
     def test_merged_source_folders_with_two_spelling_variants_are_slotted_once(self):
         extra = self.base / 'ME42 supplement'
         extra.mkdir()
@@ -185,11 +265,21 @@ class ColorTests(unittest.TestCase):
         before = snapshot_rows(state)
         with self.assertRaisesRegex(InputError, '同色同位置'):
             self.pipeline.prepare(sid, 'package', output_root=self.output)
-        with self.assertRaisesRegex(InputError, '重复目标槽位'):
+        with self.assertRaisesRegex(InputError, '找不到唯一的有图颜色'):
             self.pipeline.exports.prepare(sid, 'package', output_root=self.output)
         after = self.sessions.load(sid)
+        self.assertIn('全量排图', after['color_layout_warning'])
+        self.assertEqual(after['files'], state['files'])
         self.assertEqual(snapshot_rows(after), before)
         self.sessions.verify(after)
+
+        # A previous version could already have flattened the stored labels.
+        for row in after['files']:
+            row['color'] = PURPLE
+        self.sessions.persist(after)
+        self.assertIn('全量排图', self.sessions.load(sid)['color_layout_warning'])
+        with self.assertRaisesRegex(InputError, '重复目标槽位'):
+            self.pipeline.exports.prepare(sid, 'package', output_root=self.output)
 
     def test_punctuation_conflict_and_cross_color_asin_still_block(self):
         state = self.mix_legacy(self.full(blue=True), color='Grey-purple')

@@ -39,3 +39,26 @@ test('distinct color labels have independent slots even if the mapping keys coin
   assert.equal(model.validate(files), files);
   assert.throws(() => model.validate([image(1, 'Greypurple', 1), image(2, 'Grey Purple', 1)]), /同色位置已被占用/);
 });
+
+test('a legacy layout can resolve one duplicate at a time only in all-color mode', () => {
+  const all={mode:'all',colors:[]};
+  const oneColor={mode:'colors',colors:['Light Blue']};
+  const old=[image(1,'Light Blue',1),image(2,'LightBlue',1),image(3,'Light Blue',2),image(4,'LightBlue',2),image(5,'Blue',1)];
+  assert.throws(()=>model.drop(old,2,'Light Blue',3,'insert',oneColor,true),/同色位置已被占用/);
+  assert.throws(()=>model.drop(old,2,'Light Blue',3,'insert',all),/同色位置已被占用/);
+  const first=model.drop(old,2,'Light Blue',3,'insert',all,true);
+  assert.deepEqual(first.map(f=>f.position),[1,3,2,2,1]);
+  assert.deepEqual(first[3],old[3]);
+  assert.deepEqual(first[4],old[4]);
+  const second=model.drop(first,4,'Light Blue',4,'insert',all,true);
+  assert.deepEqual(model.validate(second).map(f=>f.position),[1,3,2,4,1]);
+  assert.throws(()=>model.validateEdit(first,old,all,true),/逐步减少/);
+});
+
+test('repairs never replace an unresolved duplicate member or move a duplicate group to a new slot', () => {
+  const all={mode:'all',colors:[]};
+  const old=[image(1,'Light Blue',1),image(2,'LightBlue',1),image(3,'Light Blue',2),image(4,'LightBlue',2),image(5,'Blue',1)];
+  const replace=[image(1,'Light Blue',1),image(2,'LightBlue',2),image(3,'Light Blue',2),image(4,'LightBlue',4),old[4]];
+  const relocate=[image(1,'Light Blue',1),image(2,'LightBlue',2),image(3,'Light Blue',3),image(4,'LightBlue',3),old[4]];
+  for(const invalid of [replace,relocate,old])assert.throws(()=>model.validateEdit(old,invalid,all,true),/逐步减少/);
+});

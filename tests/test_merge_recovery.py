@@ -70,6 +70,138 @@ class MergeRecoveryTests(unittest.TestCase):
         self.stage = self.output / ('.building-' + self.plan['task_id'])
         self.job = self.preparation.task_dir(self.plan['task_id'])
 
+    def command(self, name, *args, expect=0):
+        call = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), name,
+             '--workspace', str(self.sessions.workspace), *map(str, args)],
+            capture_output=True, text=True, encoding='utf8', timeout=20,
+        )
+        self.assertEqual(call.returncode, expect, call.stdout + call.stderr)
+        return json.loads(call.stdout)
+
+    def test_failed_merge_cleanup_preserves_a_replaced_copy_and_retries_with_a_new_preview(self):
+        import preparation_v33
+
+        prepare = lambda: self.preparation.prepare('merge', sources=self.sources, output_root=self.output)
+        save = preparation_v33.durable_json
+        remove = preparation_v33.remove_file_verified
+
+        def fail_before_publication(path, value):
+            if path.name == 'merge-publication.json':
+                raise OSError('synthetic publication failure')
+            return save(path, value)
+
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                plan = prepare()
+                stage = self.output / ('.building-' + plan['task_id'])
+                expected = []
+
+                def remove_copy(path, row):
+                    if replace and not expected:
+                        foreign = self.base / 'synchronized copy.png'
+                        foreign.write_bytes(path.read_bytes())
+                        distinct = foreign.stat().st_ino
+                        self.assertNotEqual(distinct, row['file_id'][1])
+                        foreign.replace(path)
+                        expected.append((path, distinct, path.read_bytes()))
+                    return remove(path, row)
+
+                with (patch.object(preparation_v33, 'durable_json', side_effect=fail_before_publication),
+                      patch.object(preparation_v33, 'remove_file_verified', side_effect=remove_copy)):
+                    task = self.preparation.start(plan['preview_id'], background=False)
+                self.assertEqual(task['status'], 'prepare-failed', task)
+                if replace:
+                    path, identity, data = expected[0]
+                    self.assertIn(str(stage), task['error'])
+                    self.assertEqual((path.stat().st_ino, path.read_bytes()), (identity, data))
+                else:
+                    self.assertFalse(stage.exists(), task)
+        fresh = prepare()
+        complete = self.preparation.start(fresh['preview_id'], background=False)
+        self.assertTrue(Path(complete['destination']).is_dir(), complete)
+
+    def test_merge_copy_failure_keeps_in_place_content_and_allows_fresh_preview(self):
+        changed = b'synthetic synchronized note'
+        observed = []
+        def inspect(path):
+            if path.suffix == '.partial' and not observed:
+                path.write_bytes(changed)
+                observed.append((path, identity(path)))
+            return sha256(path)
+
+        originals = [(path, identity(path), sha256(path)) for folder in self.sources for path in folder.iterdir()]
+        with patch('pipeline_v32.sha256', side_effect=inspect):
+            failed = self.preparation.start(self.plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'prepare-failed', failed)
+        path, file_id = observed[0]
+        self.assertTrue(path.is_file())
+        self.assertEqual((identity(path), path.read_bytes()), (file_id, changed))
+        self.assertFalse(self.final.exists())
+        fresh = self.preparation.prepare('merge', sources=self.sources, output_root=self.output)
+        self.assertEqual(self.preparation.start(fresh['preview_id'], background=False)['status'], 'merge-ready')
+        self.assertEqual([(identity(p), sha256(p)) for p, _, _ in originals], [(i, d) for _, i, d in originals])
+        self.assertEqual(path.read_bytes(), changed)
+
+
+    def merge_with_cli(self):
+        args = [value for root in self.sources for value in ('--folder', root)]
+        preview = self.command('merge-preview', *args, '--output-root', self.output)
+        task = self.command('merge-run', '--preview-id', preview['preview_id'])
+        self.assertEqual(task['status'], 'merge-ready', task)
+        return preview, task
+
+    def test_merge_copies_and_opens_when_unreadable_evidence_has_no_known_scope(self):
+        broken = self.sessions.file('a' * 32)
+        broken.parent.mkdir()
+        broken.write_text('{corrupt synthetic old draft', encoding='utf8')
+        unchanged = broken.read_bytes()
+        originals = {image.name: image.read_bytes() for root in self.sources for image in root.iterdir()}
+        preview, task = self.merge_with_cli()
+        for result in (preview, task):
+            self.assertEqual(result['merge_product'], '')
+            self.assertIn(broken.parent.name, result['merge_product_warning'])
+            self.assertIn('仍可合并副本', result['merge_product_warning'])
+        self.assertEqual(set(preview['merge_unresolved_sources']), set(map(str, self.sources)))
+        self.assertEqual({p.name: p.read_bytes() for p in Path(task['destination']).iterdir()}, originals)
+        opened = self.command('open', '--root', task['destination'])
+        self.assertEqual(opened['product'], '')
+        self.assertEqual(len(opened['files']), 2)
+        edited = self.command('run', '--session', opened['session_id'], '--only-organize')
+        self.assertEqual(edited['status'], 'organized')
+        self.assertEqual(broken.read_bytes(), unchanged)
+        self.assertEqual({image.name: image.read_bytes() for root in self.sources for image in root.iterdir()}, originals)
+
+    def test_merge_retains_proved_product_only_when_corrupt_draft_is_provably_unrelated(self):
+        source = self.sessions.open_root(self.sources[0])
+        self.sessions.confirm_product(source['session_id'], 'A1')
+        independent = self.base / 'independent photos'
+        independent.mkdir()
+        Image.new('RGB', (5, 4), 'yellow').save(independent / 'Red.png')
+        outside = self.sessions.open_root(independent)
+        outside_id = outside['session_id']
+        broken = self.sessions.file(outside_id)
+        durable_json(broken, {**outside, 'files': None})
+        outside_bytes = broken.read_bytes()
+
+        preview, task = self.merge_with_cli()
+        self.assertEqual(preview['merge_product'], 'A1')
+        self.assertEqual(task['merge_product'], 'A1')
+        self.assertNotIn('merge_product_warning', preview)
+        self.assertEqual(broken.read_bytes(), outside_bytes)
+
+        related = self.sessions.file(source['session_id'])
+        approved = load_json(related)
+        durable_json(related, {**approved, 'files': None})
+        related_bytes = related.read_bytes()
+        preview, task = self.merge_with_cli()
+        self.assertEqual(preview['merge_product'], '')
+        self.assertEqual(task['merge_product'], '')
+        self.assertIn(source['session_id'], preview['merge_product_warning'])
+        self.assertNotIn(outside_id, preview['merge_product_warning'])
+        self.assertEqual(related.read_bytes(), related_bytes)
+        self.assertEqual(broken.read_bytes(), outside_bytes)
+
     def die_after_publication(self, point):
         result = subprocess.run(
             [sys.executable, '-B', '-X', 'utf8', '-c', EXIT_AFTER_PUBLICATION,
@@ -299,8 +431,8 @@ def interrupt(record, journal, destination):
     exit_at_checkpoint()
 
 sync_paths = Preparation._sync_paths
-def interrupt_after_draft(preparation, rows, destination):
-    sync_paths(preparation, rows, destination)
+def interrupt_after_draft(preparation, rows, destination, session_ids):
+    sync_paths(preparation, rows, destination, session_ids)
     exit_at_checkpoint()
 
 sessions = Sessions(sys.argv[2])

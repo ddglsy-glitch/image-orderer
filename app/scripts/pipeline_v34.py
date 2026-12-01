@@ -10,6 +10,7 @@ from session_v34 import VERSION
 
 
 COLOR_RETRY_VERSIONS = {'3.3.1', '3.4.0', '3.4.1'}
+ORDINARY_COLOR_RETRY_VERSIONS = COLOR_RETRY_VERSIONS | {'3.2.1'}
 
 
 class CompatibleSlotExport(SlotExport):
@@ -81,11 +82,15 @@ class Pipeline(PreviousPipeline):
     def start(self, preview_id, *, background=True):
         with self.guard, self.sessions.lock:
             plan = self.preview(preview_id)
-            if plan['action'] != 'organize' and not (self.task_path(plan['job_id']) / 'task.json').exists():
-                self.require_current_output_preview(plan)
+            if not (self.task_path(plan['job_id']) / 'task.json').exists():
+                if plan['action'] != 'organize':
+                    self.require_current_output_preview(plan)
                 if plan.get('operation') != 'export-only':
                     state = plan['before'] if 'draft_before' in plan else self.sessions.load(plan['session_id'])
-                    self.sessions.check_product(state)
+                    self.sessions.require_unique_layout(state)
+                    if plan['action'] != 'organize':
+                        selected_ids = {row['id'] for row in plan['summary'] if row.get('slot')}
+                        self.sessions.check_product(state, selected_ids=selected_ids)
             return super().start(preview_id, background=background)
 
     def _package(self, plan, state, task):
@@ -95,7 +100,7 @@ class Pipeline(PreviousPipeline):
     def retry_inputs(self, state, plan, task):
         self._check_retry_product(state, plan, task)
         state, expected = super().retry_inputs(state, plan, task)
-        if task.get('version') not in COLOR_RETRY_VERSIONS:
+        if task.get('version') not in ORDINARY_COLOR_RETRY_VERSIONS:
             return state, expected
         scope = plan['scope']
         if expected and signature(state, scope) == expected:

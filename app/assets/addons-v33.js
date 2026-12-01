@@ -24,7 +24,8 @@ renderResult=function(){
  const job=S.job;if(job?.operation!=='export-only')return renderResult32();
  const running=['queued','running'].includes(job.status),failed=job.status.endsWith('failed'),el=$('result');el.hidden=false;el.className='result'+(failed?' error':'');
  const message=running?'正在只读生成所选图片…':failed?'输出失败：'+job.error:job.status==='images-ready'?'ASIN 图片已生成':'ZIP 已生成';
- el.innerHTML=`<b>${esc(message)} · ${job.image_count} 张</b><p>颜色：${esc(job.colors.join('、'))}；位置：${esc(job.slots.join('、'))}。原图和排图未整理。</p>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.delivery_root)}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack">检查本批图片并生成 ZIP</button>':''}${job.status==='package-failed'?'<button data-job-action="retry">只重试输出</button>':''}</div>`;
+ const undo=batchUndoAction(job);
+ el.innerHTML=`<b>${esc(message)} · ${job.image_count} 张</b><p>颜色：${esc(job.colors.join('、'))}；位置：${esc(job.slots.join('、'))}。原图和排图未整理。</p>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.delivery_root)}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack">检查本批图片并生成 ZIP</button>':''}${job.status==='package-failed'?'<button data-job-action="retry">只重试输出</button>':''}${undo?`<button data-job-action="${undo.action}">${undo.label}</button>`:''}</div>`;
 };
 function invalidatePrep(){T33.prepEpoch=(T33.prepEpoch||0)+1;T33.prepPreview=null;$('prep-execute').disabled=true;}
 function prepMode(){const merge=$('prep-mode').value==='merge';$('prep-merge-fields').hidden=!merge;$('prep-suffix-fields').hidden=merge;invalidatePrep();}
@@ -139,6 +140,7 @@ $('prep-preview').onclick=guarded(async()=>{
   const p=await api('/api/prep-preview',body);if(epoch!==T33.prepEpoch||!$('prep-dialog').open)return notice('准备条件已更改，请重新预览');T33.prepPreview=p;
   if (window.drawPreparationPreview34) window.drawPreparationPreview34(p); else {
   $('prep-summary').textContent=`${mode==='merge'?'复制合并':'原文件加后缀'}：${p.rows.length} 张图片；跳过 ${p.skipped_non_images} 个非图片文件。\n源目录：${p.sources.join('\n')}\n结果：${p.destination}\n${mode==='merge'?'同名自动避让，内容相同也全部保留。':'本次将修改文件名；颜色、槽位和图片字节保持。'}`;
+  if (p.merge_product_warning) $('prep-summary').textContent += '\n' + p.merge_product_warning;
   $('prep-rows').innerHTML=p.rows.map(r=>`<tr><td>${esc(r.source)}</td><td>${esc(r.destination)}</td></tr>`).join('');
   }$('prep-table').hidden=false;$('prep-execute').disabled=false;$('prep-execute').textContent=mode==='merge'?'确认合并副本':'确认加后缀';
  }finally{busy(false);}
@@ -212,16 +214,22 @@ function showSlotPreview(p){
  dialog.showModal();
 }
 async function previewSlotOutput(action){
+ const session=S.session;
+ if(!session||S.working)return;
+ requireOutputProduct(action);
  await flush();
+ const revision=session.revision;
  const epoch=T33.slotEpoch,slots=[...$('export-slots').querySelectorAll('input:checked')].map(e=>e.value),colors=$('export-color-mode').value==='all'?null:[...$('export-colors').querySelectorAll('input:checked')].map(e=>e.value);
- const isCurrent=()=>epoch===T33.slotEpoch&&$('slot-dialog').open;
+ const isCurrent=()=>S.session===session&&session.revision===revision&&epoch===T33.slotEpoch&&$('slot-dialog').open;
  if(S.files.some(f=>(colors===null||colors.some(color=>M.sameColor(color,f.color)))&&f.position!==null&&slots.includes(M.slot(f.position))&&S.failed.has(f.id)))throw Error('本次选中的图片无法预览，请检查源文件或选择其他位置');
  busy(true,'正在核对所选位置和 ASIN…');try{
   const {output_root}=await api('/api/settings');
   if(!isCurrent())return notice('位置或颜色选择已更改，请重新预览');
   if(S.output_root!==output_root){S.output_root=output_root;render();}
   if(!output_root&&!await chooseOutput())return;
-  const plan=await api('/api/slot-preview',{session_id:S.session.session_id,action,colors,slots});
+  if(!isCurrent())return notice('位置或颜色选择已更改，请重新预览');
+  requireOutputProduct(action);
+  const plan=await api('/api/slot-preview',{session_id:session.session_id,revision,action,colors,slots});
   if(!isCurrent())return notice('位置或颜色选择已更改，请重新预览');
   showSlotPreview(plan);
  }finally{busy(false);}
@@ -233,14 +241,18 @@ $('slot-images').onclick=guarded(()=>previewSlotOutput('images'));$('slot-zip').
 $('slot-execute').onclick=guarded(async()=>{
  if(S.working||!T33.slotPreview)return;
  const p=T33.slotPreview;
- return submitBatch(() => api('/api/run',{preview_id:p.preview_id}), () => {
+ return submitBatch(() => {
+  requireOutputProduct(p.action);
+  return api('/api/run',{preview_id:p.preview_id});
+ }, () => {
   T33.slotPreview=null;
   $('slot-preview-dialog').close();
   if($('slot-dialog').open)$('slot-dialog').close();
- });
+ }, () => T33.slotPreview === p);
 });
 $('slot-export-order').onclick=guarded(async()=>{
  if(!T33.slotPreview)throw Error('请重新预览');
+ requireOutputProduct(T33.slotPreview.action);
  const response=await fetch('/api/slot-manifest',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({preview_id:T33.slotPreview.preview_id})});
  await saveOrderDownload(response, '图序-按位置确认单-v5.json');
  notice('已导出第5版清单，旧工具会拒绝，避免误执行整套整理。');

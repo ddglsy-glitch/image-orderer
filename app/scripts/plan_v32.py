@@ -8,19 +8,12 @@ from catalog_data import CATALOG_REQUIRED
 import archive_stage
 from catalog_data import color_spelling
 from image_validation import require_image
-import image_zip
 from image_zip import require, sha256, color_key
 from output_mapping import RETAINED_OUTPUT_VERSIONS
-from rename_files import durable_json, valid_name
-from session_v3 import archive_directory, path_key, now, slot
+from rename_files import durable_json, require_movable_picture, valid_name
+from session_v3 import archive_directory, path_key, now, require_color_confirmation, require_output_outside_sources, slot
 from pipeline_v3 import exact_sibling_rename, in_scope
 import scope_v32 as scopes
-
-
-def require_color_confirmation(row):
-    candidates = row.get('color_candidates')
-    require(row['color'] or not candidates,
-            f"请先确认图片颜色：{Path(row['source_path']).name}（{' / '.join(candidates or [])}）")
 
 
 def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
@@ -37,6 +30,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(all(approved_state[key] == state[key] for key in ('session_id', 'root', 'revision')),
                     '导出之后任务已有变化，请重新确认')
             draft_before, state = state, approved_state
+        if hasattr(sessions, 'require_unique_layout'):
+            sessions.require_unique_layout(state)
         original_scope = sessions.allowed(state)
         sessions.require_recovered_sources(original_scope)
         sessions.verify(state)
@@ -50,10 +45,11 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(chosen,'请先选择输出目录')
             output = Path(chosen).resolve()
             require(output.is_dir(),'输出目录不存在，请重新选择')
-            require(not any(output.is_relative_to(p.resolve()) for p in original_scope),'输出目录必须位于原图和备用目录之外')
+            require_output_outside_sources(output, root, original_scope)
         require(len({tuple(f['file_id']) for f in state['files']})==len(state['files']),'多张图片指向同一文件，无法安全整理')
         job_id = 'v3-' + uuid.uuid4().hex[:24]
         archive = archive_directory(root) / job_id
+        archive_location = archive.resolve()
         allowed = [str(p) for p in original_scope] + [str(archive)]
         desired = {}
         shared_rename_targets = {}
@@ -99,6 +95,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(not target.exists() or key in moving,'目标名被未处理文件占用：'+str(target))
             destinations.add(key)
             if str(target)!=row['source_path']:
+                require_movable_picture(Path(row['source_path']))
                 entries.append({'id':row['id'],'old':row['source_path'],'new':str(target),'temporary':None,
                                 **{k:row[k] for k in ('sha256','size','file_id')}})
             summary.append({'id':row['id'],'old':row['source_path'],'new':str(target),'color':row['color'],
@@ -108,7 +105,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         asin_by_color = {}
         if action!='organize':
             require(state['product'],'请输入款号或 seller SKU 后再输出')
-            pipeline.product_provenance.check_product(state)
+            pipeline.product_provenance.check_product(state, selected_ids={row['id'] for row in selected})
             for row in selected:
                 require_image(row['source_path'])
             colors=list(dict.fromkeys(r['color'] for r in selected))
@@ -131,8 +128,6 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
                        for r in selected for asin in normalized[color_key(r['color'])]]
             if action == 'package':
                 archive_stage.split_entries(estimates)
-            else:
-                image_zip.split_entries(estimates)
             output_count=len(estimates)
         mapping_sha256=sha256(catalog_file) if catalog_file else None
         if expected_mapping_sha256 and catalog_file:
@@ -141,7 +136,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         plan={'tool_version':pipeline.version,'preview_id':uuid.uuid4().hex,'job_id':job_id,'session_id':session_id,
               'revision':state['revision'],'action':'organize' if action=='organize' else 'package',
               'output_mode':'images' if action=='images' else 'zip','operation':operation,'root':state['root'],
-              'archive_root':str(archive),'allowed_roots':allowed,'created_at':now(),'entries':entries,
+              'archive_root':str(archive),'archive_location':str(archive_location),'allowed_roots':allowed,'created_at':now(),'entries':entries,
               'desired':desired,'summary':summary,'mapping':mapping,'catalog_file':catalog_file,
               'mapping_sha256':mapping_sha256,'output_count':output_count,
               'asin_count':asin_count,'asin_by_color':asin_by_color,'before':before,'scope':scope,'processed_ids':[r['id'] for r in rows],
@@ -169,7 +164,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
 def package_order(state, scope):
     root=Path(state['root'])
     selected=[r for r in state['files'] if scopes.includes(scope,r['color']) and r['position'] is not None]
-    records=[{'path':Path(r['source_path']).relative_to(root).as_posix(),'size':r['size'],'sha256':r['sha256'],'source_number':r['position']}
+    records=[{'path':Path(r['source_path']).relative_to(root).as_posix(),'size':r['size'],'sha256':r['sha256'],
+              'file_id':r['file_id'],'source_number':r['position']}
              for r in state['files'] if Path(r['source_path']).is_relative_to(root)]
     chosen={Path(r['source_path']).relative_to(root).as_posix() for r in selected}
     groups=[]

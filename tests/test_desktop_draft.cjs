@@ -17,17 +17,20 @@ const core = [
   section('async function preview(', 'async function pollJob('),
   section('async function chooseOutput(', "$('choose-output').onclick"),
   section("$('result').onclick", 'document.querySelectorAll(\'[data-close]'),
-  app.split(/\r?\n/).find(line => line.startsWith("$('boards').addEventListener('error'")),
+  section("$('boards').addEventListener('error'", 'let switchPreview'),
 ].join('\n');
 const desktop = asset('addons-v34.js');
 
-test('retained ordinary and slot results link to the ZIP version displayed by each window', () => {
+test('retained 3.1, 3.2 and slot results link to the ZIP version displayed by each window', () => {
+  const legacy = asset('app-v31.js');
+  const legacyStart = legacy.indexOf('function outputVersion(');
+  const legacyResult = legacy.slice(legacyStart, legacy.indexOf('async function preview(', legacyStart));
   const slot = asset('addons-v33.js');
   const start = slot.indexOf('renderResult=function()');
   const slotResult = slot.slice(start, slot.indexOf('function invalidatePrep', start));
-  for (const operation of ['organize', 'export-only']) {
+  for (const [result, operation] of [[legacyResult,'organize'], [null,'organize'], [null,'export-only']]) {
     const h = fixture(async () => assert.fail('rendering a download should not make a request'));
-    vm.runInContext(section('function renderResult()', 'async function preview('), h.context);
+    vm.runInContext(result ?? section('function renderResult()', 'async function preview('), h.context);
     if (operation === 'export-only') vm.runInContext(slotResult, h.context);
     const displayed = {session_id:'draft', task_id:'old-job', status:'packaged',
       operation, image_count:1, colors:['Red'], slots:['MAIN'],
@@ -60,7 +63,9 @@ function fixture(api) {
       elements.set(id, {
         hidden: true, dataset: {}, handlers,
         addEventListener(name, handler) { handlers.set(name, handler); },
-        querySelector(selector) { return id === 'draft-discard-dialog' ? dialogLabels[selector] ?? null : null; },
+        querySelector(selector) {
+          return id === 'draft-discard-dialog' || id === 'pack-dialog' ? dialogLabels[selector] ?? null : null;
+        },
         querySelectorAll() { return []; },
         replaceChildren() {},
         showModal() { this.open = true; },
@@ -69,11 +74,16 @@ function fixture(api) {
     }
     return elements.get(id);
   };
-  const timers = [], downloads = [], notes = [];
+  const timers = [], downloads = [], notes = [], loadedImages = [];
   function createElement(kind) {
     if (kind === 'a') return {click() { downloads.push({...this}); }, remove() {}};
+    if (kind === 'img') {
+      const image = {};
+      loadedImages.push(image);
+      return image;
+    }
     if (kind !== 'template') return {};
-    const card = {dataset: {}, style: {setProperty() {}}, classList: {toggle() {}}};
+    const card = {dataset: {}, isConnected: true, contains(node) { return this.error === node; }, style: {setProperty() {}}, classList: {toggle() {}}};
     const parts = new Map();
     card.querySelector = selector => {
       if (selector === 'img') return card.img;
@@ -87,7 +97,11 @@ function fixture(api) {
         card.img = !markup.includes('<img ') ? null : {
           tagName: 'IMG',
           closest() { return card; },
-          replaceWith(error) { card.img = null; card.error = error; },
+          replaceWith(error) {
+            card.img = null;
+            card.error = error;
+            error.replaceWith = image => {card.error = null;card.img = image;};
+          },
         };
       },
     };
@@ -132,7 +146,7 @@ function fixture(api) {
   vm.runInContext(core, context);
   vm.runInContext(desktop, context);
   return {
-    $, context, timers, downloads, notes, getBlob: () => blob, S: vm.runInContext('S', context),
+    $, context, timers, downloads, notes, loadedImages, getBlob: () => blob, S: vm.runInContext('S', context),
     flush: () => vm.runInContext('flush()', context),
     clickRecent: id => $('recent').onclick({target: {closest: () => ({dataset: {session: id}})}}),
   };
@@ -144,6 +158,25 @@ const draft = (id = 'draft', revision = 1) => ({
     source_path: 'C:/synthetic/Red.png', sha256: 'synthetic'}],
 });
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test('selected empty colors stay available for editing without appearing in export colors', () => {
+  const h = fixture(async () => assert.fail('rendering the scope should not make a request'));
+  h.context.M.aliasKey = color => color.toLowerCase();
+  h.context.M.sameColor = (left, right) => h.context.M.aliasKey(left) === h.context.M.aliasKey(right);
+  vm.runInContext(section('function productColors()', 'function colorRows(') +
+    section('function renderScope()', 'let scopeQueue='), h.context);
+  h.S.scope = {mode:'colors', colors:['Red','Blue']};
+  h.S.files = [{color:'Blue'}, {color:'Blue'}, {color:'Green'}];
+  assert.equal(h.context.layoutColors().join(','), 'Blue,Green,Red');
+  assert.equal(h.context.palette().join(','), 'Blue,Green,Red');
+  assert.equal(h.context.actualColors().join(','), 'Blue,Green');
+  h.context.renderScope();
+  assert.match(h.$('scope-colors').innerHTML, /data-scope-color="Red" checked/);
+  h.S.scope = {mode:'all', colors:[]};
+  h.context.renderScope();
+  assert.equal(h.context.layoutColors().join(','), 'Blue,Green');
+  assert.doesNotMatch(h.$('scope-colors').innerHTML, /data-scope-color="Red"/);
+});
 
 test('a revision conflict retains the layout, permits backup, and requires consent to leave', async () => {
   const requests = [];
@@ -669,6 +702,8 @@ test('ordinary output preview uses the CLI shared default set after the page loa
     assert.equal(route, '/api/preview');
     assert.equal(body.output_root, undefined);
     assert.equal(body.action, 'images');
+    assert.equal(body.session_id, 'draft');
+    assert.equal(body.revision, 1);
     return {delivery_root:'C:/shared-from-cli/DEMO'};
   });
   h.context.setSession(draft());
@@ -698,20 +733,243 @@ test('ordinary output opens the picker only if the fresh shared default is absen
   assert.equal(h.$('preview-dialog').open, undefined);
 });
 
-test('reloading the same draft rebuilds a thumbnail that previously failed to load', () => {
-  const h = fixture(async route => assert.fail('Unexpected request ' + route));
+test('advanced rename submits its local targets with the revision saved in the requesting window', async () => {
+  const h = fixture((route, body) => {
+    if (route === '/api/save') return {...draft('draft', 2), files:[]};
+    assert.equal(route, '/api/preview');
+    assert.equal(body.session_id, 'draft');
+    assert.equal(body.revision, 2);
+    assert.equal(body.operation, 'rename-only');
+    assert.equal(body.targets[0].name, 'Renamed.png');
+    throw Error('页面数据已过期，请重新载入任务');
+  });
   h.context.setSession(draft());
-  const card = () => vm.runInContext('imageCard(S.files[0])', h.context);
-  const original = card();
-  assert.ok(original.img);
-  h.$('boards').handlers.get('error')({target: original.img});
-  assert.equal(h.S.failed.has('one'), true);
-  assert.equal(card().img, null);
+  h.S.dirty++;
+  h.S.checked.add('one');
+  h.$('find-text').value = 'Red';
+  h.$('replace-text').value = 'Renamed';
+  await assert.rejects(h.context.preview('organize', true), /请重新载入任务/);
+  assert.equal(h.S.session.revision, 2);
+  assert.equal(h.$('preview-dialog').open, undefined);
+});
 
+test('ordinary preview does not display a reply after switching to another draft', async () => {
+  let reply;
+  const h = fixture((route) => {
+    assert.equal(route, '/api/preview');
+    return new Promise(resolve => { reply = resolve; });
+  });
   h.context.setSession(draft());
-  assert.equal(h.S.failed.has('one'), false);
-  assert.notEqual(card(), original);
-  assert.ok(card().img);
+  const pending = h.context.preview('organize');
+  await tick();
+  h.context.setSession(draft('other', 3));
+  reply({preview_id:'old-preview'});
+  await assert.rejects(pending, /请重新载入任务/);
+  assert.equal(h.S.preview, null);
+  assert.equal(h.$('preview-dialog').open, undefined);
+});
+
+for (const version of ['v31','v32']) {
+  test(`${version} reloads a failed thumbnail and reuses a healthy card in the same draft`, () => {
+    const h = fixture(async route => assert.fail('Unexpected request ' + route));
+    const source = asset('app-' + version + '.js');
+    const extract = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+    if (version === 'v31') {
+      vm.runInContext([
+        extract('function setSession(', 'async function loadSession('),
+        extract('function thumbnailSource(', 'function board('),
+        extract('function imageCard(', 'function colorBoard('),
+        extract("$('boards').addEventListener('error'", 'let switchPreview'),
+      ].join('\n'), h.context);
+    }
+    h.context.setSession(draft());
+    const card = () => vm.runInContext('imageCard(S.files[0])', h.context);
+    const original = card();
+    assert.ok(original.img);
+    h.context.setSession(draft());
+    assert.equal(card(), original);
+    h.$('boards').handlers.get('error')({target: original.img});
+    assert.equal(h.S.failed.has('one'), true);
+    assert.equal(card().img, null);
+
+    h.context.setSession(draft());
+    assert.equal(h.S.failed.has('one'), false);
+    const recovered = card();
+    assert.notEqual(recovered, original);
+    assert.ok(recovered.img);
+    h.context.setSession(draft());
+    assert.equal(card(), recovered);
+  });
+}
+
+for (const version of ['v3','v31','v32']) {
+  test(`${version} retries a single thumbnail without losing its slot or clearing a persistent failure`, async () => {
+    const h = fixture(async route => assert.fail('Unexpected request ' + route));
+    const source = asset('app-' + version + '.js');
+    const extract = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+    if (version!=='v32') vm.runInContext([
+      extract('function thumbnailSource(', 'function board('),
+      source.slice(source.indexOf("$('boards').addEventListener('error'"), version==='v31' ? source.indexOf('let switchPreview') : undefined),
+    ].join('\n'), h.context);
+    vm.runInContext(extract("$('boards').onchange", "$('batch-slot').innerHTML"), h.context);
+    h.context.setSession(draft());
+    const card = vm.runInContext("(() => { const t=document.createElement('template'); t.innerHTML=card(S.files[0]);return t.content.firstElementChild;})()", h.context);
+    h.$('boards').handlers.get('error')({target:card.img});
+    assert.match(card.error.innerHTML,/重试预览/);
+    const button = {parentElement:card.error, disabled:false, closest:() => card};
+    const click = () => h.$('boards').onclick({target:{
+      closest: selector => selector==='[data-retry-thumbnail]' ? button : selector==='[data-file]' ? card : null,
+    }});
+    await click();
+    await click();
+    assert.equal(h.loadedImages.length,1);
+    assert.equal(button.disabled,true);
+    assert.equal(h.S.failed.has('one'),true);
+    await assert.rejects(h.context.preview('organize'),/无法预览/);
+    assert.equal(h.S.files[0].position,1);
+
+    const unsuccessful = h.loadedImages[0];
+    assert.match(unsuccessful.src,/^\/api\/image\/draft\/one\?/);
+    unsuccessful.onerror();
+    assert.equal(button.disabled,false);
+    assert.equal(h.S.failed.has('one'),true);
+
+    await click();
+    const recovered = h.loadedImages[1];
+    assert.notEqual(recovered.src,unsuccessful.src);
+    recovered.onload();
+    assert.equal(card.img,recovered);
+    assert.equal(h.S.failed.has('one'),false);
+    assert.equal(h.S.files[0].position,1);
+    assert.equal(h.S.dirty,h.S.saved);
+    const unsupported=draft();
+    unsupported.files[0].supported=false;
+    h.context.setSession(unsupported);
+    const markup=vm.runInContext('card(S.files[0])',h.context);
+    assert.doesNotMatch(markup,/data-retry-thumbnail/);
+    assert.match(markup,/只能保留原名归档/);
+  });
+}
+
+function restoreDraftIn(h, state = draft()) {
+  vm.runInContext(section("$('import-button').onclick", "$('recent').onclick"), h.context);
+  h.context.setSession(state);
+  h.context.apiJson = (route, body) => h.context.api(route, JSON.parse(body));
+  const input = {value:'approved.json', files:[{text:async ()=>' {"format_version":4} '}]};
+  return {start: () => h.$('import-file').onchange({target:input}), input};
+}
+
+test('restoring a layout reloads the older naming undo and latest failed slot output', async () => {
+  const restored = {...draft('draft',2), visible_job:'slot', undo_job:'rename', retry_job:'slot'};
+  const slot = {session_id:'draft', task_id:'slot', operation:'export-only', status:'package-failed',
+    slots:['MAIN'], colors:['Red'], error:'synthetic ZIP failure'};
+  const routes=[];
+  const h = fixture(async (route,body) => {
+    routes.push(route);
+    if(route==='/api/import') {
+      assert.equal(body.revision,1);
+      return {...draft('draft',2),last_job:'rename'};
+    }
+    if(route==='/api/session/draft') return restored;
+    if(route==='/api/task/slot') return slot;
+    if(route==='/api/retry') { assert.equal(body.job_id,'slot'); return slot; }
+    assert.fail('Unexpected request '+route);
+  });
+  const input = restoreDraftIn(h);
+  await input.start();
+  assert.deepEqual(routes, ['/api/import','/api/session/draft','/api/task/slot']);
+  assert.equal(h.S.session.undo_job,'rename');
+  assert.equal(h.S.session.retry_job,'slot');
+  assert.equal(h.S.job.task_id,'slot');
+  assert.match(h.$('result').innerHTML,/data-job-action="undo-naming"/);
+  assert.match(h.$('result').innerHTML,/data-job-action="retry"/);
+  await h.$('result').onclick({target:{closest:()=>({dataset:{jobAction:'retry'}})}});
+  assert.equal(routes.at(-1),'/api/retry');
+  assert.equal(input.input.value,'');
+});
+
+test('the legacy overflow warning remains visible after fetching the restored batch links', async () => {
+  const restored=draft('draft',2);
+  restored.files[0].position=null;
+  const warning='旧清单有 1 张图片超出九格，已按清单顺序放在额外区。';
+  const h=fixture(async route=>{
+    if(route==='/api/import')return {...restored,restore_warning:warning};
+    if(route==='/api/session/draft')return restored;
+    assert.fail('Unexpected '+route);
+  });
+  const input=restoreDraftIn(h);
+  input.input.files[0].text=async()=>'{"format_version":2}';
+  await input.start();
+  assert.equal(h.S.files[0].position,null);
+  assert.equal(h.notes.at(-1),warning);
+  assert.equal(Object.hasOwn(h.S.session,'restore_warning'),false);
+});
+
+test('a failed batch refresh leaves the restored layout visible and retries independently', async () => {
+  const restored = draft('draft',2);
+  restored.files[0].position=4;
+  let reads=0;
+  const h = fixture(async route => {
+    if(route==='/api/import') return restored;
+    if(route==='/api/session/draft') {
+      if(++reads===1) throw Error('synthetic refresh failure');
+      return {...restored, undo_job:'rename'};
+    }
+    assert.fail('Unexpected request '+route);
+  });
+  const input=restoreDraftIn(h);
+  await input.start();
+  assert.equal(h.S.files[0].position,4);
+  assert.equal(h.S.session.retry_status_unavailable,true);
+  assert.equal(h.S.working,false);
+  assert.match(h.notes.at(-1),/清单已恢复.*后台重试/);
+  await h.timers.find(timer=>timer.delay===500).run();
+  assert.equal(h.S.session.undo_job,'rename');
+  assert.equal(h.S.session.retry_status_unavailable,false);
+});
+
+test('a late restoration link read cannot reopen the previous draft', async () => {
+  let deliver;
+  const h=fixture(async route=>{
+    if(route==='/api/import') return draft('draft',2);
+    if(route==='/api/session/draft') return new Promise(resolve=>{deliver=resolve;});
+    assert.fail('Unexpected request '+route);
+  });
+  const input=restoreDraftIn(h);
+  const pending=input.start();
+  await tick();
+  const next=draft('other',3);
+  h.context.setSession(next);
+  deliver(draft('draft',2));
+  await pending;
+  assert.equal(h.S.session,next);
+  assert.equal(input.input.value,'');
+});
+
+test('a selected-image manifest opens the original subset and its own report and batch', async () => {
+  const subset = {...draft('subset',6),catalog_version:'subset-report',visible_job:'subset-batch',undo_job:'earlier'};
+  const task = {task_id:'subset-batch',session_id:'subset',status:'organized'};
+  const catalog = {version:'subset-report',products:{SUBSET:{}}};
+  const h = fixture(async (route,body)=>{
+    if(route==='/api/import') {
+      assert.equal(body.session_id,'parent');
+      assert.equal(body.order.format_version,6);
+      return {...subset,visible_job:undefined};
+    }
+    if(route==='/api/session/subset')return subset;
+    if(route==='/api/task/subset-batch')return task;
+    if(route==='/api/catalog')return {version:'parent-report',products:{PARENT:{}}};
+    if(route==='/api/catalog?version=subset-report')return catalog;
+    assert.fail('Unexpected '+route);
+  });
+  vm.runInContext(section('async function catalogForVersion(', 'function setSession('),h.context);
+  const input=restoreDraftIn(h,{...draft('parent',2),catalog_version:'parent-report'});
+  input.input.files[0].text=async()=>'{"format_version":6}';
+  await input.start();
+  assert.equal(h.S.session,subset);
+  assert.equal(h.S.job,task);
+  assert.equal(h.S.catalog,catalog);
+  assert.equal(h.S.session.undo_job,'earlier');
 });
 
 test('the recent draft list keeps healthy drafts and shows only the unreadable count', async () => {
@@ -740,6 +998,7 @@ test('reopening a draft reads the CLI latest report and keeps the pinned report 
   });
   vm.runInContext(section('async function catalogForVersion(', 'function setSession('), h.context);
   h.S.latestCatalog = pinned;
+  h.context.showCatalog(pinned);
   h.context.setSession(original);
   await h.clickRecent('draft');
   assert.deepEqual(routes, ['/api/session/draft','/api/catalog','/api/catalog?version=original-report']);
@@ -755,6 +1014,7 @@ test('a failure to refresh the default report leaves the pinned draft usable', a
   const original = {...draft(), catalog_version:pinned.version};
   const h = fixture(async route => {
     if (route === '/api/session/draft') return original;
+    if (route === '/api/catalog?version=original-report') return pinned;
     assert.equal(route, '/api/catalog');
     throw Error('synthetic report check failure');
   });
@@ -763,6 +1023,148 @@ test('a failure to refresh the default report leaves the pinned draft usable', a
   await h.clickRecent('draft');
   assert.equal(h.S.catalog, pinned);
   assert.equal(h.S.session.catalog_version, pinned.version);
+});
+
+function initializeWithLastDraft(h, last) {
+  vm.runInContext(section('async function catalogForVersion(', 'function setSession(') +
+    section('async function initializePage()', "if (!$('external-drop-hint'))"),h.context);
+  h.context.history={replaceState(){}};
+  h.context.location={pathname:'/'};
+  h.context.localStorage.getItem=()=>last;
+  return h.context.initializePage();
+}
+
+test('startup still lists drafts and reopens the historical selection when the default report fails', async () => {
+  const historical={...draft('selected',2),catalog_version:'pinned',input_mode:'selected-files',visible_job:'zip'};
+  const pinned={version:'pinned',products:{KNOWN:{}}};
+  const job={task_id:'zip',session_id:'selected',status:'packaged',zip_files:['recognized.zip']};
+  const calls=[];
+  const h=fixture(async route=>{
+    calls.push(route);
+    if(route==='/api/settings')return {output_root:'C:/shared-output'};
+    if(route==='/api/catalog')throw Error('synthetic default report unreadable');
+    if(route==='/api/recent?details=1')return {drafts:[historical],warnings:[]};
+    if(route==='/api/session/selected')return historical;
+    if(route==='/api/task/zip')return job;
+    if(route==='/api/catalog?version=pinned')return pinned;
+    assert.fail('Unexpected '+route);
+  });
+  await initializeWithLastDraft(h,'selected');
+  assert.equal(h.S.session,historical);
+  assert.equal(h.S.catalog,pinned);
+  assert.equal(h.S.job,job);
+  assert.equal(h.S.output_root,'C:/shared-output');
+  assert.match(h.$('recent').innerHTML,/data-session="selected"/);
+  assert.match(h.$('result').innerHTML,/recognized\.zip/);
+  assert.match(h.notes.at(-1),/默认商品报告暂时无法读取/);
+  assert.equal(calls.filter(route=>route==='/api/catalog').length,1);
+  assert.equal(h.$('busy').hidden,true);
+});
+
+test('late startup catalog leaves a newly opened draft and its report selected', async () => {
+  let deliver;
+  const h=fixture(async route=>{
+    if(route==='/api/settings')return {};
+    if(route==='/api/recent?details=1')return [];
+    if(route==='/api/catalog')return new Promise(resolve=>{deliver=resolve;});
+    assert.fail('Unexpected late auto-reopen '+route);
+  });
+  const starting=initializeWithLastDraft(h,'old');
+  const next={...draft('active'),catalog_version:'active-report'};
+  h.context.setSession(next);
+  const catalog={version:'active-report',products:{ACTIVE:{}}};
+  h.context.showCatalog(catalog);
+  deliver({version:'obsolete-default',products:{OLD:{}}});
+  await starting;
+  assert.equal(h.S.session,next);
+  assert.equal(h.S.catalog,catalog);
+});
+
+test('a failure to list recent tasks leaves the previous list and independently opens the last draft', async () => {
+  const historical={...draft(),catalog_version:'known'};
+  const reported={version:'known',products:{}};
+  const h=fixture(async route=>{
+    if(route==='/api/settings')return {};
+    if(route==='/api/catalog')return reported;
+    if(route==='/api/recent?details=1')throw Error('synthetic recent list failure');
+    if(route==='/api/session/draft')return historical;
+    assert.fail('Unexpected '+route);
+  });
+  h.$('recent').innerHTML='previous list';
+  await initializeWithLastDraft(h,'draft');
+  assert.equal(h.$('recent').innerHTML,'previous list');
+  assert.equal(h.S.session,historical);
+  assert.match(h.notes.at(-1),/最近任务暂时无法读取/);
+});
+
+function installReportSwitch(h, state) {
+  vm.runInContext('let switchPreview = null;\n' +
+    section('async function catalogForVersion(', 'function setSession(') +
+    section("$('switch-catalog').onclick", 'async function inspectOutput('), h.context);
+  h.context.showCatalog({version:state.catalog_version,products:{DEMO:{}}});
+  h.context.setSession(state);
+}
+
+test('switching reports restores the separate naming undo behind the visible slot ZIP', async () => {
+  const prior = {...draft(), catalog_version:'old-report', undo_job:'rename-batch'};
+  const switched = {...draft('draft', 2), catalog_version:'new-report'};
+  const undone = {...draft('draft', 3), catalog_version:'new-report'};
+  const preview = {session_id:'draft', revision:1, version:'new-report', source:{name:'Synthetic'},
+    changes:{added:0,removed:0,changed:1}, change_details:{}};
+  const slot = {session_id:'draft', task_id:'slot-batch', operation:'export-only', status:'packaged',
+    slots:['MAIN'], colors:['Red'], zip_files:['C:/synthetic/archive.zip']};
+  let undoRequest;
+  const routes = [];
+  const h = fixture(async (route, body) => {
+    routes.push(route);
+    if (route === '/api/catalog-switch/preview') return preview;
+    if (route === '/api/catalog-switch/apply') return {...switched};
+    if (route === '/api/catalog?version=new-report') return {version:'new-report',products:{DEMO:{}}};
+    if (route === '/api/session/draft') return undoRequest ? undone : {...switched, undo_job:'rename-batch'};
+    if (route === '/api/recent?details=1') return [];
+    if (route === '/api/task/slot-batch') return slot;
+    if (route === '/api/undo') { undoRequest = body.job_id; return {...undone}; }
+    assert.fail('Unexpected request ' + route);
+  });
+  installReportSwitch(h, prior);
+  h.S.job=slot;
+  await h.$('switch-catalog').onclick();
+  await h.$('switch-apply').onclick();
+  assert.equal(h.S.catalog.version,'new-report');
+  assert.deepEqual(routes, ['/api/catalog-switch/preview','/api/catalog-switch/apply',
+    '/api/catalog?version=new-report','/api/session/draft','/api/recent?details=1']);
+  assert.equal(h.S.session.undo_job,'rename-batch');
+  assert.match(h.$('result').innerHTML, /data-job-action="undo-naming"/);
+  assert.match(h.$('result').innerHTML, /archive\.zip/);
+  await h.$('result').onclick({target:{closest:()=>({dataset:{jobAction:'undo-naming'}})}});
+  assert.equal(undoRequest,'rename-batch');
+  assert.equal(h.S.job.task_id,'slot-batch');
+  assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo-naming"/);
+});
+
+test('a late report switch cannot install the previous draft or its catalog', async () => {
+  const prior = {...draft(), catalog_version:'old-report'};
+  const switched = {...draft('draft', 2), catalog_version:'new-report'};
+  const next = {...draft('other', 5), catalog_version:'other-report'};
+  let deliverCatalog;
+  const h = fixture(async route => {
+    if (route === '/api/catalog-switch/preview') return {session_id:'draft',revision:1,version:'new-report',
+      source:{name:'Synthetic'},changes:{added:0,removed:0,changed:1},change_details:{}};
+    if (route === '/api/catalog-switch/apply') return switched;
+    if (route === '/api/catalog?version=new-report') return new Promise(resolve=>{deliverCatalog=resolve;});
+    assert.fail('Unexpected request ' + route);
+  });
+  installReportSwitch(h, prior);
+  await h.$('switch-catalog').onclick();
+  const changing = h.$('switch-apply').onclick();
+  await tick();
+  h.context.setSession(next);
+  const currentCatalog={version:'other-report',products:{OTHER:{}}};
+  h.context.showCatalog(currentCatalog);
+  deliverCatalog({version:'new-report',products:{DEMO:{}}});
+  await changing;
+  assert.equal(h.S.session,next);
+  assert.equal(h.S.catalog,currentCatalog);
 });
 
 test('a ZIP link starts a native attachment and reports errors inside the original draft', async () => {
@@ -966,6 +1368,92 @@ test('the latest ZIP stays visible when the result panel undoes earlier naming',
   assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo-naming"/);
 });
 
+test('the retained and modern batch panels use the confirmed kind of undo', () => {
+  const slot = asset('addons-v33.js');
+  const start = slot.indexOf('renderResult=function()');
+  const slotRenderer = slot.slice(start, slot.indexOf('function invalidatePrep',start));
+  const renderers = [section('function renderResult()', 'async function preview('),slotRenderer,null];
+  for(const renderer of renderers) {
+    const h=fixture(async route=>assert.fail('Unexpected '+route));
+    h.context.setSession({...draft(),undo_job:'archive',undo_kind:'organize'});
+    if(renderer)vm.runInContext(renderer,h.context);
+    const afterSlot=renderer===slotRenderer;
+    h.S.job=afterSlot ? {task_id:'slot',session_id:'draft',status:'packaged',operation:'export-only',slots:['MAIN'],colors:['Red']} :
+      {task_id:'archive',session_id:'draft',status:'organized',operation:'organize'};
+    h.context.renderResult();
+    assert.match(h.$('result').innerHTML,/data-job-action="undo-organize">撤销整理并移回原图/);
+    h.context.presentRetryStatus(h.S.session,{undo_job:'archive'});
+    assert.match(h.$('result').innerHTML,afterSlot ? /data-job-action="undo-naming">撤销上一次命名/ : /data-job-action="undo">撤销本批命名/);
+    assert.equal(h.S.session.undo_kind,null);
+    h.context.presentRetryStatus(h.S.session,{undo_job:null,undo_kind:'organize'});
+    assert.doesNotMatch(h.$('result').innerHTML,/data-job-action="undo/);
+    assert.equal(h.S.session.undo_kind,null);
+  }
+});
+
+test('historical complete undo explicitly confirms and preserves a later slot output', async () => {
+  const slot={task_id:'slot',session_id:'draft',operation:'export-only',status:'packaged',
+    slots:['MAIN'],colors:['Red'],zip_files:['C:/synthetic/package.zip']};
+  const calls=[],prompts=[];
+  let accept=false;
+  const h=fixture(async(route,body)=>{
+    calls.push(route);
+    if(route==='/api/undo') { assert.equal(body.job_id,'legacy');return draft('draft',2); }
+    if(route==='/api/task/slot')return slot;
+    if(route==='/api/session/draft')return {...draft('draft',2),undo_job:null};
+    if(route==='/api/recent?details=1')return [];
+    assert.fail('Unexpected '+route);
+  });
+  h.context.window.confirm=message=>{prompts.push(message);return accept;};
+  h.context.setSession({...draft(),undo_job:'legacy',undo_kind:'organize'});
+  h.S.job=slot;
+  const click=()=>h.$('result').onclick({target:{closest:()=>({dataset:{jobAction:'undo-organize'}})}});
+  await click();
+  assert.match(prompts[0],/移回原来的文件夹.*恢复原文件名/);
+  assert.deepEqual(calls,[]);
+  accept=true;
+  await click();
+  assert.deepEqual(calls,['/api/undo','/api/task/slot','/api/session/draft','/api/recent?details=1']);
+  assert.equal(h.S.job,slot);
+  assert.match(h.$('result').innerHTML,/package\.zip/);
+  assert.match(h.notes.at(-1),/已撤销整理.*移回原来的文件夹/);
+  assert.doesNotMatch(h.$('result').innerHTML,/data-job-action="undo/);
+});
+
+test('a save that changes the eligible undo kind invalidates the historical confirmation', async () => {
+  const h=fixture(async(route,body)=>{
+    if(route==='/api/save') {
+      assert.equal(body.include_retry_job,true);
+      return {revision:2,product:'DEMO',undo_job:'archive',retry_job:null};
+    }
+    assert.fail('Unexpected '+route);
+  });
+  h.context.setSession({...draft(),undo_job:'archive',undo_kind:'organize'});
+  h.S.job={task_id:'archive',session_id:'draft',status:'organized'};
+  h.S.dirty++;
+  h.context.window.confirm=()=>true;
+  await assert.rejects(h.$('result').onclick({target:{closest:()=>({dataset:{jobAction:'undo-organize'}})}}),/可撤销的批次已变化/);
+  assert.equal(h.S.session.undo_kind,null);
+  assert.match(h.$('result').innerHTML,/撤销本批命名/);
+});
+
+test('a legacy color conflict stays visible on save rejection and clears after correcting the layout', async () => {
+  const warning='旧草稿有同色重复槽位，请在全量排图中调整。';
+  const h=fixture(async(route,body)=>{
+    assert.equal(route,'/api/save');
+    if(body.layout[0].position===1)throw Error('同色同位置有多张图片');
+    return {revision:2,product:'DEMO'};
+  });
+  h.context.setSession({...draft(),color_layout_warning:warning});
+  h.S.dirty++;
+  await assert.rejects(h.flush(),/同色同位置/);
+  assert.equal(h.S.session.color_layout_warning,warning);
+  h.S.files[0].position=2;
+  await h.flush();
+  assert.equal(h.S.session.color_layout_warning,null);
+  assert.equal(h.S.saved,h.S.dirty);
+});
+
 test('reviewed ZIP failure keeps the same batch naming undo beside the packaging action', () => {
   const h = fixture(async route => assert.fail('Unexpected request ' + route));
   h.context.setSession({...draft(), undo_job:'named'});
@@ -977,4 +1465,217 @@ test('reviewed ZIP failure keeps the same batch naming undo beside the packaging
   h.S.session.pending_job = 'recovering';
   h.context.renderResult();
   assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo"/);
+});
+
+test('a reviewed ZIP preview and confirmation belong to the visible draft and batch', async () => {
+  let resolvePreview,packageCalls=0;
+  const h=fixture(async (route,body)=>{
+    if(route==='/api/output/preview')return new Promise(resolve=>{resolvePreview=resolve;});
+    assert.equal(route,'/api/output/package');
+    assert.equal(body.preview_id,'synthetic-reviewed');
+    packageCalls++;
+  });
+  vm.runInContext('let packPreview=null,packInspecting=false;\n'+section('async function inspectOutput(', 'function renderScope('),h.context);
+  h.context.submitBatch=async (request,accepted,confirmed=()=>true)=>{if(confirmed()){await request();accepted();}};
+  const batch={session_id:'draft',task_id:'images',status:'images-ready'};
+  const reply={preview_id:'synthetic-reviewed',images_dir:'C:/synthetic',image_count:1,changes:{added:[],removed:[],changed:[]}};
+  h.context.setSession(draft());
+  h.S.job=batch;
+  let pending=h.context.inspectOutput();
+  h.context.setSession(draft('other'));
+  resolvePreview(reply);
+  await pending;
+  assert.equal(h.$('pack-dialog').open,undefined);
+  h.context.setSession(draft());
+  h.S.job=batch;
+  pending=h.context.inspectOutput();
+  resolvePreview(reply);
+  await pending;
+  assert.equal(h.$('pack-dialog').open,true);
+  h.S.job={...batch,zip_output:'C:/synthetic/ZIP-new'};
+  await assert.rejects(h.$('pack-apply').onclick(),/请重新检查成品/);
+  assert.equal(packageCalls,0);
+  h.S.job={...batch};
+  await h.$('pack-apply').onclick();
+  assert.equal(packageCalls,1);
+  assert.equal(h.$('pack-dialog').open,false);
+});
+
+test('the desktop requests one reviewed ZIP preview and honors cancellation during the draft save', async () => {
+  let resolvePreview,finishSave;
+  const routes=[];
+  const h=fixture(async (route)=>{
+    routes.push(route);
+    if(route==='/api/output/preview')return new Promise(resolve=>{resolvePreview=resolve;});
+    assert.equal(route,'/api/save');
+    return new Promise(resolve=>{finishSave=()=>resolve({revision:2,product:'DEMO'});});
+  });
+  vm.runInContext('let packPreview=null,packInspecting=false;\n'+section('async function inspectOutput(', 'function renderScope(')+
+    section('async function submitBatch(', 'async function execute('),h.context);
+  h.context.setSession(draft());
+  h.S.job={session_id:'draft',task_id:'images',status:'images-ready'};
+  const clickInspect=()=>h.$('result').onclick({target:{closest:()=>({dataset:{jobAction:'pack'}})}});
+  const preview=clickInspect();
+  h.$('busy').hidden=true; // An unrelated completed action may also clear the shared progress overlay.
+  const duplicate=clickInspect();
+  const repeated=routes.length;
+  resolvePreview({preview_id:'synthetic-reviewed',images_dir:'C:/synthetic',image_count:1,changes:{added:[],removed:[],changed:[]}});
+  assert.equal(repeated,1);
+  await Promise.all([preview,duplicate]);
+  const dialog=h.$('pack-dialog');
+  assert.equal(dialog.open,true);
+  h.S.dirty++;
+  const confirm=h.$('pack-apply').onclick();
+  await tick();
+  assert.equal(dialog.querySelector('[data-close]').disabled,undefined);
+  dialog.close();
+  finishSave();
+  await confirm;
+  assert.deepEqual(routes,['/api/output/preview','/api/save']);
+  assert.equal(h.S.saved,h.S.dirty);
+  assert.equal(h.S.working,false);
+});
+
+test('late output errors leave the desktop ZIP lock with the save or submission that owns it',async()=>{
+  const errors=[],submissions=[];
+  let finishSave;
+  const h=fixture(async(route,body)=>{
+    if(route==='/api/open-output')return new Promise((_,reject)=>errors.push(()=>reject(Error('directory unavailable'))));
+    if(route==='/api/save')return new Promise(resolve=>{finishSave=()=>resolve({revision:2,product:'DEMO'});});
+    if(route==='/api/output/preview')return {preview_id:'review',images_dir:'synthetic',image_count:1,
+      changes:{added:[],changed:[],removed:[]}};
+    assert.equal(route,'/api/output/package');
+    assert.equal(body.preview_id,'review');
+    return new Promise((resolve,reject)=>submissions.push({resolve,reject}));
+  });
+  vm.runInContext([
+    section('function guarded(',"$('open-folder').onclick"),
+    section("$('result').onclick","document.querySelectorAll('[data-close]')"),
+    'let packPreview=null,packInspecting=false;',
+    section('async function inspectOutput(', 'function renderScope('),
+    section('async function submitBatch(', 'async function execute('),
+  ].join('\n'),h.context);
+  h.context.pollJob=async()=>{};
+  h.context.setSession(draft());
+  h.S.job={task_id:'batch',session_id:'draft',status:'images-ready',images_dir:'synthetic'};
+  const act=jobAction=>h.$('result').onclick({target:{closest:()=>({dataset:{jobAction}})}});
+  const opens=[act('images'),act('images')];
+  await act('pack');
+  const dialog=h.$('pack-dialog');
+  h.S.dirty++;
+  const saving=h.$('pack-apply').onclick();
+  await tick();
+  dialog.close();
+  errors[0]();await opens[0];
+  assert.equal(h.S.working,true);
+  finishSave();await saving;
+  assert.equal(submissions.length,0);
+  assert.equal(h.S.working,false);
+
+  await act('pack');
+  const first=h.$('pack-apply').onclick();
+  await tick();
+  errors[1]();await opens[1];
+  assert.equal(h.S.working,true);
+  assert.equal(dialog.querySelector('[data-close]').disabled,true);
+  await h.$('pack-apply').onclick();
+  assert.equal(submissions.length,1);
+  submissions[0].reject(Error('admission rejected'));await first;
+  assert.equal(h.S.working,false);
+  assert.equal(dialog.open,true);
+  assert.equal(dialog.querySelector('[data-close]').disabled,false);
+  const retry=h.$('pack-apply').onclick();await tick();
+  submissions[1].resolve({task_id:'batch',session_id:'draft'});await retry;
+  assert.equal(h.S.working,false);
+  assert.equal(dialog.open,false);
+});
+
+test('v3 keeps the retry overlay and layout locked when an earlier directory request fails',async()=>{
+  let failOpen;
+  const retries=[];
+  const h=fixture(async route=>{
+    if(route==='/api/open-output')return new Promise((_,reject)=>{failOpen=()=>reject(Error('directory unavailable'));});
+    assert.equal(route,'/api/retry');
+    return new Promise((_,reject)=>retries.push(()=>reject(Error('retry rejected'))));
+  });
+  const old=asset('app-v3.js');
+  const extract=(start,end)=>old.slice(old.indexOf(start),old.indexOf(end,old.indexOf(start)));
+  vm.runInContext(extract('function guarded(',"$('open-folder').onclick")+
+    extract("$('result').onclick","document.querySelectorAll('[data-close]')"),h.context);
+  h.context.setSession(draft());
+  h.S.job={task_id:'batch',session_id:'draft',status:'package-failed'};
+  const act=jobAction=>h.$('result').onclick({target:{closest:()=>({dataset:{jobAction}})}});
+  const opening=act('open'),retry=act('retry');
+  await tick();
+  failOpen();await opening;
+  assert.equal(h.S.working,true);
+  assert.equal(h.$('busy').hidden,false);
+  await act('retry');
+  assert.equal(retries.length,1);
+  retries[0]();await retry;
+  assert.equal(h.S.working,false);
+  assert.equal(h.$('busy').hidden,true);
+  const explicit=act('retry');await tick();
+  retries[1]();await explicit;
+  assert.equal(h.S.working,false);
+});
+
+test('unconfirmed SKU blocks output before preview, including changes while the folder picker is open', async () => {
+  const calls = [];
+  let finishPicker;
+  const h = fixture(async route => {
+    calls.push(route);
+    if (route === '/api/settings') return {output_root:null};
+    if (route === '/api/select') return new Promise(resolve => { finishPicker = resolve; });
+    if (route === '/api/output-root') return {output_root:'C:/synthetic/output'};
+    assert.fail('unexpected '+route);
+  });
+  h.context.setSession(draft());
+  h.$('sku-input').value = 'SECOND';
+  for (const kind of ['images','package']) await assert.rejects(h.context.preview(kind), /确认款号/);
+  assert.deepEqual(calls, []);
+  h.$('sku-input').value = ' DEMO ';
+  const preview = h.context.preview('images');
+  await tick();
+  h.$('sku-input').value = 'SECOND';
+  finishPicker({path:'C:/synthetic/output'});
+  await assert.rejects(preview, /确认款号/);
+  assert.deepEqual(calls, ['/api/settings','/api/select','/api/output-root']);
+});
+
+test('an unreadable pinned report clears the previous product mapping and keeps the draft and undo usable', async () => {
+  const historical = {...draft('historical', 3), catalog_version:'lost', undo_job:'batch', visible_job:'batch'};
+  const previous = {version:'lost', products:{WRONG:{}}};
+  const other = {version:'default', products:{OTHER:{}}};
+  let undone = false, replaced = false;
+  const h = fixture(async (route,body) => {
+    if (route === '/api/recent?details=1') return [];
+    if (route === '/api/session/historical') return {...historical, undo_job:undone ? null : 'batch'};
+    if (route === '/api/catalog') return other;
+    if (route === '/api/catalog?version=lost') {
+      if (!replaced) throw Error('synthetic missing snapshot');
+      return {version:'lost',products:{DEMO:{}}};
+    }
+    if (route === '/api/task/batch') return {task_id:'batch',session_id:'historical',status:undone?'undone':'organized',action:'organize'};
+    if (route === '/api/undo') { assert.equal(body.job_id,'batch'); undone = true; return {...historical, undo_job:null}; }
+    assert.fail('unexpected '+route);
+  });
+  vm.runInContext(section('async function catalogForVersion(', 'function setSession('), h.context);
+  h.context.showCatalog(previous);
+  h.S.latestCatalog = previous;
+  await h.clickRecent('historical');
+  assert.equal(h.S.session.session_id,'historical');
+  assert.equal(h.S.session.catalog_version,'lost');
+  assert.equal(h.S.job.task_id,'batch');
+  assert.equal(h.$('products').innerHTML,'');
+  assert.deepEqual(Object.keys(h.S.catalog.products),[]);
+  assert.match(h.S.catalog.reportError,/synthetic missing snapshot/);
+  await assert.rejects(h.context.preview('package'), /报告暂时无法读取/);
+  await h.$('result').onclick({target:{closest:()=>({dataset:{jobAction:'undo'}})}});
+  assert.equal(undone,true);
+  replaced = true;
+  await h.clickRecent('historical');
+  assert.equal(h.S.catalog.version,'lost');
+  assert.match(h.$('products').innerHTML,/DEMO/);
+  assert.doesNotMatch(h.$('products').innerHTML,/OTHER|WRONG/);
 });

@@ -3,23 +3,33 @@ from __future__ import annotations
 
 import copy
 import csv
+import json
 import os
 import re
 import threading
+import time
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import cached_property
 from pathlib import Path
+from stat import S_ISREG
 
 import archive_stage
 import catalog_data
 import image_zip
 import scope_v32
+from image_validation import require_image
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
+from launch_support import registered_process_exited, windows_process_state
 from output_mapping import validate_previous_mapping
-from rename_files import durable_json, valid_name
-from session_v3 import Sessions, archive_directory, check_file, identity, now, path_key, slot
+from picture_move import locate_transaction_pictures, move_picture_verified
+from rename_files import durable_json, require_movable_picture, valid_name
+from session_v3 import (Sessions, archive_directory, check_file, identity, now, path_key, require_color_confirmation,
+                        require_output_outside_sources, slot)
 import task_journal
+
+
+INTERRUPTED_ORGANIZE_ERROR = '上次执行意外中断；请按本批记录恢复，或在整理成功后只重试输出'
 
 
 def require_legacy_full_scope(state):
@@ -49,6 +59,43 @@ def process_alive(pid):
         return True
     except OSError:
         return False
+
+
+def legacy_worker_active(journal, task):
+    """A process created after the old journal write cannot own that attempt."""
+    pid = task.get('worker_pid')
+    if type(pid) is not int or pid <= 0:
+        return False
+    if os.name != 'nt':
+        return registered_process_exited({'pid': pid}) is not True
+    if pid > 0xffffffff:
+        return False
+    exited, creation = windows_process_state(pid)
+    if exited is True:
+        return False
+    if creation is None:
+        return True
+    import ctypes
+
+    # A remote server's file timestamps need not share the local process clock.
+    drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(journal.anchor))
+    if drive_type not in {2, 3, 6}:  # Local removable, fixed or RAM volumes.
+        return True
+    try:
+        with journal.open(encoding='utf-8-sig') as stream:
+            observed = os.fstat(stream.fileno())
+            if json.load(stream) != task:
+                return True
+        latest = journal.stat()
+    except (OSError, ValueError):
+        return True
+    if (observed.st_dev, observed.st_ino, observed.st_mtime_ns) != (latest.st_dev, latest.st_ino, latest.st_mtime_ns):
+        return True
+    # FILETIME counts 100 ns intervals since 1601. Allow for Windows
+    # filesystems whose write timestamps have two-second granularity.
+    created_ns = (creation - 116444736000000000) * 100
+    return (observed.st_mtime_ns <= 0 or created_ns > time.time_ns()
+            or created_ns <= observed.st_mtime_ns + 2_000_000_000)
 
 
 def batch_is_running(task):
@@ -84,19 +131,43 @@ def clear_undo_claim(task):
         task.pop(key, None)
 
 
+def same_registered_file(path, entry):
+    try:
+        stat = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return (S_ISREG(stat.st_mode) and [stat.st_dev, stat.st_ino] == entry['file_id']
+            and stat.st_size == entry['size'])
+
+
 def matches(path, entry):
     path = Path(path)
-    return path.is_file() and identity(path) == entry["file_id"] and path.stat().st_size == entry["size"] and sha256(path) == entry["sha256"]
+    return same_registered_file(path, entry) and sha256(path) == entry['sha256']
 
 
-def locate(entry):
-    hits = set()
-    for name in dict.fromkeys(v for v in (entry["old"], entry.get("temporary"), entry["new"]) if v):
+def locate(entry, directories=None):
+    if directories is None:
+        directories = {}
+    hits, inspected = set(), set()
+    for name in dict.fromkeys(v for v in (entry['old'], entry.get('temporary'), entry['new']) if v):
         candidate = Path(name)
-        if matches(candidate, entry):
-            for actual in candidate.parent.iterdir():
-                if actual.name.casefold() == candidate.name.casefold() and matches(actual, entry):
-                    hits.add(str(actual.absolute()))
+        if not same_registered_file(candidate, entry):
+            continue
+        parent = candidate.parent
+        if parent not in directories:
+            spellings = {}
+            for path in parent.iterdir():
+                spellings.setdefault(path.name.casefold(), []).append(path)
+            directories[parent] = spellings
+        actuals = directories[parent].get(candidate.name.casefold(), ())
+        require(actuals, f"目录内容已变化，请重新核对：{candidate}")
+        for actual in actuals:
+            # Distinguish exact names even on a case-insensitive Windows volume.
+            spelling = str(actual.absolute())
+            if spelling not in inspected:
+                inspected.add(spelling)
+                if matches(actual, entry):
+                    hits.add(spelling)
     require(len(hits) == 1, f"找不到唯一且未改动的图片：{entry['old']}")
     return Path(hits.pop())
 
@@ -115,10 +186,16 @@ def exact_sibling_rename(source, destination, allowed):
 def transition(record, record_path, destination, *, fault_after=None):
     entries, allowed = record["entries"], record["allowed_roots"]
     explicit_paths = set(map(Path, allowed))
-    locations = [locate(entry) for entry in entries]
-    moving = {path_key(p) for p in locations}
-    for entry, current in zip(entries, locations):
-        desired = Path(entry[destination])
+
+    def check_scope(entry, current, desired):
+        if 'archive_location' in record:
+            archive, location = Path(record['archive_root']), Path(record['archive_location'])
+            for path in (current, desired):
+                if path.is_relative_to(archive):
+                    require(path.resolve() == location / path.relative_to(archive),
+                            '备用目录位置已变化，请检查路径并重新预览')
+        if str(current) != str(desired):
+            require_movable_picture(current)
         # A shared archive permits an exact file. Once staged, only the
         # journaled temporary sibling of that exact original can stand in for it.
         staged_shared = (entry.get('temporary') == str(current)
@@ -129,38 +206,62 @@ def transition(record, record_path, destination, *, fault_after=None):
         if not staged_shared:
             in_scope(current, allowed)
         in_scope(desired, allowed)
-        require(not desired.exists() or path_key(desired) in moving, f"目标名称已被其他文件占用：{desired}")
-    count = 0
-    for index, (entry, current) in enumerate(zip(entries, locations)):
+
+    def move_to_destination(entry, current):
+        desired = Path(entry[destination])
+        if str(current) == str(desired):
+            return
+        check_scope(entry, current, desired)
+        if desired not in explicit_paths:
+            in_scope(desired.parent, allowed)
+        desired.parent.mkdir(parents=True, exist_ok=True)
+        require(not (desired.exists() or desired.is_symlink()), f"目标文件已存在：{desired}")
+        move_picture_verified(current, desired, entry)
+
+    def preflight(locations):
+        moving = {path_key(current) for _, current in locations}
+        for entry, current in locations:
+            desired = Path(entry[destination])
+            check_scope(entry, current, desired)
+            require(not (desired.exists() or desired.is_symlink()) or path_key(desired) in moving,
+                    f"目标名称已被其他文件占用：{desired}")
+
+    recovering = destination == 'old' and record['status'] in {'moving', 'needs-recovery'}
+    directories = {}
+    locations = locate_transaction_pictures(entries, lambda entry: locate(entry, directories), preflight,
+                                             restore=move_to_destination if recovering else None)
+    staging = []
+    for index, (entry, current) in enumerate(locations):
         # An interrupted transition may already have staged this file. Reuse
         # that location so the durable record always points to the live file.
         if str(current) in {entry[destination], entry.get('temporary')}:
             continue
         temporary = current.with_name(f".__glassbox_v3_{uuid.uuid4().hex}_{index}.tmp")
         entry["temporary"] = str(temporary)
+        staging.append((entry, current, temporary))
+    if staging:
+        # Every future location is durable before the first move. Recovery
+        # finds each original by identity at its old, staged or final name.
         record["status"] = "moving"
         durable_json(record_path, record)
-        require(not temporary.exists(), "临时文件名已存在")
-        current.rename(temporary)
-        durable_json(record_path, record)
-        count += 1
+    for count, (entry, current, temporary) in enumerate(staging, 1):
+        require(not (temporary.exists() or temporary.is_symlink()), "临时文件名已存在")
+        move_picture_verified(current, temporary, entry)
         if fault_after == count:
             raise OSError("Injected organize failure")
+    # The staging moves changed the directory names. Final moves use a fresh snapshot.
+    directories.clear()
     for entry in entries:
-        current, desired = locate(entry), Path(entry[destination])
-        if str(current) != str(desired):
-            if desired not in explicit_paths:
-                in_scope(desired.parent, allowed)
-            desired.parent.mkdir(parents=True, exist_ok=True)
-            require(not desired.exists(), f"目标文件已存在：{desired}")
-            current.rename(desired)
-            durable_json(record_path, record)
+        current = locate(entry, directories)
+        if str(current) != entry[destination]:
+            move_to_destination(entry, current)
     for entry in entries:
         require(matches(entry[destination], entry), f"操作后图片校验失败：{entry[destination]}")
 
 
 class Pipeline:
     retry_mapping_guard = validate_previous_mapping
+    layout_color_key = staticmethod(color_key)
 
     def __init__(self, sessions):
         self.sessions: Sessions = sessions
@@ -193,6 +294,9 @@ class Pipeline:
             return recovered
         require(path.is_file(), "找不到该执行批次")
         task = load_json(path)
+        if task.get('operation') == 'export-only':
+            # Slot output has its own journal and publication recovery in PipelineV33.
+            return task
         if task.get('undo_worker_lock') == 'organize':
             return self._reconcile_organize_undo(path, task)
         if (task['status'] == 'organize-failed' and task.get('stage') == 'organizing'
@@ -201,13 +305,13 @@ class Pipeline:
         failed_output = task['status'] == 'package-failed' and task.get('stage') == 'packaging'
         if not (batch_is_running(task) or failed_output) or task.get('stage') == 'reviewed-packaging':
             return task
-        if task.get('ordinary_worker_claim') and task.get('operation') != 'export-only':
+        if task.get('ordinary_worker_claim'):
             with task_journal.transaction(path):
                 current = load_json(path)
                 if current != task or task_journal.worker_active(path, 'ordinary'):
                     return current
             return self._recover_ordinary_batch(path, current)
-        if failed_output or not process_alive(task.get("worker_pid")):
+        if failed_output or not legacy_worker_active(path, task):
             return self._recover_ordinary_batch(path, task)
         return task
 
@@ -244,7 +348,7 @@ class Pipeline:
                         recovery_status='applied', stage="packaging" if task["action"] == "package" else "organized")
         else:
             task.update(status="organize-failed", recovery_status="needs-recovery" if record["status"] in {"moving", "needs-recovery", "applied"} else record["status"])
-        task["error"] = "上次执行意外中断；请按本批记录恢复，或在整理成功后只重试输出"
+        task["error"] = INTERRUPTED_ORGANIZE_ERROR
         return task_journal.compare_and_write(path, observed, task, durable_json)[1]
 
     def _reconcile_empty_organize(self, journal, task, record, state):
@@ -311,7 +415,8 @@ class Pipeline:
                     '内部 ZIP 的排序清单与本批不一致')
             root = Path(plan['root'])
             _, files, groups = image_zip._order_inputs(root, order, verify_files=False)
-            expected = image_zip._assemble_plan(root, files, groups, order, plan['mapping'], 'full', None, 'sequential')
+            expected = image_zip._assemble_plan(root, files, groups, order, plan['mapping'], 'full', None, 'sequential',
+                                                legacy_color_match=True)
             storage = job / 'packages'
             require(storage.resolve() == storage, '内部 ZIP 路径越界')
         except (OSError, ValueError, KeyError, TypeError):
@@ -419,7 +524,7 @@ class Pipeline:
         return created_at if isinstance(created_at, str) else ''
 
     def session_batch_links(self, session_id):
-        """Expose recovery, output and naming actions independently."""
+        """Expose recovery, output and undo actions independently."""
         pending = None
         newest = None
         newest_start = ""
@@ -442,23 +547,27 @@ class Pipeline:
                     latest_output = task
                     latest_start = started
         retry = latest_output["task_id"] if latest_output and latest_output["status"] == "package-failed" else None
-        undo = self._session_naming_undo(session_id, naming_batches) if naming_batches and pending is None else None
+        undo = self._session_undo_job(session_id, naming_batches) if naming_batches and pending is None else None
         links = {"pending_job": pending, "retry_job": retry, "undo_job": undo, "visible_job": pending or newest}
+        if undo and naming_batches[undo].get("version") == "3.0.0":
+            links["undo_kind"] = "organize"
         if unreadable:
             links['batch_status_warnings'] = unreadable
         return links
 
-    def _latest_naming_batch(self, state):
-        """Find the first committed file operation after any empty organize batches."""
+    def _latest_naming_batch(self, state, *, names_only=True, recovering=None):
+        """Skip completed batches that the requested undo would leave in place."""
         for job_id in reversed(state['history']):
             try:
                 job = self.task_path(job_id)
                 record = load_json(job / 'organize-record.json')
+                pending = job_id == recovering and record['status'] in {'moving', 'needs-recovery'}
                 require(record['format'] == 'glassbox-organize-record' and record['format_version'] == 3
-                        and record['status'] == 'applied' and record['session_id'] == state['session_id']
+                        and (pending or record['status'] == 'applied') and record['session_id'] == state['session_id']
                         and path_key(record['root']) == path_key(state['root'])
                         and isinstance(record['entries'], list), '整理记录与草稿不一致')
-                if record['entries']:
+                if pending or (record['entries'] and (not names_only or
+                        any(Path(row['old']).name != Path(row['new']).name for row in record['entries']))):
                     return job_id, record
                 task = load_json(job / 'task.json')
                 require(task['task_id'] == job_id and task['session_id'] == state['session_id']
@@ -466,14 +575,18 @@ class Pipeline:
                         and task.get('operation') != 'export-only'
                         and task['status'] in {'organized', 'images-ready', 'packaged', 'package-failed', 'review-pack-failed'}
                         and not batch_blocks_edits(task), '整理批次尚未完成')
+                if record['entries'] and task.get('version') == '3.0.0':
+                    # Legacy undo also restores files physically or rolls back the saved draft.
+                    return job_id, record
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise InputError(f'请先核对或恢复命名批次 {job_id}：{exc}') from exc
         return None, None
 
-    def _undo_is_in_order(self, state, job_id):
-        return state['last_job'] == job_id or self._latest_naming_batch(state)[0] == job_id
+    def _undo_is_in_order(self, state, job_id, *, names_only=True, recovering=False):
+        return state['last_job'] == job_id or self._latest_naming_batch(
+            state, names_only=names_only, recovering=job_id if recovering else None)[0] == job_id
 
-    def _session_naming_undo(self, session_id, candidates):
+    def _session_undo_job(self, session_id, candidates):
         from pipeline_v31 import naming_undo_entries, validate_naming_undo
 
         try:
@@ -488,7 +601,8 @@ class Pipeline:
                     return None
                 if candidates[job_id].get("version") == "3.0.0":
                     paths = {row["id"]: row["source_path"] for row in state["files"]}
-                    if (not any(Path(row["old"]).name != Path(row["new"]).name for row in record["entries"])
+                    if (not self._undo_is_in_order(state, job_id, names_only=False)
+                            or not record["entries"]
                             or any(paths.get(row["id"]) != row["new"] for row in record["entries"])):
                         return None
                     self.sessions.require_recovered_sources(record["allowed_roots"], excluding=job_id)
@@ -502,16 +616,20 @@ class Pipeline:
                 sources = {path_key(row["old"]) for row in entries}
                 for row in entries:
                     source, target = Path(row["old"]), Path(row["new"])
-                    info = source.stat()
-                    if ([info.st_dev, info.st_ino] != row["file_id"] or info.st_size != row["size"]
-                            or (target.exists() and path_key(target) not in sources)):
+                    info = source.lstat()
+                    if (not S_ISREG(info.st_mode) or [info.st_dev, info.st_ino] != row["file_id"]
+                            or info.st_size != row["size"]
+                            or (path_key(target) not in sources and (target.exists() or target.is_symlink()))):
                         return None
         except (OSError, ValueError, KeyError, TypeError):
             return None
         return job_id
 
-    def prepare(self, session_id, action="package", *, operation="organize", targets=None, mapping_override=None,
-                mapping_path=None, expected_mapping_sha256=None, approved_state=None):
+    def prepare(self, session_id, action="package", **kwargs):
+        return self._prepare(session_id, action, zip_split=image_zip.split_entries, **kwargs)
+
+    def _prepare(self, session_id, action, *, zip_split, operation="organize", targets=None, mapping_override=None,
+                 mapping_path=None, expected_mapping_sha256=None, approved_state=None, mapping_sheet=None):
         require(action in {"organize", "package"} and operation in {"organize", "rename-only"}, "未知执行方式")
         require(operation != "rename-only" or action == "organize", "高级替换仅负责改名，请另行确认图片位置后生成 ZIP")
         with self.sessions.lock:
@@ -531,19 +649,23 @@ class Pipeline:
             job_id = "v3-" + uuid.uuid4().hex[:24]
             archive_parent = archive_directory(root)
             archive = archive_parent / job_id
-            require(archive.resolve().parent == archive_parent.resolve(), "备用目录不合法")
+            archive_location = archive.resolve()
+            require(archive_location.parent == archive_parent.resolve(), "备用目录不合法")
             allowed = [str(p) for p in self.sessions.allowed(state)] + [str(archive)]
             desired = {}
             selected = [f for f in state["files"] if f["position"] is not None]
             if operation == "organize":
+                for row in state['files']:
+                    require_color_confirmation(row)
                 require(selected, "请至少选一张图片放入槽位")
                 positions = set()
                 for row in selected:
                     n, color = row["position"], row["color"]
                     slot(n)
                     valid_name(color)
-                    require((color_key(color), n) not in positions, "同色同位置有多张图片")
-                    positions.add((color_key(color), n))
+                    key = self.layout_color_key(color), n
+                    require(key not in positions, "同色同位置有多张图片")
+                    positions.add(key)
                     relative = Path(row["origin_relative"])
                     target = root / relative.parent / f"{color}-{n}{Path(row['source_path']).suffix}"
                     desired[row["id"]] = str(target.absolute())
@@ -562,6 +684,7 @@ class Pipeline:
                 for entry in targets:
                     uid, name = entry.get("id"), entry.get("name")
                     require(uid in by_id and uid not in used, "高级替换包含重复或未知图片")
+                    require_color_confirmation(by_id[uid])
                     used.add(uid)
                     valid_name(name)
                     current = Path(by_id[uid]["source_path"])
@@ -580,6 +703,7 @@ class Pipeline:
                 require(not target.exists() or key in old_keys, f"目标名被未处理文件占用：{target}")
                 destinations.add(key)
                 if str(target) != row["source_path"]:
+                    require_movable_picture(Path(row["source_path"]))
                     entries.append({"id": row["id"], "old": row["source_path"], "new": str(target), "temporary": None,
                                     "sha256": row["sha256"], "size": row["size"], "file_id": row["file_id"]})
                 summary.append({"id": row["id"], "old": row["source_path"], "new": str(target), "color": row["color"],
@@ -587,11 +711,13 @@ class Pipeline:
                                 "extra": row["position"] is None and operation == "organize"})
             mapping, catalog_file, output_count, asin_count = None, None, 0, 0
             if action == "package":
+                for row in selected:
+                    require_image(row['source_path'])
                 require(state["product"], "请输入款号或 seller SKU 后再生成 ZIP；也可先仅整理")
-                self.product_provenance.check_product(state)
+                self.product_provenance.check_product(state, selected_ids={row['id'] for row in selected})
                 if mapping_override is None:
                     catalog = self.sessions.catalog(state["catalog_version"])
-                    mapping = catalog_data.mapping_for(catalog, state["product"])
+                    mapping = catalog_data.mapping_for(catalog, state["product"], colors=[row['color'] for row in selected])
                 else:
                     require(mapping_path, "临时映射需要记录其来源文件")
                     mapping = mapping_override
@@ -603,7 +729,8 @@ class Pipeline:
                 for row in selected:
                     for asin in normalized[color_key(row["color"])]:
                         estimates.append({"source": row["source_path"], "target": f"{asin}.{slot(row['position'])}{Path(row['source_path']).suffix.lower()}", "size": row["size"]})
-                image_zip.split_entries(estimates)  # Single-image and archive limits before any file mutation.
+                if zip_split is not None:
+                    zip_split(estimates)
                 output_count = len(estimates)
                 catalog_file = str(Path(mapping_path).resolve()) if mapping_path else str(self.workspace / "catalogs" / state["catalog_version"] / "catalog.json")
             mapping_sha256 = sha256(catalog_file) if catalog_file else None
@@ -611,11 +738,14 @@ class Pipeline:
                 require(mapping_sha256 == expected_mapping_sha256, "读取期间临时映射已变化，请重新预览")
             plan = {"preview_id": uuid.uuid4().hex, "job_id": job_id, "session_id": session_id, "revision": state["revision"],
                     "action": action, "operation": operation, "root": state["root"], "archive_root": str(archive),
+                    "archive_location": str(archive_location),
                     "allowed_roots": allowed, "created_at": now(), "entries": entries, "desired": desired, "summary": summary,
                     "mapping": mapping, "catalog_file": catalog_file, "output_count": output_count,
                     "mapping_sha256": mapping_sha256,
                     "asin_count": asin_count,
                     "before": state}
+            if mapping_sheet is not None and catalog_file:
+                plan['mapping_sheet'] = mapping_sheet
             if draft_before is not None:
                 plan['draft_before'] = draft_before
             durable_json(self.previews / (plan["preview_id"] + ".json"), plan)
@@ -633,18 +763,30 @@ class Pipeline:
             job = self.task_path(plan["job_id"])
             if (job / "task.json").exists():
                 return self.task(plan["job_id"])  # Idempotent repeated clicks.
+            version = plan.get('tool_version') or '3.0.0'
+            require(version == getattr(self, 'version', '3.0.0'),
+                    '预览版本与当前命令不匹配，请使用对应版本或重新预览')
+            require_legacy_full_scope(plan)
             state = self.sessions.load(plan["session_id"])
             require(state["revision"] == plan["revision"], "预览之后布局已变更，请重新预览")
             require_legacy_full_scope(state)
             require_legacy_full_scope(plan['before'])
             approved = plan['before'] if 'draft_before' in plan else state
+            handled = {row['id'] for row in plan['summary']}
+            for row in approved['files']:
+                if row['id'] in handled:
+                    require_color_confirmation(row)
             if plan['action'] == 'package':
-                self.product_provenance.check_product(approved)
-                if Path(plan['catalog_file']).suffix.lower() == '.xlsx':
-                    validate_previous_mapping(self, plan, approved)
+                selected_ids = {row['id'] for row in plan['summary'] if row.get('slot')}
+                self.product_provenance.check_product(approved, selected_ids=selected_ids)
+                validate_previous_mapping(self, plan, approved)
             require(plan["session_id"] not in self.sessions.busy and path_key(plan["root"]) not in self.running_roots, "这个图片目录已有任务正在执行")
             self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
             self.sessions.verify(state)
+            if plan['action'] == 'package':
+                for row in approved['files']:
+                    if row['id'] in handled and row['position'] is not None:
+                        require_image(row['source_path'])
             if plan.get("catalog_file"):
                 require(sha256(plan["catalog_file"]) == plan["mapping_sha256"], "映射文件在预览后已变化，请重新预览")
             job.mkdir(exist_ok=True)
@@ -666,7 +808,7 @@ class Pipeline:
                 require(lease.enter_context(task_journal.worker_claim(journal, 'ordinary')), '本批文件任务正在执行')
                 task['ordinary_worker_claim'] = True
                 durable_json(job / 'plan-v3.json', plan)
-                durable_json(job / 'input-order-v3.json', confirmed)
+                durable_json(job / 'input-order-v3.json', {**confirmed, 'batch_snapshot': task['task_id']})
                 durable_json(journal, task)
             self.sessions.busy.add(plan['session_id'])
             self.running_roots.add(path_key(plan['root']))
@@ -776,6 +918,9 @@ class Pipeline:
                 for root in dict.fromkeys([plan['root'], *plan['allowed_roots']]):
                     leases.enter_context(self.sessions.lock_root(root))
                 self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
+                archive = Path(plan['archive_root'])
+                require(archive.resolve() == Path(plan.get('archive_location', archive)),
+                        '备用目录位置已变化，请检查路径并重新预览')
                 current = self.sessions.load(plan['session_id'])
                 require(current['revision'] == plan['revision'], '预览之后布局已变更，请重新预览')
                 if plan.get('catalog_file'):
@@ -784,6 +929,7 @@ class Pipeline:
                     output = Path(plan['output_root'])
                     delivery = Path(plan['delivery_root'])
                     require(output.is_dir() and output.resolve() == output, '输出目录已变化，请重新预览')
+                    require_output_outside_sources(output, current['root'])
                     require(delivery.parent == output and not delivery.is_symlink() and not delivery.exists()
                             and delivery.resolve() == delivery,
                             '本批输出目录已变化或被占用，请重新预览')
@@ -831,6 +977,8 @@ class Pipeline:
         record_path = job / "organize-record.json"
         record = {"format": "glassbox-organize-record", "format_version": 3, "status": "prepared", "created_at": now(),
                   "session_id": plan["session_id"], "root": plan["root"], "allowed_roots": plan["allowed_roots"],
+                  "archive_root": plan["archive_root"],
+                  "archive_location": plan.get("archive_location", plan["archive_root"]),
                   "entries": copy.deepcopy(plan["entries"])}
         draft_before = plan.get('draft_before')
         committed = False
@@ -839,7 +987,8 @@ class Pipeline:
             self.sessions.verify(plan['before'])
             shared_targets = self._shared_rename_targets(plan)
             if plan['action'] == 'package':
-                self.product_provenance.check_product(plan['before'])
+                selected_ids = {row['id'] for row in plan['summary'] if row.get('slot')}
+                self.product_provenance.check_product(plan['before'], selected_ids=selected_ids)
             transitioned = False
             try:
                 transition(record, record_path, "new", fault_after=fault_after)
@@ -918,9 +1067,14 @@ class Pipeline:
         require(sha256(plan["catalog_file"]) == plan["mapping_sha256"], "已固定的映射文件发生变化，请提供原版本后重试")
         order = package_order(state)
         write_json(job / "package-order-v2.json", order)
+
+        def recheck_source():
+            self._check_retry_product(state, plan, task)
+
         output, report = image_zip.build(state["root"], order, plan["mapping"], job / "packages",
                                         order_path=job / "package-order-v2.json", mapping_path=plan["catalog_file"],
-                                        input_hashes={"mapping": plan["mapping_sha256"]})
+                                        input_hashes={"mapping": plan["mapping_sha256"]},
+                                        publication=lambda: self.sessions.verify_product_for_publication(recheck_source))
         for index, item in enumerate(report["packages"], 1):
             old = output / item["name"]
             name = f"{state['product']}_ASIN_{index:02d}.zip"
@@ -938,11 +1092,21 @@ class Pipeline:
                     zip_files=[r["path"] for r in report["packages"]], image_count=report["image_count"])
         durable_json(job / "task.json", task)
 
+    def _require_legacy_ordinary_task(self, job_id, *versions):
+        journal = self.task_path(job_id) / 'task.json'
+        require(journal.is_file(), '找不到该执行批次')
+        task = load_json(journal)
+        require(isinstance(task, dict) and task.get('task_id') == job_id and task.get('version') in versions
+                and task.get('operation') != 'export-only',
+                '此版本无法处理该批次，请用当前图序CLI继续操作')
+        return task['version']
+
     def retry_package(self, job_id, *, background=True):
         from pipeline_v31 import committed_output_signature
         from session_v31 import content_signature
 
         with self.guard, self.sessions.lock:
+            self._require_legacy_ordinary_task(job_id, '3.0.0')
             task = self.task(job_id)
             if task['status'] in {'packaged', 'images-ready'} and task.get('ordinary_output_recovered'):
                 return task
@@ -1024,7 +1188,7 @@ class Pipeline:
                         record.update(status='undone', undone_at=now())
                         durable_json(record_path, record)
                     replacement.update(status='undone', stage='undone', recovery_status='undone')
-                else:
+                elif record['status'] != 'applied' or state is not None:
                     if record['status'] == 'undone':
                         record['status'] = 'needs-recovery'
                         durable_json(record_path, record)
@@ -1053,7 +1217,11 @@ class Pipeline:
             durable_json(journal, latest)
 
     def undo(self, job_id):
+        return self._restore_organize(job_id, version='3.0.0')
+
+    def _restore_organize(self, job_id, *, version):
         with self.guard, self.sessions.lock, ExitStack() as leases:
+            self._require_legacy_ordinary_task(job_id, version)
             task = self.task(job_id)
             require(not batch_is_running(task), '本批正在执行')
             session_id = task["session_id"]
@@ -1068,34 +1236,43 @@ class Pipeline:
                 leases.enter_context(self.sessions.lock_root(root))
             require(record["status"] in {"applied", "moving", "needs-recovery"}, "该批次尚未执行或已经撤销")
             if record["status"] == "applied" or job_id in state["history"]:
-                require(self._undo_is_in_order(state, job_id), "请先撤销较新的整理批次")
+                require(self._undo_is_in_order(state, job_id, names_only=False, recovering=record['status'] != 'applied'),
+                        "请先撤销较新的整理批次")
             if record["status"] == "applied":
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
-                self.sessions.verify(state)
+                require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
+                self.sessions.verify_recorded_files(state)
                 by_id = {row['id']: row for row in state['files']}
                 for item in record['entries']:
                     require(Path(by_id[item['id']]['source_path']).name == Path(item['new']).name,
                             '本批整理后图片名称已有变化，请先撤销较新的改名')
             plan = load_json(self.task_path(job_id) / 'plan-v3.json')
             original_draft = None if record['status'] == 'applied' else plan.get('draft_before')
-            draft_unchanged = original_draft is not None and job_id not in state['history']
-            restored = state if draft_unchanged else original_draft or plan['before']
-            history = set(state['history'])
-            previous = set(plan['before']['history'])
-            later = history - previous - {job_id}
-            earlier_undone = previous - history
-            if later or (not record['entries'] and earlier_undone):
-                # Keep subsequent commits and never resurrect an older batch from an empty snapshot.
+            if (original_draft is not None and job_id in state['history']
+                    and state['revision'] == plan['revision'] + 1):
+                # Recover the layout that an interrupted confirmation imported.
+                restored = copy.deepcopy(original_draft)
+                if 'last_output_job' in state:
+                    restored['last_output_job'] = state['last_output_job']
+            else:
+                # An undo only restores paths recorded by this batch. A newer
+                # draft can already contain more photos and different slots.
                 restored = copy.deepcopy(state)
                 old_paths = {entry['id']: entry['old'] for entry in record['entries']}
                 for row in restored['files']:
                     row['source_path'] = old_paths.get(row['id'], row['source_path'])
                 restored['history'] = [uid for uid in restored['history'] if uid != job_id]
-                draft_unchanged = restored == state
+                archive = plan.get('archive_root')
+                if archive in restored['archive_roots'] and not any(
+                        Path(row['source_path']).is_relative_to(archive) for row in restored['files']):
+                    restored['archive_roots'].remove(archive)
+            draft_unchanged = restored == state
             with self._claim_undo_work(task, state, draft_already_restored=draft_unchanged) as journal:
                 changes = {}
+                transitioned = False
                 try:
                     transition(record, record_path, "old")
+                    transitioned = True
                     self.sessions.verify_recorded_files(restored)
                     if not draft_unchanged:
                         restored['revision'] = state['revision'] + 1
@@ -1106,6 +1283,8 @@ class Pipeline:
                     changes.update(status='undone', stage='undone', recovery_status='undone')
                     return restored
                 except Exception as exc:
+                    if not transitioned and record['status'] == 'applied':
+                        raise  # Preflight rejected the undo before staging any file.
                     record["undo_error"] = str(exc)
                     if record["status"] == "moving":
                         record["status"] = "needs-recovery"
@@ -1120,7 +1299,7 @@ def package_order(state):
     root = Path(state["root"])
     selected = [f for f in state["files"] if f["position"] is not None]
     records = [{"path": Path(f["source_path"]).relative_to(root).as_posix(), "size": f["size"], "sha256": f["sha256"],
-                "source_number": f["position"]} for f in selected]
+                "file_id": f["file_id"], "source_number": f["position"]} for f in selected]
     groups = []
     for i, color in enumerate(dict.fromkeys(f["color"] for f in selected)):
         rows = sorted((f for f in selected if f["color"] == color), key=lambda f: f["position"])

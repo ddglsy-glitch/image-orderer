@@ -47,6 +47,96 @@ class FileWorkflowRepairTests(unittest.TestCase):
         Image.new('RGB', (5, 4), color).save(file)
         return file
 
+    def test_organize_leaves_relative_image_links_in_place(self):
+        folder = self.root / 'ME42 photos'
+        regular = self.image(folder, 'Red-1.jpg')
+        payload = self.image(folder, 'image-target.jpg', 'darkred').rename(folder / 'source.bin')
+        linked = folder / 'Red-2.jpg'
+        try:
+            linked.symlink_to(payload.name)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows account cannot create test symlinks')
+            raise
+        original_bytes = payload.read_bytes()
+        report = self.root / 'catalog.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000001\n', encoding='utf-8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+        state = self.sessions.open_root(folder)
+        sid = state['session_id']
+        row = next(row for row in state['files'] if row['source_path'] == str(linked))
+        self.assertEqual(row['position'], 2)
+
+        # No file move is needed with both images in their current slots.
+        safe = self.pipeline.prepare(sid, 'organize')
+        self.assertEqual(safe['entries'], [])
+        self.assertEqual(self.pipeline.start(safe['preview_id'], background=False)['status'], 'organized')
+        exported = self.pipeline.exports.prepare(sid, 'package', colors=['Red'], slots=['PT01'], output_root=self.output)
+        zipped = self.pipeline.start(exported['preview_id'], background=False)
+        self.assertEqual(zipped['status'], 'packaged')
+        with ZipFile(zipped['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000001.PT01.jpg'])
+            self.assertEqual(archive.read('B000000001.PT01.jpg'), original_bytes)
+
+        state = self.sessions.load(sid)
+        self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'position': None} if row['source_path'] == str(linked) else row for row in state['files']
+        ]})
+        with self.assertRaisesRegex(InputError, '图片符号链接'):
+            self.pipeline.prepare(sid, 'organize')
+
+        # The prior preview path had this same schema and approved the link as a move.
+        with patch('plan_v32.require_movable_picture'):
+            frozen = self.pipeline.prepare(sid, 'organize')
+        self.assertEqual([entry['old'] for entry in frozen['entries']], [str(linked)])
+        state_file = self.sessions.file(sid)
+        before = state_file.read_bytes()
+        run = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), '--workspace',
+             str(self.sessions.workspace), 'run', '--preview-id', frozen['preview_id']],
+            capture_output=True, text=True, encoding='utf-8', timeout=30,
+        )
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        task = json.loads(run.stdout)
+        self.assertIn('图片符号链接', task['error'])
+        self.assertEqual((task['status'], task['recovery_status']), ('organize-failed', 'prepared'))
+        self.assertFalse(Path(frozen['archive_root']).exists())
+        self.assertEqual(state_file.read_bytes(), before)
+        self.assertEqual(linked.readlink(), Path(payload.name))
+        self.assertEqual(linked.read_bytes(), original_bytes)
+        self.assertTrue(regular.is_file())
+
+    def test_directory_link_move_uses_the_real_allowed_scope(self):
+        root = self.root / 'scope'
+        inside = self.image(root / 'real', 'Red-1.png')
+        outside = self.image(self.root / 'outside', 'Red-1.png')
+        choices = ((inside, root / 'inside-link', True), (outside, root / 'outside-link', False))
+        for file, alias, allowed in choices:
+            with self.subTest(inside_scope=allowed):
+                try:
+                    alias.symlink_to(file.parent, target_is_directory=True)
+                except OSError as exc:
+                    if os.name == 'nt' and exc.winerror == 1314:
+                        self.skipTest('Windows account cannot create test symlinks')
+                    raise
+                old = alias / file.name
+                new = alias / 'Renamed.png'
+                info = file.stat()
+                entry = {'old': str(old), 'new': str(new), 'temporary': None, 'file_id': [info.st_dev, info.st_ino],
+                         'size': info.st_size, 'sha256': sha256(file)}
+                record = {'status': 'prepared', 'allowed_roots': [str(root)], 'entries': [entry]}
+                journal = self.root / ('move-' + alias.name + '.json')
+                if allowed:
+                    transition(record, journal, 'new')
+                    self.assertTrue(new.is_file())
+                    self.assertTrue(file.with_name(new.name).is_file())
+                else:
+                    with self.assertRaisesRegex(InputError, '文件超出本任务范围'):
+                        transition(record, journal, 'new')
+                    self.assertFalse(journal.exists())
+                    self.assertFalse(new.exists())
+                    self.assertTrue(file.is_file())
+
     def test_unreadable_descendant_cannot_yield_an_incomplete_preview_or_open(self):
         source = self.root / 'photos'
         blocked = source / 'nested material'
@@ -139,6 +229,52 @@ class FileWorkflowRepairTests(unittest.TestCase):
         self.assertEqual(sha256(red), old_digest)
         self.sessions.verify(self.sessions.load(state['session_id']))
 
+    def test_corrected_source_color_wins_over_filename_only_for_the_same_photo(self):
+        report = self.root / 'report.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000001\nME42-Blue-S\tB000000002\n', encoding='utf8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+        source = self.image(self.root / 'ME42 source', 'Red-1.png', 'blue')
+        target_photo = self.image(self.root / 'ME42 target', 'Red-2.png', 'red')
+        target = self.sessions.open_root(target_photo.parent)
+        source_draft = self.sessions.open_root(source.parent)
+        self.sessions.update(source_draft['session_id'], {'revision': source_draft['revision'],
+            'layout': [{**source_draft['files'][0], 'color': 'Blue'}]})
+        plan = self.drops.preview([str(source)], target['session_id'])
+        merged = self.drops.apply(plan['preview_id'])['session']
+        added = next(row for row in merged['files'] if row['source_path'] != str(target_photo))
+        self.assertEqual((added['color'], added['position']), ('Blue', None))
+        self.sessions.update(merged['session_id'], {'revision': merged['revision'], 'layout': [
+            {**row, 'position': 1} if row['id'] == added['id'] else row for row in merged['files']]})
+        preview = self.pipeline.exports.prepare(merged['session_id'], 'package', colors=['Blue'],
+                                                slots=['MAIN'], output_root=self.output)
+        result = self.pipeline.start(preview['preview_id'], background=False)
+        with ZipFile(result['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B000000002.MAIN.png'])
+            self.assertEqual(package.read(package.namelist()[0]), source.read_bytes())
+        saved = source.rename(self.root / 'approved-original.png')
+        source.write_bytes(saved.read_bytes())
+        self.assertNotEqual(source.stat().st_ino, saved.stat().st_ino)
+        other = self.image(self.root / 'ME42 other', 'Blue-2.png')
+        sid = self.sessions.open_root(other.parent)['session_id']
+        changed = self.drops.apply(self.drops.preview([str(source)], sid)['preview_id'])['session']
+        self.assertEqual(next(r for r in changed['files'] if r['source_path'] != str(other))['color'], 'Red')
+
+    def test_new_color_choices_saved_by_retained_desktops_follow_the_same_source(self):
+        from session_v3 import Sessions as V30
+        from session_v31 import Sessions as V31
+        from session_v32 import Sessions as V32
+        from session_v33 import Sessions as V33
+
+        for version in (V30, V31, V32, V33):
+            with self.subTest(version=version.__module__):
+                source = self.image(self.root / version.__module__, 'Red-1.png')
+                legacy = version(self.sessions.workspace)
+                draft = legacy.open_root(source.parent)
+                legacy.update(draft['session_id'], {'revision': draft['revision'],
+                    'layout': [{**draft['files'][0], 'color': 'Blue'}]})
+                reopened = self.sessions.open_root(source.parent)
+                self.assertEqual(reopened['files'][0]['color'], 'Blue')
+
     def test_external_supplement_uses_reliable_and_recent_manually_confirmed_colors(self):
         report = self.root / 'report.tsv'
         report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000001\nME42-Blue-S\tB000000002\n', encoding='utf-8')
@@ -155,7 +291,8 @@ class FileWorkflowRepairTests(unittest.TestCase):
         )
         prior = self.sessions.open_root(source)
         by_name = {Path(row['source_path']).name: row for row in prior['files']}
-        self.assertEqual(by_name[manual.name]['color'], 'Blue')
+        self.assertIsNone(by_name[manual.name]['color'])
+        self.assertEqual(by_name[manual.name]['color_candidates'], ['Blue'])
         layout = [{**row, 'color': 'Red', 'position': None} if row['id'] == by_name[manual.name]['id']
                   else row for row in prior['files']]
         self.sessions.update(prior['session_id'], {'revision': prior['revision'], 'layout': layout})
@@ -175,6 +312,189 @@ class FileWorkflowRepairTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), ['B000000001.PT01.png', 'B000000001.PT02.png'])
             self.assertEqual(archive.read('B000000001.PT01.png'), reliable.read_bytes())
             self.assertEqual(archive.read('B000000001.PT02.png'), manual.read_bytes())
+
+    def test_suffix_chain_can_vacate_occupied_names_and_refuses_foreign_occupants(self):
+        source = self.root / 'suffix chain'
+        first = self.image(source, 'Red.jpg')
+        second = self.image(source, 'Red-.jpg', 'navy')
+        final = source / 'Red--.jpg'
+        state = self.sessions.open_root(source)
+        originals = [(p.stat().st_ino, p.read_bytes()) for p in (first, second)]
+        positions = {r['id']: r['position'] for r in state['files']}
+
+        final.mkdir()
+        with self.assertRaisesRegex(InputError, '被其他文件占用'):
+            self.preparation.prepare('suffix', root=source)
+        self.assertTrue(final.is_dir())
+        final.rmdir()
+        plan = self.preparation.prepare('suffix', root=source)
+        self.assertEqual({(r['source'], r['destination']) for r in plan['rows']},
+                         {(str(first), str(second)), (str(second), str(final))})
+        final.write_bytes(b'synthetic extra file added after preview')
+        with self.assertRaisesRegex(InputError, '清单已变化'):
+            self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(final.read_bytes(), b'synthetic extra file added after preview')
+        self.assertEqual([(p.stat().st_ino, p.read_bytes()) for p in (first, second)], originals)
+        final.unlink()
+
+        plan = self.preparation.prepare('suffix', root=source)
+        task = self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'renamed', task)
+        self.assertEqual([(p.stat().st_ino, p.read_bytes()) for p in (second, final)], originals)
+        saved = self.sessions.load(state['session_id'])
+        self.assertEqual({r['id']: r['position'] for r in saved['files']}, positions)
+        self.assertEqual({Path(r['source_path']) for r in saved['files']}, {second, final})
+        first.write_bytes(b'synthetic occupant at the old name')
+        with self.assertRaisesRegex(InputError, '被其他文件占用'):
+            self.preparation.undo(task['task_id'])
+        self.assertEqual(first.read_bytes(), b'synthetic occupant at the old name')
+        self.assertEqual([(p.stat().st_ino, p.read_bytes()) for p in (second, final)], originals)
+        first.unlink()
+        self.assertEqual(self.preparation.undo(task['task_id'])['status'], 'undone')
+        self.assertEqual([(p.stat().st_ino, p.read_bytes()) for p in (first, second)], originals)
+        self.assertFalse(final.exists())
+
+    def test_flat_transition_indexes_exact_names_once_per_phase(self):
+        import pipeline_v3
+
+        root = self.root / 'flat'
+        entries = []
+        for index in range(12):
+            photo = self.image(root, f'Original-{index}.png')
+            info = photo.stat()
+            entries.append({'old': str(photo), 'new': str(root / f'Final-{index}.png'), 'temporary': None,
+                            'file_id': [info.st_dev, info.st_ino], 'size': info.st_size, 'sha256': sha256(photo)})
+        record = {'entries': entries, 'allowed_roots': [str(root)], 'status': 'prepared'}
+        journal = self.root / 'flat-journal.json'
+        listing = Path.iterdir
+        for direction in ('new', 'old'):
+            calls = []
+            def list_directory(parent):
+                calls.append(parent)
+                return listing(parent)
+            with (patch.object(Path, 'iterdir', list_directory),
+                  patch.object(pipeline_v3, 'sha256', wraps=sha256) as digests):
+                transition(record, journal, direction)
+            self.assertLessEqual(calls.count(root), 2)
+            self.assertLessEqual(digests.call_count, 3 * len(entries))
+            for row in entries:
+                path = Path(row[direction])
+                self.assertEqual((path.stat().st_ino, path.stat().st_size, sha256(path)),
+                                 (row['file_id'][1], row['size'], row['sha256']))
+
+    def test_transition_precommits_all_staging_paths_and_resumes_a_second_interruption(self):
+        from picture_move import move_picture_verified
+
+        source = self.root / 'write-ahead'
+        photos = [self.image(source, f'Red ({n}).png') for n in range(4)]
+        entries = []
+        for path in photos:
+            info = path.stat()
+            entries.append({'old': str(path), 'new': str(path.with_name(path.stem + '-new.png')),
+                            'file_id': [info.st_dev, info.st_ino], 'sha256': sha256(path),
+                            'size': info.st_size, 'temporary': None})
+        record = {'entries': entries, 'allowed_roots': [str(source)], 'status': 'prepared'}
+        journal = self.root / 'move-record.json'
+        durable_json(journal, record)
+
+        # Simulate process stops immediately after a final move, then after
+        # re-staging that completed file while restoring the batch.
+        for direction, stop in (('new', len(photos) + 1), ('old', 1)):
+            moves = []
+            def interrupt(current, target, entry):
+                if not moves:
+                    saved = load_json(journal)
+                    self.assertEqual(saved['status'], 'moving')
+                    self.assertTrue(all(row['temporary'] for row in saved['entries']))
+                move_picture_verified(current, target, entry)
+                moves.append(target)
+                if len(moves) == stop:
+                    raise OSError('synthetic stop after a move')
+            with (patch('pipeline_v3.durable_json', wraps=durable_json) as writes,
+                  patch('pipeline_v3.move_picture_verified', side_effect=interrupt),
+                  self.assertRaisesRegex(OSError, 'synthetic stop')):
+                transition(load_json(journal), journal, direction)
+            self.assertEqual(writes.call_count, 1)
+
+        with patch('pipeline_v3.durable_json', wraps=durable_json) as writes:
+            transition(load_json(journal), journal, 'old')
+        self.assertEqual(writes.call_count, 0)
+        for path, entry in zip(photos, entries):
+            self.assertEqual(([path.stat().st_dev, path.stat().st_ino], sha256(path)),
+                             (entry['file_id'], entry['sha256']))
+            self.assertFalse(Path(entry['new']).exists())
+
+        # Previous journals only named the individual temporaries already
+        # reached by the staging loop. Keep that evidence during recovery.
+        legacy = load_json(journal)
+        for row in legacy['entries'][1:]:
+            row['temporary'] = None
+        durable_json(journal, legacy)
+        first = legacy['entries'][0]
+        move_picture_verified(Path(first['old']), Path(first['temporary']), first)
+        transition(load_json(journal), journal, 'old')
+        self.assertTrue(all(p.stat().st_ino == row['file_id'][1] for p, row in zip(photos, entries)))
+
+        # A name recorded for a future move can acquire a foreign occupant.
+        # The verified original must be restored without touching that occupant.
+        def occupy_last(path, value):
+            durable_json(path, value)
+            Path(value['entries'][-1]['temporary']).write_bytes(b'synthetic foreign file')
+        with (patch('pipeline_v3.durable_json', side_effect=occupy_last),
+              self.assertRaisesRegex(InputError, '临时文件名已存在')):
+            transition(load_json(journal), journal, 'new')
+        interrupted = load_json(journal)
+        foreign = Path(interrupted['entries'][-1]['temporary'])
+        transition(interrupted, journal, 'old')
+        self.assertEqual(foreign.read_bytes(), b'synthetic foreign file')
+        for path, entry in zip(photos, entries):
+            self.assertEqual((path.stat().st_ino, sha256(path)), (entry['file_id'][1], entry['sha256']))
+
+    def test_cli_open_saves_verified_suffix_colors_and_slots_on_first_write(self):
+        source = self.root / 'initial colors'
+        blue_name = self.image(source, 'Blue-1.png', 'blue')
+        self.image(source, 'Red-1.png')
+        state = self.sessions.open_root(source)
+        sid = state['session_id']
+        self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'color': 'Red', 'position': 2} if row['source_path'] == str(blue_name) else row
+            for row in state['files']
+        ]})
+        suffix = self.preparation.prepare('suffix', root=source, suffix='-proof', session_id=sid)
+        self.assertEqual(self.preparation.start(suffix['preview_id'], background=False)['status'], 'renamed')
+        self.assertTrue((source / 'Blue-1-proof.png').is_file())
+        before = set(self.sessions.session_paths())
+        worker = r"""
+import os
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import session_v3
+from workflow_v34 import main
+save = session_v3.durable_json
+def exit_after_first_draft(path, value):
+    first = path.name == 'session.json' and not path.exists()
+    save(path, value)
+    if first:
+        os._exit(73)
+sys.argv = ['workflow_v34', *sys.argv[2:]]
+with patch.object(session_v3, 'durable_json', exit_after_first_draft):
+    raise SystemExit(main())
+"""
+        run = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), '--workspace',
+             str(self.sessions.workspace), 'open', '--root', str(source)],
+            capture_output=True, encoding='utf-8', timeout=30,
+        )
+        self.assertEqual(run.returncode, 73, run.stdout + run.stderr)
+        journal, = set(self.sessions.session_paths()) - before
+        saved = load_json(journal)
+        expected = [('Blue-1-proof.png', 'Red', 1), ('Red-1-proof.png', 'Red', 2)]
+        self.assertEqual([(Path(row['source_path']).name, row['color'], row['position']) for row in saved['files']],
+                         expected)
+        self.assertEqual((saved['active_color'], saved['revision'], saved['content_revision']), ('Red', 0, 0))
+        reopened = Sessions(self.sessions.workspace).load(saved['session_id'])
+        self.assertEqual(reopened, saved)
 
     def test_shared_draft_follows_ordinary_and_suffix_moves_without_opening_between_batches(self):
         root = self.root / 'Shared source'
@@ -323,6 +643,93 @@ class FileWorkflowRepairTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, '图片缺失或已改动'):
             self.sessions.verify(retained)
 
+    def test_old_page_rename_in_archive_rebinds_only_registered_photos_and_supports_undo(self):
+        def cli(entry, *args):
+            result = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / entry), *map(str, args),
+                                     '--workspace', str(self.sessions.workspace)],
+                                    capture_output=True, text=True, encoding='utf8', timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        def rename(owner, source, target):
+            manifest = self.root / 'legacy-rename.json'
+            files = [{'path': p.relative_to(owner).as_posix(), 'size': p.stat().st_size, 'sha256': sha256(p)}
+                     for p in owner.rglob('*.png')]
+            durable_json(manifest, {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                                    'operation': 'rename-only', 'folder_name': owner.name, 'files': files, 'renames': [
+                                        {'source': source.relative_to(owner).as_posix(),
+                                         'target': target.relative_to(owner).as_posix()}]})
+            job = cli('workflow.py', 'rename', '--root', owner, '--order', manifest)
+            self.assertEqual(job['status'], 'renamed')
+            return job['rename_record']
+
+        report = self.root / 'report.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000001\nME42-Blue-S\tB000000002\n', encoding='utf8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+        for entry_point in ('batch', 'container'):
+            with self.subTest(entry_point=entry_point):
+                root = self.root / entry_point / 'ME42'
+                child = root / 'angles'
+                original = self.image(child, 'Red (1).png')
+                data = original.read_bytes()
+                self.image(root, 'Blue-1.png', 'blue')
+                neighbor = self.image(root / 'other', 'Red (2).png', 'darkred')
+                child_sid = cli('workflow_v34.py', 'open', '--root', child)['session_id']
+                parent = cli('workflow_v34.py', 'open', '--root', root)
+                sid = parent['session_id']
+                self.sessions.update(sid, {'revision': parent['revision'], 'layout': [
+                    {**row, 'position': None} if row['color'] == 'Red' else row for row in parent['files']]})
+                done = cli('workflow_v34.py', 'run', '--session', sid, '--only-organize')
+                archive = Path(done['archive_roots'][0])
+                old = archive / original.relative_to(root)
+                new = old.with_name('Red approved.png')
+                other = archive / neighbor.relative_to(root)
+                neighbor_identity = other.stat().st_ino, sha256(other)
+                archive_sid = cli('workflow_v34.py', 'open', '--root', old.parent)['session_id']
+                child_state = self.sessions.load(child_sid)
+                self.assertEqual(self.sessions.allowed(child_state), [child, old])
+                photo_id = next(row['id'] for row in self.sessions.load(sid)['files'] if row['source_path'] == str(old))
+                record = rename(archive if entry_point == 'batch' else archive.parent, old, new)
+
+                # A real move outside the registered batch and a byte-identical replacement
+                # at the expected target provide neither an approved path nor the original file.
+                unrelated = archive.parent / 'unregistered sibling'
+                unrelated.mkdir()
+                parked = new.rename(unrelated / 'before.png')
+                wrong = unrelated / new.name
+                foreign_record = rename(unrelated, parked, wrong)
+                new.write_bytes(data)
+                self.assertNotEqual(new.stat().st_ino, wrong.stat().st_ino)
+                unresolved = Sessions(self.sessions.workspace).load(sid)
+                self.assertEqual(next(row['source_path'] for row in unresolved['files'] if row['id'] == photo_id), str(old))
+                self.assertEqual(Sessions(self.sessions.workspace).load(child_sid)['files'][0]['source_path'], str(old))
+                with self.assertRaises(InputError):
+                    self.sessions.verify(unresolved)
+                cli('workflow.py', 'undo', '--record', foreign_record)
+                new.unlink()
+                parked.rename(new)
+
+                parent = Sessions(self.sessions.workspace).load(sid)
+                parent_row = next(row for row in parent['files'] if row['id'] == photo_id)
+                self.assertEqual((parent_row['source_path'], parent_row['position']), (str(new), None))
+                self.assertEqual(parent['archive_roots'], [str(archive)])
+                child_state = self.sessions.load(child_sid)
+                self.assertEqual(self.sessions.allowed(child_state), [child, new])
+                self.assertEqual(self.sessions.load(archive_sid)['files'][0]['source_path'], str(new))
+                self.sessions.update(sid, {'revision': parent['revision'], 'layout': [
+                    {**row, 'position': 5} if row['id'] == photo_id else row for row in parent['files']]})
+                packed = cli('workflow_v34.py', 'slot-run', '--session', sid, '--slot', 'PT04', '--color', 'Red',
+                             '--output-root', self.output)
+                with ZipFile(packed['zip_files'][0]) as opened:
+                    self.assertEqual(opened.namelist(), ['B000000001.PT04.png'])
+                    self.assertEqual(opened.read(opened.namelist()[0]), data)
+                self.assertEqual(cli('workflow.py', 'undo', '--record', record)['status'], 'undone')
+                restored = next(row for row in self.sessions.load(sid)['files'] if row['id'] == photo_id)
+                self.assertEqual((restored['source_path'], restored['position']), (str(old), 5))
+                self.assertEqual(self.sessions.allowed(self.sessions.load(child_sid)), [child, old])
+                self.assertEqual(self.sessions.load(archive_sid)['files'][0]['source_path'], str(old))
+                self.assertEqual((other.stat().st_ino, sha256(other)), neighbor_identity)
+
     def test_child_naming_undo_recovers_in_the_parent_archive_and_preserves_neighbors(self):
         parent = self.root / 'Parent source'
         child = parent / 'angles'
@@ -358,14 +765,15 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
+import pipeline_v3
 from pipeline_v34 import Pipeline
 from session_v34 import Sessions
-rename = Path.rename
-def stop_after_staging(path, target):
-    rename(path, target)
+move_picture = pipeline_v3.move_picture_verified
+def stop_after_staging(path, target, entry):
+    move_picture(path, target, entry)
     if path == Path(sys.argv[4]) and Path(target).name.startswith('.__glassbox_v3_'):
         os._exit(73)
-with patch.object(Path, 'rename', stop_after_staging):
+with patch.object(pipeline_v3, 'move_picture_verified', stop_after_staging):
     Pipeline(Sessions(sys.argv[2])).undo(sys.argv[3])
 raise AssertionError('naming undo did not reach temporary filename')
 """
@@ -452,8 +860,8 @@ sys.path.insert(0, sys.argv[1])
 import rename_files
 import workflow_v34
 move = rename_files._move
-def stop_at_last_name(root, old, new):
-    move(root, old, new)
+def stop_at_last_name(root, old, new, entry):
+    move(root, old, new, entry)
     if new == 'approved.png':
         os._exit(73)
 sys.argv.pop(1)
@@ -565,14 +973,15 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
+import pipeline_v3
 from pipeline_v34 import Pipeline
 from session_v34 import Sessions
-rename = Path.rename
-def stop_after_target(path, target):
-    rename(path, target)
+move_picture = pipeline_v3.move_picture_verified
+def stop_after_target(path, target, entry):
+    move_picture(path, target, entry)
     if Path(target) == Path(sys.argv[4]):
         os._exit(73)
-with patch.object(Path, 'rename', stop_after_target):
+with patch.object(pipeline_v3, 'move_picture_verified', stop_after_target):
     Pipeline(Sessions(sys.argv[2])).start(sys.argv[3], background=False)
 raise AssertionError('rename did not reach the confirmed target')
 """

@@ -58,22 +58,29 @@ def signature(state, scope=None):
 
 def mapping_for(catalog, product, scope, colors):
     if scope['mode'] == 'all':
-        return catalog_data.mapping_for(catalog, product)
+        return catalog_data.mapping_for(catalog, product, colors=colors)
     product = catalog_data.resolve_product(catalog, product)
     catalog_data.require_output_catalog(catalog, product, colors=colors)
     rows = [r for r in catalog['records'] if r['spu'] == product]
-    return mapping_for_colors(rows, product, colors)
+    mapping = mapping_for_colors(rows, product, colors)
+    catalog_data.check_output_asins(catalog, mapping, colors)
+    return mapping
 
 
 def mapping_for_colors(rows, product, colors):
-    wanted = {color_key(c) for c in colors}
-    selected = [r for r in rows if color_key(r['color']) in wanted]
+    spelling = catalog_data.color_spelling
+    wanted = {spelling(color) for color in colors}
+    selected = [row for row in rows if spelling(row['color']) in wanted]
+    if not selected:
+        known_keys = {color_key(row['color']) for row in rows}
+        for color in colors:
+            require(color_key(color) not in known_keys, '商品报告的颜色存在标点冲突，请按实际名称填写：' + color)
     require(not any(not r['usable'] for r in selected), '所选颜色的 SKU/ASIN 存在无效数据或冲突，请核对报告')
     index = catalog_data.build_index(selected)
     require(product in index['products'], '所选颜色缺少 ASIN 映射')
     mapping = catalog_data.mapping_for(index, product)
     asins = {a for values in mapping.values() for a in values}
-    require(not any(r['asin'] in asins and color_key(r['color']) not in wanted for r in rows),
+    require(not any(row['asin'] in asins and spelling(row['color']) not in wanted for row in rows),
             '所选 ASIN 同时对应范围外颜色，须先核对冲突')
     return mapping
 

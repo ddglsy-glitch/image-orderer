@@ -83,6 +83,51 @@ with patch.object(pipeline_v31, 'durable_json', stop_before_signature):
 raise AssertionError('output worker did not reach the first packaging receipt')
 """
 
+STOP_BEFORE_SCOPED_SIGNATURE = r"""
+import os
+import sys
+from unittest.mock import patch
+
+scripts, workspace, token = sys.argv[1:]
+sys.path.insert(0, scripts)
+import pipeline_v32
+from pipeline_v34 import Pipeline
+from session_v34 import Sessions
+
+save = pipeline_v32.durable_json
+def stop_before_signature(path, value):
+    if path.name == 'task.json' and value.get('stage') == 'packaging' and value.get('export_signature'):
+        os._exit(73)
+    return save(path, value)
+
+with patch.object(pipeline_v32, 'durable_json', stop_before_signature):
+    Pipeline(Sessions(workspace)).start(token, background=False)
+raise AssertionError('output worker did not reach the first scoped packaging receipt')
+"""
+
+STOP_AT_LEGACY_RENAME = r"""
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+scripts, workspace, token, original = sys.argv[1:]
+sys.path.insert(0, scripts)
+import pipeline_v3
+from session_v3 import Sessions
+
+move_picture = pipeline_v3.move_picture_verified
+def stop_after_staging(path, target, entry):
+    result = move_picture(path, target, entry)
+    if path == Path(original) and Path(target).suffix == '.tmp':
+        os._exit(73)
+    return result
+
+with patch.object(pipeline_v3, 'move_picture_verified', stop_after_staging):
+    pipeline_v3.Pipeline(Sessions(workspace)).start(token, background=False)
+raise AssertionError('legacy worker did not stage the original')
+"""
+
 STOP_WHILE_NAMING_LEGACY_ZIPS = r"""
 import os
 from pathlib import Path
@@ -164,6 +209,50 @@ class OrganizeSnapshotRecoveryTests(unittest.TestCase):
             capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
         )
         self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+
+    def test_pre_rename_snapshot_is_not_an_executable_confirmation(self):
+        state = self.sessions.load(self.sid)
+        plan = self.pipeline.prepare(self.sid, 'organize', operation='rename-only',
+                                     targets=[{'id': state['files'][0]['id'], 'name': 'Red-approved.png'}])
+        crash_before_moves = '''
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from pipeline_v34 import Pipeline
+from session_v34 import Sessions
+from unittest.mock import patch
+with patch.object(Pipeline, '_execute', side_effect=lambda *args: os._exit(73)):
+    Pipeline(Sessions(sys.argv[2])).start(sys.argv[3], background=False)
+'''
+        worker = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', crash_before_moves,
+                                 str(SCRIPTS), str(self.workspace), plan['preview_id']],
+                                capture_output=True, encoding='utf8', timeout=30)
+        self.assertEqual(worker.returncode, 73, worker.stdout + worker.stderr)
+        job = self.pipeline.task_path(plan['job_id'])
+        self.assertEqual(self.pipeline.task(plan['job_id'])['status'], 'organize-failed')
+        self.assertFalse((job / 'organize-record.json').exists())
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+        original = {path.name: path.read_bytes() for path in self.photos.iterdir()}
+        saved = job / 'input-order-v3.json'
+        snapshot = load_json(saved)
+        copied = self.base / 'copied-before.json'
+        durable_json(copied, snapshot)
+        for order in (saved, copied):
+            denied = self.command('workflow_v34.py', 'run', '--order', order, '--output-root', self.output, expect=2)
+            self.assertIn('记录快照，不能执行', denied['error'])
+        self.assertEqual(snapshot.pop('batch_snapshot'), plan['job_id'])
+
+        # A historical copy has neither the marker nor any execution intent.
+        self.assertNotIn('operation', snapshot)
+        durable_json(saved, snapshot)
+        durable_json(copied, snapshot)
+        for entry in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
+            with self.subTest(entry=entry):
+                denied = self.command(entry, 'run', '--order', copied, expect=2)
+                self.assertIn('记录快照，不能执行', denied['error'])
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertEqual({path.name: path.read_bytes() for path in self.photos.iterdir()}, original)
+        self.assertFalse(list(self.output.iterdir()))
 
     def test_post_rename_snapshot_is_not_an_executable_confirmation(self):
         state = self.sessions.load(self.sid)
@@ -276,6 +365,75 @@ class OrganizeSnapshotRecoveryTests(unittest.TestCase):
                 self.assertEqual(set(all_colors['handled_colors']), {'Red', 'Blue'})
                 renamed_blue = root / 'Blue-3.png'
                 self.assertEqual((renamed_blue.read_bytes(), renamed_blue.stat().st_ino), source_blue)
+
+    def test_retained_retry_cannot_expand_modern_scope_before_the_first_signature(self):
+        blue = self.photos / 'Blue-1.png'
+        Image.new('RGB', (8, 6), 'blue').save(blue)
+        report = self.base / 'report.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tSYNTH00001\nME42-Blue-M\tSYNTH00002\n', encoding='utf-8')
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+        mapping = self.base / 'both-colors.json'
+        durable_json(mapping, {'Red': ['SYNTH00001'], 'Blue': ['SYNTH00002']})
+        draft = self.sessions.open_root(self.photos)
+        plan = self.command('workflow_v34.py', 'preview', '--session', draft['session_id'], '--color', 'Red',
+                            '--output-root', self.output, '--mapping', mapping)
+        process = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', STOP_BEFORE_SCOPED_SIGNATURE, str(SCRIPTS),
+             str(self.workspace), plan['preview_id']],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(process.returncode, 73, process.stdout + process.stderr)
+        job_id = plan['job_id']
+        job = self.pipeline.task_path(job_id)
+        journal = job / 'task.json'
+        self.assertEqual(load_json(job / 'organize-record.json')['status'], 'applied')
+        self.assertNotIn('export_signature', load_json(journal))
+        before = journal.read_bytes()
+        legacy_tasks = self.command('workflow.py', 'status')['recent_tasks']
+        self.assertEqual(next(row for row in legacy_tasks if row['task_id'] == job_id), json.loads(before))
+        self.assertEqual(journal.read_bytes(), before)
+        for script in ('workflow.py', 'workflow_v31.py'):
+            with self.subTest(old_script=script):
+                denied = self.command(script, 'retry', '--task', job_id, expect=2)
+                self.assertIn('当前图序CLI', denied['error'])
+                self.assertEqual(journal.read_bytes(), before)
+                self.assertFalse(any(job.rglob('*.zip')))
+
+        self.assertEqual(self.pipeline.task(job_id)['status'], 'package-failed')
+        recovered = self.command('workflow_v34.py', 'retry', '--task', job_id)
+        self.assertEqual(recovered['status'], 'packaged', recovered)
+        with ZipFile(recovered['zip_files'][0]) as result:
+            self.assertEqual(result.namelist(), ['SYNTH00001.MAIN.png'])
+            self.assertEqual(result.read('SYNTH00001.MAIN.png'), self.content)
+
+    def test_v30_cli_status_exposes_a_real_interrupted_rename_for_undo(self):
+        original = self.photo.rename(self.photos / 'Red (1).png')
+        state = self.sessions.open_root(self.photos)
+        legacy = LegacyV30(self.sessions)
+        plan = legacy.prepare(state['session_id'], 'organize')
+        child = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', STOP_AT_LEGACY_RENAME, str(SCRIPTS), str(self.workspace),
+             plan['preview_id'], str(original)],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+        job_id = plan['job_id']
+        job = legacy.task_path(job_id)
+        journal = job / 'task.json'
+        record = load_json(job / 'organize-record.json')
+        self.assertEqual((load_json(journal)['status'], record['status']), ('running', 'moving'))
+        staged = Path(record['entries'][0]['temporary'])
+        self.assertFalse(original.exists())
+        self.assertEqual(staged.read_bytes(), self.content)
+
+        matches = self.command('workflow.py', 'status')['recent_tasks']
+        interrupted = next(task for task in matches if task['task_id'] == job_id)
+        self.assertEqual((interrupted['status'], interrupted['recovery_status']), ('organize-failed', 'needs-recovery'))
+        self.assertEqual(load_json(journal), interrupted)
+        self.assertEqual(self.command('workflow.py', 'undo', '--task', job_id)['status'], 'undone')
+        self.assertEqual(original.read_bytes(), self.content)
+        self.assertFalse(staged.exists())
 
     def test_v30_retry_after_a_display_change_still_uses_the_frozen_layout(self):
         legacy = LegacyV30(self.sessions)

@@ -37,13 +37,13 @@ def interrupt(record, path, destination, **kwargs):
     if destination == 'new':
         os._exit(73)
 if len(sys.argv) > 4 and sys.argv[4] == 'temporary':
-    rename = Path.rename
-    def exit_after_temporary(source, target):
-        result = rename(source, target)
+    move_picture = pipeline_v3.move_picture_verified
+    def exit_after_temporary(source, target, entry):
+        result = move_picture(source, target, entry)
         if Path(target).name.startswith('.__glassbox_v3_'):
             os._exit(73)
         return result
-    Path.rename = exit_after_temporary
+    pipeline_v3.move_picture_verified = exit_after_temporary
 else:
     pipeline_v3.transition = interrupt
 Pipeline(Sessions(sys.argv[2])).start(sys.argv[3], background=False)
@@ -98,6 +98,7 @@ class PendingOriginalWriteTests(unittest.TestCase):
 
     def test_interrupted_organize_blocks_new_suffix_and_legacy_and_allows_own_recovery(self):
         sid = self.state['session_id']
+        other_draft = self.sessions.open_root(self.root)
         paused = self.pipeline.prepare(sid, 'organize')
         queued = self.pipeline.prepare(sid, 'organize')
         workers = []
@@ -122,9 +123,10 @@ class PendingOriginalWriteTests(unittest.TestCase):
         self.assertIn(paused['job_id'], blocked['error'])
         with self.assertRaisesRegex(InputError, paused['job_id']):
             self.preparation.prepare('suffix', root=self.root, suffix='-blocked')
-        reopened = self.sessions.open_root(self.root)
         with self.assertRaisesRegex(InputError, paused['job_id']):
-            self.pipeline.prepare(reopened['session_id'], 'organize')
+            self.sessions.open_root(self.root)
+        with self.assertRaisesRegex(InputError, paused['job_id']):
+            self.pipeline.prepare(other_draft['session_id'], 'organize')
 
         order = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
                  'folder_name': self.root.name, 'operation': 'rename-only',
@@ -139,9 +141,73 @@ class PendingOriginalWriteTests(unittest.TestCase):
         self.pipeline.undo(paused['job_id'])
         self.assertTrue(self.photo.is_file())
         self.assertFalse(moved.exists())
+        self.assertEqual(self.sessions.open_root(self.root)['files'][0]['source_path'], str(self.photo))
         approved = self.preparation.prepare('suffix', root=self.root, suffix='-ok')
         self.assertEqual(self.preparation.start(approved['preview_id'], background=False)['status'], 'renamed')
         self.assertTrue(self.photo.with_stem(self.photo.stem + '-ok').is_file())
+
+    def test_suffix_cli_skips_unknown_bad_drafts_and_waits_for_known_ones(self):
+        other = self.home / 'unrelated originals'
+        other.mkdir()
+        unrelated = other / 'Blue-1.png'
+        Image.new('RGB', (5, 4), 'blue').save(unrelated)
+        unrelated_state = self.sessions.open_root(other)
+        unrelated_file = self.sessions.file(unrelated_state['session_id'])
+        disconnected = self.sessions.open_root(self.root)
+        disconnected_id = disconnected['session_id']
+        disconnected_file = self.sessions.file(disconnected_id)
+        self.sessions.update(disconnected_id, {'revision': disconnected['revision'], 'layout': [
+            {**disconnected['files'][0], 'position': 5},
+        ]})
+        saved_disconnected = disconnected_file.read_bytes()
+        damaged = b'{ invalid draft'
+        unrelated_file.write_bytes(damaged)
+        disconnected_file.write_bytes(damaged)
+
+        def cli(*args, expected=0):
+            run = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                 '--workspace', str(self.sessions.workspace), *map(str, args)],
+                capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+            return json.loads(run.stdout)
+
+        plan = cli('suffix-preview', '--root', self.root, '--suffix=-ok')
+        self.assertEqual(set(plan['session_revisions']), {self.state['session_id']})
+        refused = cli('suffix-preview', '--root', self.root, '--suffix=-ok', '--session', disconnected_id, expected=2)
+        self.assertIn(disconnected_id, refused['error'])
+        self.assertIn('暂时无法读取草稿', refused['error'])
+        known_file = self.sessions.file(self.state['session_id'])
+        saved_known = known_file.read_bytes()
+        known_file.write_bytes(damaged)
+        blocked = cli('suffix-run', '--preview-id', plan['preview_id'], expected=2)
+        self.assertIn(self.state['session_id'], blocked['error'])
+        self.assertTrue(self.photo.is_file())
+        known_file.write_bytes(saved_known)
+
+        complete = cli('suffix-run', '--preview-id', plan['preview_id'])
+        self.assertEqual(complete['status'], 'renamed')
+        renamed = self.photo.with_stem(self.photo.stem + '-ok')
+        self.assertTrue(renamed.is_file())
+        self.assertEqual(unrelated_file.read_bytes(), damaged)
+        self.assertEqual(disconnected_file.read_bytes(), damaged)
+        disconnected_file.write_bytes(saved_disconnected)
+        row, = self.sessions.load(disconnected_id)['files']
+        self.assertEqual((row['source_path'], row['position']), (str(renamed), 5))
+
+        saved_known = known_file.read_bytes()
+        known_file.write_bytes(damaged)
+        blocked = cli('prep-undo', '--task', complete['task_id'], expected=2)
+        self.assertIn(self.state['session_id'], blocked['error'])
+        self.assertTrue(renamed.is_file())
+        known_file.write_bytes(saved_known)
+
+        self.assertEqual(cli('prep-undo', '--task', complete['task_id'])['status'], 'undone')
+        row, = self.sessions.load(disconnected_id)['files']
+        self.assertEqual((row['source_path'], row['position']), (str(self.photo), 5))
+        self.assertEqual(unrelated_file.read_bytes(), damaged)
+        self.assertTrue(unrelated.is_file())
 
     def test_suffix_does_not_load_a_disconnected_legacy_draft(self):
         other = self.home / 'unrelated originals'
@@ -298,6 +364,49 @@ class PendingOriginalWriteTests(unittest.TestCase):
         self.assertTrue((self.root / 'Blue-approved.png').is_file())
 
     @unittest.skipUnless(os.name == 'nt', 'Windows shell folders')
+    def test_retired_registry_entries_allow_scan_but_unreadable_entries_still_block(self):
+        import root_journal as registry
+
+        other = self.home / 'unrelated'
+        other.mkdir()
+        journal = self.home / 'drop-pending.json'
+        rename = self.home / 'rename.json'
+        record = dict(root=str(self.root), entries=[], status='moving')
+        registrations = (
+            ('drop', lambda: registry.track_drop(journal, self.root, 'synthetic'),
+             lambda: registry.track_drop(journal, self.root, 'synthetic', finished=True),
+             registry.require_no_registered_drops, registry.state_directory() / 'pending-drops-v1'),
+            ('rename', lambda: registry.track_rename(rename, record),
+             lambda: registry.track_rename(rename, {**record, 'status': 'applied'}),
+             registry.require_no_registered_renames, registry.pending_directory()),
+        )
+        for kind, register, retire, scan, directory in registrations:
+            with self.subTest(kind=kind):
+                register()
+                marker, = directory.glob(f'*.{kind}-pending')
+                saved = marker.read_bytes()
+                for error in (PermissionError(), FileNotFoundError()):
+                    with patch.object(registry, 'load_json', side_effect=error):
+                        with self.assertRaisesRegex(InputError, '恢复登记无法核对'):
+                            scan(self.sessions.workspace, [other])
+                marker.write_bytes(b'{')
+                with self.assertRaisesRegex(InputError, '恢复登记无法核对'):
+                    scan(self.sessions.workspace, [other])
+                marker.write_bytes(saved)
+
+                glob = Path.glob
+                def retiring(folder, pattern, **kwargs):
+                    listed = list(glob(folder, pattern, **kwargs))
+                    if folder == directory and marker in listed:
+                        retire()
+                        self.assertFalse(marker.exists())
+                    return iter(listed)
+
+                with patch.object(Path, 'glob', retiring):
+                    scan(self.sessions.workspace, [other])
+                self.assertFalse(marker.exists())
+
+
     def test_production_registry_paths_ignore_appdata_and_temp_environment(self):
         source = '''
 import json

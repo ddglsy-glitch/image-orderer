@@ -1,6 +1,5 @@
 """Selected-file sessions have their own namespace and explicit membership."""
 from collections import OrderedDict
-from itertools import chain
 from pathlib import Path
 import re
 
@@ -9,7 +8,7 @@ from draft_moves import rebind_shared_paths, shared_archive_files
 from image_zip import InputError, load_json, require
 from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
 from root_journal import require_no_registered_drops
-from session_v3 import DraftUnavailable, now, path_key, read_draft_record
+from session_v3 import CatalogUnavailable, DraftUnavailable, path_key, read_draft_record, slot
 from session_v33 import Sessions as PreviousSessions
 from task_journal import planned_session
 
@@ -47,6 +46,27 @@ def _set_preferences(data, names):
         data['scope'] = {**scope, 'colors': [_label(c, names) for c in scope['colors']]}
 
 
+def _layout_slots(rows):
+    occupied = {}
+    for row in rows:
+        color, position = row.get('color'), row.get('position')
+        if (not isinstance(color, str) or type(position) is not int or not 1 <= position <= 9):
+            continue
+        key = color_spelling(color), position
+        occupied.setdefault(key, []).append(row)
+    return occupied
+
+
+def _color_layout_warning(state):
+    conflicts = [(position, rows) for (_, position), rows in _layout_slots(state['files']).items() if len(rows) > 1]
+    if not conflicts:
+        return None
+    position, rows = conflicts[0]
+    labels = '、'.join(f'「{name}」' for name in dict.fromkeys(row['color'] for row in rows))
+    return (f'旧草稿还有 {len(conflicts)} 处重复槽位。{labels} 有图片占用同一个 {slot(position)} 槽。'
+            '请在全量排图中分别调整位置或颜色，再保存。')
+
+
 def _draft_stamp(path):
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
@@ -66,24 +86,36 @@ class Sessions(PreviousSessions):
         return super().file(session_id)
 
     def session_paths(self):
-        return chain(super().session_paths(), (self.workspace / 'sessions-selected-v34').glob('*/session.json'))
+        return self.product_evidence_paths()
 
     def find_folder(self, root):
         key = path_key(root)
-        # A subset and a whole-folder task in the same location are different inputs.
-        for path in sorted(self.directory.glob('*/session.json'), key=lambda p: p.stat().st_mtime_ns, reverse=True):
+        def matching_record(path):
             try:
-                state = read_draft_record(path)
-            except DraftUnavailable:
-                continue
-            if path_key(state['root']) == key:
-                return {k: state[k] for k in ('session_id', 'product', 'updated_at')}
-        return None
+                state = load_json(path)
+            except (OSError, ValueError):
+                return None
+            if not isinstance(state, dict) or not isinstance(state.get('root'), str) or not state['root']:
+                return None
+            return state if path_key(state['root']) == key else None
 
-    def _merge_origin(self, root):
-        if Path(root).resolve().parent == self.workspace / 'drop-imports-v34':
-            return [], [], None
-        return super()._merge_origin(root)
+        # A subset and a whole-folder task in the same location are different inputs.
+        dated = []
+        for path in self.directory.glob('*/session.json'):
+            try:
+                dated.append((path.stat().st_mtime_ns, path))
+            except OSError as exc:
+                if matching_record(path) is not None:
+                    raise DraftUnavailable(f'暂时无法核对当前目录的草稿 {path.parent.name}，请重新读取') from exc
+        for _, path in sorted(dated, key=lambda item: item[0], reverse=True):
+            state = matching_record(path)
+            if state is None:
+                continue
+            if (state.get('session_id') != path.parent.name or not isinstance(state.get('files'), list)
+                    or 'product' not in state or 'updated_at' not in state):
+                raise DraftUnavailable(f'当前目录的草稿 {path.parent.name} 记录不完整，请恢复草稿记录后重试')
+            return {k: state[k] for k in ('session_id', 'product', 'updated_at')}
+        return None
 
     def verify_recorded_files(self, state):
         if state.get('input_mode') == 'selected-files':
@@ -141,6 +173,10 @@ class Sessions(PreviousSessions):
                     state['revision'] += 1
                     super().persist(state)
                 self._repair_legacy_previews(state)
+                warning = _color_layout_warning(state)
+                if warning:
+                    state['color_layout_warning'] = warning
+                    return state
                 names = self._mixed_color_names(state)
                 if names and self._can_normalize(session_id):
                     changed_layout = any(_label(row['color'], names) != row['color'] for row in state['files'])
@@ -214,7 +250,10 @@ class Sessions(PreviousSessions):
         mixed = {key: values for key, values in _groups([*_labels(state), *others]).items() if len(values) > 1}
         if not mixed:
             return {}
-        catalog = self._catalog_color_names(state) if any(len(files.get(key, [])) > 1 for key in mixed) else {}
+        try:
+            catalog = self._catalog_color_names(state) if any(len(files.get(key, [])) > 1 for key in mixed) else {}
+        except CatalogUnavailable:
+            return {}  # Defer spelling changes until the draft's report can be read.
         return {key: files[key][0] if len(files.get(key, [])) == 1 else catalog.get(key, values[0])
                 for key, values in mixed.items()}
 
@@ -225,15 +264,19 @@ class Sessions(PreviousSessions):
         _set_preferences(state, names)
 
     def persist(self, state):
-        names = self._mixed_color_names(state)
+        color_warning = _color_layout_warning(state)
+        state.pop('color_layout_warning', None)
+        names = self._mixed_color_names(state) if not color_warning else {}
         if names and self._can_normalize(state['session_id']):
             self._apply_color_names(state, names)
-        warning = state.pop('drop_recovery_warning', None)
+        drop_warning = state.pop('drop_recovery_warning', None)
         try:
             super().persist(state)
         finally:
-            if warning:
-                state['drop_recovery_warning'] = warning
+            if drop_warning:
+                state['drop_recovery_warning'] = drop_warning
+            if color_warning:
+                state['color_layout_warning'] = color_warning
 
     def _incoming_color_names(self, state, labels):
         previous = _groups(_labels(state))
@@ -249,6 +292,20 @@ class Sessions(PreviousSessions):
         for row in rows:
             row['color'] = _label(row['color'], names)
 
+    def validate_layout_slots(self, previous, occupied, scope, *, save):
+        remaining = {key: ids for key, ids in occupied.items() if len(ids) > 1}
+        if not remaining:
+            return
+        baseline = {key: {row['id'] for row in rows}
+                    for key, rows in _layout_slots(previous).items() if len(rows) > 1}
+        require(save and scope['mode'] == 'all'
+                and all(key in baseline and ids <= baseline[key] for key, ids in remaining.items())
+                and sum(map(len, remaining.values())) < sum(map(len, baseline.values())),
+                '同色同位置有多张图片。请在全量排图中逐步减少原有冲突。')
+
+    def require_unique_layout(self, state):
+        require(not _color_layout_warning(state), '同色同位置有多张图片，请先在全量排图中解决剩余冲突。')
+
     def layout_payload(self, state, payload):
         require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
         require(not self.has_unfinished_batch(state['session_id'], undo_only=True),
@@ -263,16 +320,10 @@ class Sessions(PreviousSessions):
             return payload
         labels = _labels(state) + [row.get('color') for row in rows] + extras
         names = self._incoming_color_names(state, labels)
+        for (spelling, _), bucket in _layout_slots(rows).items():
+            if len(bucket) > 1:
+                names.pop(spelling, None)
         payload = {**payload, 'layout': [{**row, 'color': _label(row.get('color'), names)} for row in rows]}
-        original = {row['id']: row for row in state['files']}
-        selected_at = now()
-        for row in payload['layout']:
-            saved = original.get(row.get('id'))
-            color = row['color']
-            if saved and (color is None or isinstance(color, str)):
-                before = saved['color']
-                if color_spelling(before or '') != color_spelling(color or ''):
-                    saved['color_selected_at'] = selected_at
         _set_preferences(payload, names)
         return payload
 

@@ -161,7 +161,20 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # Never log URLs containing the bootstrap token or image paths.
 
-    def send_data(self, value, code=200, content_type="application/json; charset=utf-8", *, filename=None, cookie=False):
+    @property
+    def auth_cookie_name(self):
+        # Browsers share cookies between loopback ports.
+        return f'glassbox_{self.server.server_port}'
+
+    def send_page(self, template, version, **options):
+        nonce = secrets.token_hex(24)
+        boot = json.dumps(dict(token=self.server.token, version=version, **options)).replace("<", "\\u003c")
+        script = f'<script nonce="{nonce}">window.BOOT={boot};</script>'
+        self.send_data(template.replace("<!--BOOT-->", script), content_type="text/html; charset=utf-8",
+                       cookie=True, script_nonce=nonce)
+
+    def send_data(self, value, code=200, content_type="application/json; charset=utf-8", *, filename=None, cookie=False,
+                  script_nonce=None):
         if isinstance(value, (dict, list)):
             value = json.dumps(value, ensure_ascii=False).encode("utf-8")
         elif isinstance(value, str):
@@ -172,9 +185,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'nonce-" + self.server.token + "'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'")
+        scripts = "script-src 'self'" + (f" 'nonce-{script_nonce}'" if script_nonce else "")
+        self.send_header("Content-Security-Policy", f"default-src 'none'; {scripts}; style-src 'self' 'unsafe-inline'; "
+                         "img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; object-src 'none'; "
+                         "frame-ancestors 'none'; form-action 'none'")
         if cookie:
-            self.send_header("Set-Cookie", f"glassbox={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
+            self.send_header("Set-Cookie", f"{self.auth_cookie_name}={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
         if filename:
             self.send_header("Content-Disposition", "attachment; filename=order.json; filename*=UTF-8''" + quote(filename))
         self.end_headers()
@@ -187,6 +203,20 @@ class Handler(BaseHTTPRequestHandler):
         archive_name = generated_component(stem, f"-{label}-{secrets.token_hex(4)}.json")
         durable_json(directory / archive_name, value)
         self.send_data(value, filename=generated_component(stem, f"-{label}.json"))
+
+    @staticmethod
+    def zip_receipt(task, path, index):
+        error = '找不到该 ZIP 的交付校验记录'
+        packages = task.get('packages')
+        if not packages:
+            require(not task.get('ordinary_receipt_version') and not task.get('pack_receipt_version'), error)
+            return None
+        matched = next((item for item in packages if item['name'] == path.name), None)
+        # Some older versions recorded staging names in delivery order.
+        if matched is None and len(packages) == len(task['zip_files']):
+            matched = packages[index]
+        require(matched is not None, error)
+        return matched
 
     def send_file(self, path, *, download=False, expected=None, on_started=None):
         path = Path(path)
@@ -239,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
             cookies.load(self.headers.get("Cookie", ""))
         except Exception:
             pass
-        cookie = cookies.get("glassbox")
+        cookie = cookies.get(self.auth_cookie_name)
         token = self.headers.get("X-Glassbox-Token", "")
         has_header = hmac.compare_digest(token, self.server.token)
         has_cookie = bool(cookie) and hmac.compare_digest(cookie.value, self.server.token)
@@ -256,6 +286,18 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.shutdown_protected_request():
             self.send_data(operation(*args))
 
+    def preview_draft(self, data, prepare, **options):
+        session_id = data['session_id']
+        action = data.get('action', 'package')
+        if 'revision' not in data:
+            return prepare(session_id, action, **options)
+        sessions = self.server.sessions
+        with sessions.lock, sessions.lock_session(session_id):
+            revision = data['revision']
+            require(type(revision) is int and sessions.load(session_id)['revision'] == revision,
+                    '页面数据已过期，请重新载入任务')
+            return prepare(session_id, action, **options)
+
     def save_draft(self, data):
         result = self.server.sessions.update(data["session_id"], data)
         if data.get("include_retry_job") is True:
@@ -266,6 +308,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     result["retry_job"] = links["retry_job"]
                     result["undo_job"] = links["undo_job"]
+                    if "undo_kind" in links:
+                        result["undo_kind"] = links["undo_kind"]
             except (OSError, ValueError, KeyError, TypeError):
                 # Draft persistence has succeeded even if a batch record cannot be read.
                 result["retry_status_unavailable"] = True
@@ -280,9 +324,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(key, self.server.token):
                     self.authenticate()
                 template = (ASSETS / "image-orderer-v3.html").read_text(encoding="utf-8")
-                boot = json.dumps({"token": self.server.token, "version": VERSION}, ensure_ascii=False).replace("<", "\\u003c")
-                template = template.replace("<!--BOOT-->", '<script nonce="' + self.server.token + '">window.BOOT=' + boot + ";</script>")
-                self.send_data(template, content_type="text/html; charset=utf-8", cookie=True)
+                self.send_page(template, VERSION)
                 return
             self.authenticate()
             if url.path in {"/assets/order-model-v3.js", "/assets/app-v3.js"}:
@@ -330,7 +372,7 @@ class Handler(BaseHTTPRequestHandler):
                     require(0 <= index < len(task["zip_files"]), "ZIP 不存在")
                     path = Path(task["zip_files"][index])
                     require(path.resolve().is_relative_to(self.server.pipeline.task_path(task["task_id"]).resolve()), "ZIP 超出任务输出目录")
-                    self.send_file(path, download=True)
+                    self.send_file(path, download=True, expected=self.zip_receipt(task, path, index))
             else:
                 self.send_data({"error": "找不到此入口"}, 404)
         except ConnectionError:
@@ -359,8 +401,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_persistent(self.server.sessions.restore_order, data["session_id"], data["order"],
                                             data.get("revision"))
             elif path == "/api/preview":
-                plan = self.server.pipeline.prepare(data["session_id"], data.get("action", "package"),
-                                                    operation=data.get("operation", "organize"), targets=data.get("targets"))
+                plan = self.preview_draft(data, self.server.pipeline.prepare,
+                                          operation=data.get("operation", "organize"), targets=data.get("targets"))
                 result = {k: plan[k] for k in ("preview_id", "job_id", "revision", "action", "operation", "root", "archive_root", "summary", "output_count", "asin_count")}
             elif path == "/api/export":
                 state = self.server.sessions.load(data["session_id"])
@@ -415,6 +457,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_data({"error": str(exc)}, 400)
 
 
+def announce_server(server):
+    print(f"图序本机入口 {server.origin}/?key={server.token}", flush=True)
+
+
 def serve(workspace, *, port=0, runtime=None):
     server = LocalServer(workspace, port=port)
     if runtime:
@@ -423,6 +469,8 @@ def serve(workspace, *, port=0, runtime=None):
         durable_json(runtime, {"port": server.server_port, "token": server.token, **runtime_process_fields(),
                                "workspace": str(server.sessions.workspace), "version": VERSION})
     try:
+        if not runtime:
+            announce_server(server)
         server.serve_forever(poll_interval=0.2)
     finally:
         server.server_close()

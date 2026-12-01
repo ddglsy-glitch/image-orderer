@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -49,6 +50,105 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         self.assertEqual(process.returncode, expect, process.stdout + process.stderr)
         return json.loads(process.stdout)
 
+    def test_legacy_unbound_order_resolves_report_seller_sku_with_temporary_excel(self):
+        from openpyxl import Workbook
+
+        report = self.base / 'report.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tB000000091\n', encoding='utf8')
+        first = self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        manifest = self.base / 'legacy.json'
+        name = self.original.name
+        manifest.write_text(json.dumps({
+            'format': 'glassbox-image-order', 'format_version': 1, 'kind': 'confirmed',
+            'folder_name': self.photos.name, 'unassigned': [],
+            'files': [{'path': name, 'size': self.original.stat().st_size, 'sha256': sha256(self.original)}],
+            'groups': [{'id': 'red', 'label': 'Red', 'order': [name], 'excluded': [],
+                        'confirmed': True, 'confirmed_at': '2026-12-01T00:00:00Z'}],
+        }), encoding='utf8')
+        workbook = self.base / 'temporary.xlsx'
+        book = Workbook()
+        book.active.append(('SKU', 'ASIN'))
+        book.active.append(('ME42-Red-S', 'B000000092'))
+        book.active.append(('ME99-Red-S', 'B000000093'))
+        book.save(workbook)
+        book.close()
+        command = ('package', '--workspace', self.workspace, '--root', self.photos, '--order', manifest)
+        for mapping, sku, asin in (((), 'ME42-Red-M', 'B000000091'),
+                                   (('--mapping', workbook), 'me42-red-m', 'B000000092')):
+            packaged = self.cli(*command, '--sku', sku, *mapping)
+            self.assertEqual(packaged['product'], 'ME42')
+            with ZipFile(Path(packaged['zip_output']) / packaged['packages'][0]['name']) as archive:
+                self.assertEqual(archive.namelist(), [asin + '.MAIN.png'])
+                self.assertEqual(archive.read(archive.namelist()[0]), self.original.read_bytes())
+        # An external workbook can still contain an explicit product absent from the report.
+        unrelated = self.cli(*command, '--sku', 'ME99', '--mapping', workbook)
+        self.assertEqual(unrelated['product'], 'ME99')
+
+        conflict = self.base / 'conflict.tsv'
+        conflict.write_text('seller-sku\tasin1\nME42-Red-M\tB000000091\nME42-Red-M\tB000000093\n'
+                            'ME70-Green-S\tB000000097\n', encoding='utf8')
+        self.cli('catalog', '--workspace', self.workspace, '--source', conflict)
+        jobs = set((self.workspace / 'tasks').iterdir())
+        error = self.cli(*command, '--sku', 'ME42-Red-M', '--mapping', workbook, expect=2)['error']
+        self.assertIn('冲突', error)
+        self.assertEqual(set((self.workspace / 'tasks').iterdir()), jobs)
+        order = json.loads(manifest.read_bytes())
+        manifest.write_text(json.dumps({**order, 'catalog_version': first['version']}), encoding='utf8')
+        pinned = self.cli(*command, '--sku', 'ME42-Red-M', '--mapping', workbook)
+        self.assertEqual(pinned['product'], 'ME42')
+
+    def test_output_package_rejects_overrides_before_publishing_the_reviewed_zip(self):
+        report = self.base / 'two-colors.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000091\nME42-Blue-S\tB000000092\n',
+                          encoding='utf8')
+        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        for version in ('31', '32', '33', '34'):
+            with self.subTest(version=version):
+                script = 'workflow_v' + version + '.py'
+                root = self.base / version / 'ME42'
+                root.mkdir(parents=True)
+                for color in ('Red', 'Blue'):
+                    Image.new('RGB', (3, 2), color.lower()).save(root / (color + '.png'))
+                output = root.parent / 'output'
+                output.mkdir()
+                sid = self.cli('--workspace', self.workspace, 'open', '--root', root, script=script)['session_id']
+                task = self.cli('run', '--workspace', self.workspace, '--session', sid, '--action', 'images',
+                                '--output-root', output, script=script)
+                plan = self.cli('output-preview', '--workspace', self.workspace, '--task', task['task_id'], script=script)
+                command = ('output-package', '--workspace', self.workspace, '--preview-id', plan['preview_id'])
+                overrides = ['--task', 'another-batch', '--output-root', root.parent, '--port', '0']
+                if version != '31':
+                    overrides += ['--color', 'Red']
+                journal = self.workspace / 'tasks' / task['task_id'] / 'task.json'
+                before = journal.read_bytes()
+                failed = self.cli(*command, *overrides, expect=2, script=script)
+                for option in overrides[::2]:
+                    self.assertIn(option, failed['error'])
+                self.assertEqual(journal.read_bytes(), before)
+                self.assertFalse(list(output.rglob('*.zip')))
+                packed = self.cli(*command, script=script)
+                with ZipFile(packed['zip_files'][0]) as archive:
+                    self.assertEqual(set(archive.namelist()), {'B000000091.MAIN.png', 'B000000092.MAIN.png'})
+
+    def test_open_with_explicit_sku_does_not_create_a_different_product_draft(self):
+        report = self.base / 'two-products.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tB000000091\nME43-Red-M\tB000000092\n',
+                          encoding='utf8')
+        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        for version in ('31', '32', '33', '34'):
+            with self.subTest(version=version):
+                script = 'workflow_v' + version + '.py'
+                root = self.base / version / 'ME42'
+                root.mkdir(parents=True)
+                Image.new('RGB', (3, 2), 'red').save(root / 'Red.png')
+                before = set((self.workspace / 'sessions-v3').glob('*.json'))
+                args = ('--workspace', self.workspace, 'open', '--root', root)
+                error = self.cli(*args, '--sku', 'ME43', expect=2, script=script)['error']
+                self.assertIn('--sku', error)
+                self.assertEqual(set((self.workspace / 'sessions-v3').glob('*.json')), before)
+                opened = self.cli(*args, script=script)
+                self.assertEqual(opened['product'], 'ME42')
+
     def test_workspace_prefix_keeps_current_preview_execution_and_validation(self):
         blue = self.photos / 'Blue 20.png'
         Image.new('RGB', (3, 2), 'blue').save(blue)
@@ -71,6 +171,87 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         self.assertTrue((self.photos / 'Red-1.png').is_file())
         self.assertTrue(blue.is_file())
 
+    def test_v30_undo_requires_an_unambiguous_task_or_the_actual_organize_record(self):
+        original = OriginalPipeline(self.sessions)
+        second_root = self.base / 'second photos'
+        second_root.mkdir()
+        second = second_root / 'Blue 20.png'
+        Image.new('RGB', (3, 2), 'blue').save(second)
+        batches = []
+        for folder in (self.photos, second_root):
+            draft = self.sessions.open_root(folder)
+            plan = original.prepare(draft['session_id'], 'organize')
+            batches.append(original.start(plan['preview_id'], background=False))
+        first_record, second_record = [Path(batch['record']) for batch in batches]
+        renamed = [self.photos / 'Red-1.png', second_root / 'Blue-1.png']
+        def snapshot():
+            return [(p.stat().st_ino, sha256(p)) for p in (*renamed, first_record, second_record)]
+
+        before = snapshot()
+        confirmed_file = first_record.with_name('confirmed-layout.json')
+        confirmed_file.write_text(json.dumps({'format':'glassbox-image-order','format_version':3}), encoding='utf8')
+        wrong_name = first_record.with_name('copied-record.json')
+        wrong_name.write_bytes(first_record.read_bytes())
+        elsewhere = self.base / 'other workspace' / 'tasks' / first_record.parent.name / first_record.name
+        elsewhere.parent.mkdir(parents=True)
+        elsewhere.write_bytes(first_record.read_bytes())
+        command = ('--workspace', self.workspace, 'undo')
+        for script in ('workflow.py', 'workflow_v34.py'):
+            for args, message in [
+                (('--record', confirmed_file), '不是受支持的改名记录'),
+                (('--record', wrong_name), '不属于当前工作区'),
+                (('--record', elsewhere), '不属于当前工作区'),
+                (('--task', batches[0]['task_id'], '--record', second_record), '二选一'),
+                (('--task=', '--record', first_record), '二选一'),
+            ]:
+                with self.subTest(script=script, args=args):
+                    refused = self.cli(*command, *args, script=script, expect=2)
+                    self.assertIn(message, refused['error'])
+                    self.assertEqual(snapshot(), before)
+        by_record = self.cli(*command, '--record', first_record, script='workflow.py')
+        self.assertEqual(by_record['status'], 'undone')
+        self.assertTrue(self.original.is_file())
+        self.assertEqual((renamed[1].stat().st_ino, sha256(renamed[1])), before[1])
+        by_task = self.cli(*command, '--task', batches[1]['task_id'], script='workflow.py')
+        self.assertEqual(by_task['status'], 'undone')
+        self.assertTrue(second.is_file())
+
+    def test_preparation_tokens_reject_extra_arguments_before_using_either_folder(self):
+        other = self.base / 'other'
+        other.mkdir()
+        other_photo = other / 'Blue.png'
+        Image.new('RGB', (3, 2), 'blue').save(other_photo)
+        output = self.base / 'delivery'
+        output.mkdir()
+        prefix = ('--workspace', self.workspace)
+        merged = self.cli(*prefix, 'merge-preview', '--folder', self.photos, '--folder', other,
+                          '--output-root', output)
+        suffix = self.cli(*prefix, 'suffix-preview', '--root', self.photos, '--suffix=-chosen')
+        for script in ('workflow_v33.py', 'workflow_v34.py'):
+            requests = [
+                ('suffix-run', suffix, ('--root', other), '--root'),
+                ('suffix-run', suffix, ('--suffix=-',), '--suffix'),
+                ('merge-run', merged, ('--folder', other, '--output-root', self.base), '--output-root'),
+                ('merge-run', merged, ('--session', 'different'), '--session'),
+            ]
+            for command, plan, args, message in requests:
+                with self.subTest(script=script, args=args):
+                    denied = self.cli(*prefix, command, '--preview-id', plan['preview_id'], *args, script=script, expect=2)
+                    self.assertIn(message, denied['error'])
+                    self.assertTrue(self.original.is_file())
+                    self.assertTrue(other_photo.is_file())
+                    self.assertEqual(list(output.iterdir()), [])
+        wrong = self.cli(*prefix, 'suffix-run', '--preview-id', merged['preview_id'], expect=2)
+        self.assertIn('准备操作类型不一致', wrong['error'])
+        empty_workspace = self.base / 'unopened workspace'
+        self.cli('--workspace', empty_workspace, 'merge-run', '--preview-id', 'absent', '--folder', other, expect=2)
+        self.assertFalse(empty_workspace.exists())
+        completed = self.cli(*prefix, 'merge-run', '--preview-id', merged['preview_id'], script='workflow_v33.py')
+        self.assertTrue(any(output.iterdir()), completed)
+        self.cli(*prefix, 'suffix-run', '--preview-id', suffix['preview_id'])
+        self.assertTrue((self.photos / 'Red 20-chosen.png').is_file())
+        self.assertTrue(other_photo.is_file())
+
     def test_v32_workspace_prefix_preserves_the_saved_color_scope(self):
         from session_v32 import Sessions as ScopedSessions
 
@@ -82,8 +263,8 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
                 red, blue = photos / 'Red 20.png', photos / 'Blue 20.png'
                 Image.new('RGB', (3, 2), 'red').save(red)
                 Image.new('RGB', (3, 2), 'blue').save(blue)
-                original_hash = sha256(blue)
-                original_identity = blue.stat().st_ino
+                red_before = sha256(red), red.stat().st_ino
+                blue_before = sha256(blue), blue.stat().st_ino
                 state = sessions.open_root(photos)
                 sessions.update(state['session_id'], {'revision': state['revision'], 'layout': state['files'],
                                                        'scope': {'mode': 'colors', 'colors': ['Red']}})
@@ -91,8 +272,17 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
                 completed = self.cli(*prefix, 'run', '--session', state['session_id'], '--only-organize',
                                      script='workflow_v32.py')
                 self.assertEqual(completed['status'], 'organized')
-                self.assertEqual(sorted(path.name for path in photos.iterdir()), ['Blue 20.png', 'Red-1.png'])
-                self.assertEqual((sha256(blue), blue.stat().st_ino), (original_hash, original_identity))
+                self.assertEqual(completed['handled_colors'], ['Red'])
+                renamed = photos / 'Red-1.png'
+                self.assertEqual((sha256(renamed), renamed.stat().st_ino), red_before)
+                self.assertEqual((sha256(blue), blue.stat().st_ino), blue_before)
+                expected = ['Blue 20.png', 'Red-1.png']
+                names = sorted(path.name for path in photos.iterdir())
+                if os.name == 'nt' and names != expected:
+                    # Windows may briefly list a retiring entry after a verified rename.
+                    time.sleep(.15)
+                    names = sorted(path.name for path in photos.iterdir())
+                self.assertEqual(names, expected)
 
     def test_workspace_prefix_selects_v31_commands_and_preserves_legacy_entry_points(self):
         opened = self.cli('--workspace', self.workspace, 'open', '--root', self.photos,
@@ -170,6 +360,123 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
             self.cli('--workspace', self.workspace, 'export', '--session', session_id, '--output', chosen)
         self.assertEqual(json.loads(chosen.read_text(encoding='utf8'))['task_id'], session_id)
         self.assertFalse(list(self.base.glob('.json-*.writing')))
+
+    def test_draft_update_preserves_a_changed_or_newly_replaced_output(self):
+        from rename_files import export_draft
+
+        sid = self.sessions.open_root(self.photos)['session_id']
+        make_draft = self.sessions.export
+        for change in ('contents', 'identity'):
+            with self.subTest(change=change):
+                target = self.base / (change + '.json')
+                export_draft(self.sessions, sid, target)
+                last = target.read_bytes()
+                expected = last if change == 'identity' else b'{"from":"sync"}'
+                observed = []
+
+                def sync_during_export(state):
+                    if change == 'identity':
+                        replacement = self.base / 'incoming.json'
+                        replacement.write_bytes(expected)
+                        replacement.replace(target)
+                    else:
+                        target.write_bytes(expected)
+                    observed.append(target.stat().st_ino)
+                    return make_draft(state)
+
+                with (patch.object(self.sessions, 'export', side_effect=sync_during_export),
+                      self.assertRaisesRegex(InputError, '导出目标已变化')):
+                    export_draft(self.sessions, sid, target)
+                self.assertEqual((target.stat().st_ino, target.read_bytes()), (observed[0], expected))
+                self.assertFalse(list(self.base.glob('.previous-export-*')))
+
+    def test_draft_update_preserves_both_versions_when_the_destination_is_reoccupied(self):
+        import rename_files
+
+        sid = self.sessions.open_root(self.photos)['session_id']
+        target = self.base / 'draft.json'
+        rename_files.export_draft(self.sessions, sid, target)
+        old = target.stat().st_ino, target.read_bytes()
+        publish = rename_files._publish_new
+
+        def sync_before_publication(source, destination, receipt):
+            if source.suffix == '.writing':
+                self.assertFalse(destination.exists())
+                destination.write_bytes(b'{"from":"sync"}')
+            return publish(source, destination, receipt)
+
+        with (patch.object(rename_files, '_publish_new', side_effect=sync_before_publication),
+              self.assertRaisesRegex(InputError, '先前文件位于') as caught):
+            rename_files.export_draft(self.sessions, sid, target)
+        self.assertEqual(target.read_bytes(), b'{"from":"sync"}')
+        backup, = self.base.glob('.previous-export-*/draft.json')
+        self.assertIn(str(backup), str(caught.exception))
+        self.assertEqual((backup.stat().st_ino, backup.read_bytes()), old)
+
+    def _interrupt_export(self, command, *, after_publish=False):
+        code = """import os, sys
+sys.path.insert(0, sys.argv.pop(1))
+import rename_files, workflow_v34
+from unittest.mock import patch
+with patch.object(rename_files, sys.argv.pop(1), side_effect=lambda *args: os._exit(73)):
+    raise SystemExit(workflow_v34.main())
+"""
+        hook = 'remove_file_verified' if after_publish else '_publish_new'
+        result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', code, str(SCRIPTS), hook,
+                                 *map(str, command)], capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 73, result.stderr)
+
+    def test_export_retry_recovers_exact_previous_and_published_files_after_exit(self):
+        opened = self.sessions.open_root(self.photos)
+        sid = opened['session_id']
+        for after_publish in (False, True):
+            with self.subTest(after_publish=after_publish):
+                output = self.base / str(after_publish)
+                output.mkdir()
+                target = output / 'draft.json'
+                command = ('export', '--workspace', self.workspace, '--session', sid, '--output', target)
+                self.cli(*command)
+                old = target.stat().st_ino, target.read_bytes()
+                sibling = output / '.json-user.writing'
+                sibling.write_bytes(b'user notes')
+                self._interrupt_export(command, after_publish=after_publish)
+                backup, = output.glob('.previous-export-*/draft.json')
+                self.assertEqual((backup.stat().st_ino, backup.read_bytes()), old)
+                self.assertEqual(target.exists(), after_publish)
+                state = self.sessions.load(sid)
+                self.sessions.update(sid, {'revision': state['revision'], 'layout': state['files']})
+                self.cli(*command)
+                self.assertEqual(json.loads(target.read_bytes())['revision'], self.sessions.load(sid)['revision'])
+                self.assertEqual(set(output.iterdir()), {sibling, target})
+                self.assertEqual(sibling.read_bytes(), b'user notes')
+
+    def test_export_retry_preserves_a_different_valid_draft_claiming_the_public_name(self):
+        sid = self.sessions.open_root(self.photos)['session_id']
+        other_root = self.base / 'other images'
+        other_root.mkdir()
+        Image.new('RGB', (3, 2), 'blue').save(other_root / 'Blue.png')
+        other_sid = self.sessions.open_root(other_root)['session_id']
+        output = self.base / 'results'
+        output.mkdir()
+        target, incoming = output / 'draft.json', self.base / 'incoming.json'
+        command = ('export', '--workspace', self.workspace, '--session', sid, '--output', target)
+        self.cli(*command)
+        old = target.stat().st_ino, target.read_bytes()
+        self.cli('export', '--workspace', self.workspace, '--session', other_sid, '--output', incoming)
+        occupant = incoming.stat().st_ino, incoming.read_bytes()
+        self._interrupt_export(command)
+        incoming.rename(target)
+        backup, = output.glob('.previous-export-*/draft.json')
+        for _ in range(2):
+            error = self.cli(*command, expect=2)['error']
+            self.assertIn(str(backup), error)
+            self.assertEqual((target.stat().st_ino, target.read_bytes()), occupant)
+            self.assertEqual((backup.stat().st_ino, backup.read_bytes()), old)
+        target.rename(incoming)
+        self.cli(*command)
+        self.assertEqual(set(output.iterdir()), {target})
+        self.assertEqual((incoming.stat().st_ino, incoming.read_bytes()), occupant)
+        self.assertEqual(json.loads(target.read_bytes())['task_id'], sid)
 
     def test_cli_export_refuses_to_replace_originals_in_either_draft(self):
         session = self.sessions.open_root(self.photos)
@@ -422,15 +729,16 @@ import sys
 entry = Path(sys.argv[1])
 sys.path.insert(0, str(entry.parent))
 sys.argv = sys.argv[1:]
-rename = Path.rename
+import pipeline_v3
+move_picture = pipeline_v3.move_picture_verified
 
-def stop_after_staging_picture(path, target):
-    result = rename(path, target)
+def stop_after_staging_picture(path, target, entry):
+    result = move_picture(path, target, entry)
     if Path(target).name.startswith('.__glassbox_v3_'):
         os._exit(73)
     return result
 
-Path.rename = stop_after_staging_picture
+pipeline_v3.move_picture_verified = stop_after_staging_picture
 runpy.run_path(str(entry), run_name='__main__')
 '''
         for program in ('workflow.py', 'workflow_v31.py'):
@@ -623,6 +931,37 @@ runpy.run_path(str(entry), run_name='__main__')
                     self.assertEqual(links['visible_job'], valid['task_id'])
                     self.assertIn(broken.name, links['batch_status_warnings'])
 
+    def test_retained_status_preserves_healthy_batches_beside_damaged_logs(self):
+        state = self.sessions.open_root(self.photos)
+        legacy = OriginalPipeline(self.sessions)
+        valid = legacy.start(legacy.prepare(state['session_id'], 'organize')['preview_id'], background=False)
+        self.assertEqual(valid['status'], 'organized')
+        current = self.pipeline.start(self.pipeline.prepare(state['session_id'], 'organize')['preview_id'],
+                                      background=False)
+        self.assertEqual(current['status'], 'organized')
+        # Simulate a torn journal and a valid JSON file copied under the wrong batch.
+        empty_id = 'v3-' + 'e' * 24
+        other_id = 'v3-' + 'f' * 24
+        empty = self.pipeline.task_path(empty_id) / 'task.json'
+        mismatch = self.pipeline.task_path(other_id) / 'task.json'
+        for path in (empty, mismatch):
+            path.parent.mkdir()
+        empty.write_bytes(b'')
+        mismatch.write_bytes((Path(valid['output']) / 'task.json').read_bytes())
+        mismatched_bytes = mismatch.read_bytes()
+
+        for script in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v34.py'):
+            with self.subTest(script=script):
+                view = self.cli('--workspace', self.workspace, 'status', script=script)
+                self.assertEqual({row['task_id'] for row in view['recent_tasks']},
+                                 {valid['task_id'], current['task_id']})
+                warnings = {row['task_id']: row['error'] for row in view['status_warnings']}
+                self.assertEqual(warnings.keys(), {empty_id, other_id})
+                self.assertTrue(all('无法读取批次记录' in error for error in warnings.values()))
+                self.assertIn('任务日志与本批不符', warnings[other_id])
+                self.assertEqual(empty.read_bytes(), b'')
+                self.assertEqual(mismatch.read_bytes(), mismatched_bytes)
+
     def test_prefixed_legacy_command_and_explicit_old_rename_record(self):
         destination = self.photos / 'Red approved.png'
         order = self.base / 'legacy manifest.json'
@@ -634,13 +973,15 @@ runpy.run_path(str(entry), run_name='__main__')
         order.write_text(json.dumps(manifest), encoding='utf8')
         checked = self.cli('--workspace', self.workspace, 'check', '--root', self.photos, '--order', order)
         self.assertEqual(checked['status'], 'passed')
-        task = self.cli(f'--workspace={self.workspace}', 'rename', '--root', self.photos, '--order', order)
-        self.assertEqual(task['status'], 'renamed')
-        self.assertTrue(destination.is_file())
-        restored = self.cli('--workspace', self.workspace, 'undo', '--record', task['rename_record'])
-        self.assertEqual(restored['status'], 'undone')
-        self.assertTrue(self.original.is_file())
-        self.assertFalse(destination.exists())
+        for script in ('workflow_v34.py', 'workflow.py'):
+            with self.subTest(script=script):
+                task = self.cli(f'--workspace={self.workspace}', 'rename', '--root', self.photos, '--order', order)
+                self.assertEqual(task['status'], 'renamed')
+                self.assertTrue(destination.is_file())
+                restored = self.cli('--workspace', self.workspace, 'undo', '--record', task['rename_record'], script=script)
+                self.assertEqual(restored['status'], 'undone')
+                self.assertTrue(self.original.is_file())
+                self.assertFalse(destination.exists())
 
     def test_current_undo_by_record_preserves_archived_locations(self):
         extra = self.photos / 'unassigned.png'
@@ -702,21 +1043,32 @@ sys.path.insert(0, sys.argv[1])
 import pipeline_v3
 from workflow_v34 import main
 record = Path(sys.argv[2])
+boundary = sys.argv[3]
 save = pipeline_v3.durable_json
+move_picture = pipeline_v3.move_picture_verified
 def interrupt(path, data):
-    if path == record and data.get('status') == 'undone':
+    if boundary == 'saved' and path == record and data.get('status') == 'undone':
         os._exit(73)
     save(path, data)
-sys.argv = ['workflow_v34', *sys.argv[3:]]
-with patch.object(pipeline_v3, 'durable_json', interrupt):
+def interrupt_rename(source, target, entry):
+    renamed = move_picture(source, target, entry)
+    if boundary == 'staged' and source.name == 'Red-1.png' and Path(target).suffix == '.tmp':
+        os._exit(73)
+    return renamed
+sys.argv = ['workflow_v34', *sys.argv[4:]]
+with (patch.object(pipeline_v3, 'durable_json', interrupt),
+      patch.object(pipeline_v3, 'move_picture_verified', interrupt_rename)):
     raise SystemExit(main())
 """
-                    run = subprocess.run(
-                        [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), first['record'],
-                         '--workspace', str(self.workspace), 'undo', '--task', first_id],
-                        capture_output=True, encoding='utf-8', timeout=30,
-                    )
-                    self.assertEqual(run.returncode, 73, run.stdout + run.stderr)
+                    for boundary in ('staged', 'saved'):
+                        run = subprocess.run(
+                            [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), first['record'], boundary,
+                             '--workspace', str(self.workspace), 'undo', '--task', first_id],
+                            capture_output=True, encoding='utf-8', timeout=30,
+                        )
+                        self.assertEqual(run.returncode, 73, run.stdout + run.stderr)
+                        if boundary == 'staged':
+                            self.assertEqual(self.pipeline.session_batch_links(sid)['pending_job'], first_id)
                     self.assertEqual(self.pipeline.task(first_id)['status'], 'undone')
                     restored = self.sessions.load(sid)
                 else:
@@ -732,6 +1084,187 @@ with patch.object(pipeline_v3, 'durable_json', interrupt):
                 self.assertIsNone(cleared['last_job'])
                 self.assertEqual(cleared['files'][0]['source_path'], str(self.original))
                 self.assertTrue(self.original.is_file())
+
+    def test_retained_undo_cannot_move_archives_back_for_a_modern_batch(self):
+        extra = self.photos / 'not assigned.png'
+        Image.new('RGB', (3, 2), 'blue').save(extra)
+        state = self.sessions.open_root(self.photos)
+        task = self.cli('--workspace', self.workspace, 'run', '--session', state['session_id'], '--only-organize')
+        self.assertEqual(task['status'], 'organized')
+        archive, = map(Path, task['archive_roots'])
+        archived = archive / extra.name
+        saved = self.sessions.file(state['session_id']).read_bytes()
+        record = Path(task['record'])
+        frozen = record.read_bytes()
+        for script in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py'):
+            with self.subTest(old_script=script):
+                denied = self.cli('--workspace', self.workspace, 'undo', '--task', task['task_id'], script=script, expect=2)
+                self.assertIn('当前图序CLI', denied['error'])
+                self.assertEqual(self.sessions.file(state['session_id']).read_bytes(), saved)
+                self.assertEqual(record.read_bytes(), frozen)
+                self.assertTrue(archived.is_file())
+                self.assertFalse(extra.exists())
+
+        self.cli('--workspace', self.workspace, 'undo', '--task', task['task_id'])
+        self.assertTrue(self.original.is_file())
+        self.assertTrue(archived.is_file())
+        self.assertFalse(extra.exists())
+
+    def test_v30_undo_target_collision_leaves_current_draft_editable(self):
+        original_hash = sha256(self.original)
+        state = self.sessions.open_root(self.photos)
+        sid = state['session_id']
+        legacy = OriginalPipeline(self.sessions)
+        organized = legacy.start(legacy.prepare(sid, 'organize')['preview_id'], background=False)
+        self.assertEqual(organized['status'], 'organized')
+        job_id = organized['task_id']
+        renamed = self.photos / 'Red-1.png'
+        self.assertEqual(sha256(renamed), original_hash)
+        self.assertFalse(self.original.exists())
+        Image.new('RGB', (3, 2), 'darkred').save(self.original)
+        occupant_hash = sha256(self.original)
+        self.assertNotEqual(occupant_hash, original_hash)
+        drops = Drops(self.sessions)
+        append = drops.preview([str(self.original)], sid)
+        self.assertEqual(drops.apply(append['preview_id'])['added_count'], 1)
+
+        record = Path(organized['record'])
+        journal = record.with_name('task.json')
+        clean = record.read_bytes(), journal.read_bytes()
+        denied = self.cli('--workspace', self.workspace, 'undo', '--task', job_id, expect=2)
+        self.assertIn('目标名称已被其他文件占用', denied['error'])
+        self.assertEqual((record.read_bytes(), journal.read_bytes()), clean)
+        self.assertEqual((sha256(self.original), sha256(renamed)), (occupant_hash, original_hash))
+        self.assertIsNone(self.pipeline.session_batch_links(sid)['pending_job'])
+
+        worker = r"""
+import os
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from workflow_v34 import main
+sys.argv = ['workflow_v34', *sys.argv[2:]]
+def exit_before_transition(*args):
+    os._exit(73)
+with patch('pipeline_v3.transition', exit_before_transition):
+    raise SystemExit(main())
+"""
+        child = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS),
+             '--workspace', str(self.workspace), 'undo', '--task', job_id],
+            capture_output=True, encoding='utf-8', timeout=30,
+        )
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+        self.assertEqual(json.loads(journal.read_bytes())['undo_worker_lock'], 'organize')
+        status = self.cli('--workspace', self.workspace, 'status', '--session', sid)
+        self.assertIsNone(status['session_batches']['pending_job'])
+        self.assertEqual((record.read_bytes(), journal.read_bytes()), clean)
+
+        draft = self.sessions.load(sid)
+        rows = [{**row, 'position': 4} if row['source_path'] == str(self.original) else row for row in draft['files']]
+        edited = self.sessions.update(sid, {'revision': draft['revision'], 'layout': rows, 'display': 'slots'})
+        self.assertEqual(edited['files'], rows)
+        self.assertEqual(edited['display'], 'slots')
+        extra = self.photos / 'Blue.png'
+        Image.new('RGB', (3, 2), 'blue').save(extra)
+        supplement = drops.preview([str(extra)], sid)
+        self.assertEqual(drops.apply(supplement['preview_id'])['added_count'], 1)
+
+    def test_v30_undo_accepts_an_unregistered_neighbor_and_refuses_occupied_names(self):
+        state = self.sessions.open_root(self.photos)
+        task = self.cli('run', '--workspace', self.workspace, '--session', state['session_id'], '--only-organize',
+                        script='workflow.py')
+        self.assertEqual(task['status'], 'organized', task)
+        neighbor = self.photos / 'Green neighbor.png'
+        Image.new('RGB', (4, 3), 'green').save(neighbor)
+        neighbor_id, neighbor_bytes = neighbor.stat().st_ino, neighbor.read_bytes()
+        self.original.write_bytes(neighbor_bytes)
+        args = ('undo', '--workspace', self.workspace, '--task', task['task_id'])
+        self.assertTrue(self.cli(*args, expect=2, script='workflow.py')['error'])
+        self.assertEqual(self.original.read_bytes(), neighbor_bytes)
+        self.original.unlink()
+        result = self.cli(*args, script='workflow.py')
+        self.assertEqual(result['status'], 'undone')
+        restored = self.sessions.load(result['session_id'])
+        self.assertEqual([row['source_path'] for row in restored['files']], [str(self.original)])
+        self.assertEqual(sha256(self.original), state['files'][0]['sha256'])
+        self.assertEqual((neighbor.stat().st_ino, neighbor.read_bytes()), (neighbor_id, neighbor_bytes))
+
+    def test_v30_undo_restores_files_without_replacing_newer_draft_edits(self):
+        extra = self.photos / 'Red 99.png'
+        Image.new('RGB', (3, 2), 'darkred').save(extra)
+        original_hash = sha256(self.original)
+        extra_hash = sha256(extra)
+        state = self.sessions.open_root(self.photos)
+        sid = state['session_id']
+        self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'position': None} if row['source_path'] == str(extra) else row for row in state['files']
+        ]})
+        legacy = OriginalPipeline(self.sessions)
+        organized = legacy.start(legacy.prepare(sid, 'organize')['preview_id'], background=False)
+        self.assertEqual(organized['status'], 'organized', organized)
+        self.assertEqual(organized['version'], '3.0.0')
+        archive, = map(Path, organized['archive_roots'])
+        self.assertEqual(sha256(archive / extra.name), extra_hash)
+        self.assertFalse(self.original.exists())
+
+        external = self.base / 'Blue (2).png'
+        Image.new('RGB', (3, 2), 'blue').save(external)
+        drops = Drops(self.sessions)
+        appended = drops.apply(drops.preview([str(external)], sid)['preview_id'])['session']
+        self.assertEqual(appended['history'], [organized['task_id']])
+        edited = self.sessions.update(sid, {'revision': appended['revision'], 'layout': [
+            {**row, 'position': 4 if row['color'] == 'Blue' else (5 if row['position'] == 1 else 7)}
+            for row in appended['files']
+        ], 'display': 'slots', 'active_color': 'Blue'})
+        before = self.sessions.load(sid)
+        self.assertEqual(edited['revision'], before['revision'])
+        self.assertEqual(before['history'], [organized['task_id']])
+
+        restored = self.cli('--workspace', self.workspace, 'undo', '--task', organized['task_id'])
+        self.assertEqual(restored['revision'], before['revision'] + 1)
+        self.assertEqual(restored['history'], [])
+        self.assertIsNone(restored['last_job'])
+        self.assertEqual(restored['archive_roots'], [])
+        self.assertEqual(sha256(self.original), original_hash)
+        self.assertEqual(sha256(extra), extra_hash)
+        self.assertFalse((archive / extra.name).exists())
+        paths = {str(self.photos / 'Red-1.png'): str(self.original), str(archive / extra.name): str(extra)}
+        expected_rows = [{**row, 'source_path': paths.get(row['source_path'], row['source_path'])}
+                         for row in before['files']]
+        self.assertEqual(restored['files'], expected_rows)
+        for field in ('drop_receipts', 'display', 'active_color', 'scope', 'product', 'catalog_version'):
+            self.assertEqual(restored[field], before[field], field)
+        self.sessions.verify(self.sessions.load(sid))
+
+    def test_v30_full_undo_still_requires_undoing_a_later_archive_move(self):
+        blue = self.photos / 'Blue-1.png'
+        Image.new('RGB', (3, 2), 'blue').save(blue)
+        state = self.sessions.open_root(self.photos)
+        sid = state['session_id']
+        legacy = OriginalPipeline(self.sessions)
+        named = legacy.start(legacy.prepare(sid, 'organize')['preview_id'], background=False)
+        draft = self.sessions.load(sid)
+        self.sessions.update(sid, {'revision': draft['revision'], 'layout': [
+            {**row, 'position': None} if row['color'] == 'Red' else row for row in draft['files']
+        ]})
+        archived = legacy.start(legacy.prepare(sid, 'organize')['preview_id'], background=False)
+        self.assertEqual((named['status'], archived['status']), ('organized', 'organized'))
+        operation, = json.loads(Path(archived['record']).read_text(encoding='utf-8'))['entries']
+        moved = Path(operation['new'])
+        self.assertEqual(moved.name, Path(operation['old']).name)
+        self.assertTrue(moved.is_file())
+        links = self.pipeline.session_batch_links(sid)
+        self.assertEqual((links['undo_job'], links['undo_kind']), (archived['task_id'], 'organize'))
+        rejected = self.cli('--workspace', self.workspace, 'undo', '--task', named['task_id'], expect=2)
+        self.assertIn('请先撤销较新的整理批次', rejected['error'])
+        self.assertTrue(moved.is_file())
+
+        self.cli('--workspace', self.workspace, 'undo', '--task', archived['task_id'])
+        self.assertFalse(moved.exists())
+        self.assertEqual(self.pipeline.session_batch_links(sid)['undo_job'], named['task_id'])
+        self.cli('--workspace', self.workspace, 'undo', '--task', named['task_id'])
+        self.assertTrue(self.original.is_file())
 
     def test_ordinary_undo_can_restore_a_name_in_a_later_archive(self):
         other = self.photos / 'Red 99.png'

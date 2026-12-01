@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,7 +17,7 @@ from openpyxl import Workbook
 SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', Path(__file__).resolve().parents[1] / 'app/scripts')).resolve()
 sys.path.insert(0, str(SCRIPTS))
 
-from image_zip import load_json, sha256
+from image_zip import load_json, sha256, write_archives
 from rename_files import durable_json
 
 
@@ -77,6 +78,117 @@ class LegacyPackageStatusTests(unittest.TestCase):
         durable_json(mapping, {'Red': ['SYNTH00001']})
         return photo, order_path, mapping
 
+    def test_legacy_package_records_the_selected_temporary_workbook_sheet(self):
+        from image_zip import recover_legacy_package
+
+        workbook = self.base / 'mapping.xlsx'
+        book = Workbook()
+        for sheet, asin in ((book.active, 'SYNTH00001'), (book.create_sheet('Chosen'), 'SYNTH00002')):
+            sheet.append(('SKU', 'ASIN'))
+            sheet.append(('ME42-Red-S', asin))
+        book.save(workbook)
+        book.close()
+        for version in (1, 2):
+            photo, order, fallback = self.inputs(version)
+            cmd = ('package', '--workspace', self.workspace, '--root', photo.parent, '--order', order)
+            for flags in (('--mapping', fallback, '--sheet', 'Chosen'), ('--sheet', 'Chosen'),
+                          ('--mapping', workbook, '--sheet', 'Missing'), ('--mapping', workbook, '--sku-column', '0')):
+                self.run_command('workflow_v34.py', *cmd, *flags, expect=2)
+            task = self.run_command('workflow_v34.py', *cmd, '--mapping', workbook, '--sheet', 'Chosen')
+            folder = Path(task['zip_output'])
+            self.assertEqual(task['mapping_sheet'], 'Chosen')
+            self.assertEqual(task['package_confirmation']['mapping_sheet'], 'Chosen')
+            with ZipFile(folder / task['packages'][0]['name']) as archive:
+                self.assertEqual(archive.namelist(), ['SYNTH00002.MAIN.png'])
+                self.assertEqual(archive.read(archive.namelist()[0]), photo.read_bytes())
+            self.assertIsNotNone(recover_legacy_package(Path(task['output']), task))
+            self.assertIsNone(recover_legacy_package(Path(task['output']), dict(task, mapping_sheet='Other')))
+
+    def test_legacy_bare_inventory_is_verified_and_never_selected_as_a_photo(self):
+        from session_v34 import Sessions
+
+        report = self.base / 'products.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tSYNTH00001\n', encoding='utf8')
+        self.run_command('workflow_v34.py', 'catalog', '--workspace', self.workspace, '--source', report)
+        for version in (1, 2):
+            with self.subTest(version=version):
+                photo, manifest, mapping = self.inputs(version)
+                root = photo.parent
+                extras = [root / 'jpg', root / '.PNG']
+                order = json.loads(manifest.read_bytes())
+                order['tool_version'] = f'{version}.0.0'
+                for extra in extras:
+                    extra.write_bytes(b'old non-photo')
+                    stat = extra.stat()
+                    order['files'].append({'path': extra.name, 'size': stat.st_size, 'sha256': sha256(extra),
+                                           'file_id': [stat.st_dev, stat.st_ino]})
+                retained = order['groups'][0]['excluded'] if version == 1 else order['untouched']
+                retained.extend(f.name for f in extras)
+                if version == 2:
+                    order.update(operation='order-and-rename', renames=[{'source': photo.name, 'target': 'Red-1.png'}])
+                    order['groups'][0]['slots'] = {photo.name: 'MAIN'}
+                durable_json(manifest, order)
+                common = ('--workspace', self.workspace, '--root', root, '--order', manifest)
+                cmd = ('package', *common, '--mapping', mapping)
+                task = self.run_command('workflow_v34.py', *cmd)
+                with ZipFile(Path(task['zip_output']) / task['packages'][0]['name']) as archive:
+                    self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+                sessions = Sessions(self.workspace)
+                state = sessions.open_root(root)
+                imported = sessions.import_order(state['session_id'], order, save=False)
+                self.assertEqual([Path(f['source_path']).name for f in imported['files']], [photo.name])
+                draft = json.loads(json.dumps(order))
+                draft['kind'] = 'draft'
+                for row in draft['files']:
+                    row.pop('file_id', None)  # Old browser exports only include relative path, size and digest.
+                if version == 1:
+                    draft['unassigned'] = [extras[0].name]
+                    draft['groups'][0]['excluded'].remove(extras[0].name)
+                    draft['membership'] = {photo.name: 'red', extras[0].name: None, extras[1].name: 'red'}
+                self.assertEqual(len(sessions.import_order(state['session_id'], draft, save=False)['files']), 1)
+                for edit in ('selected', 'foreign', 'new-format', 'new-member', 'changed', 'identity'):
+                    edited = json.loads(json.dumps(order))
+                    extra = extras[0]
+                    if edit == 'selected':
+                        edited['groups'][0]['order'].append(extra.name)
+                    elif edit == 'foreign':
+                        outside = root.parent / 'jpg'
+                        outside.write_bytes(extra.read_bytes())
+                        edited['files'][1]['path'] = '../jpg'
+                        target = edited['groups'][0]['excluded'] if version == 1 else edited['untouched']
+                        target[0] = '../jpg'
+                    elif edit == 'new-format':
+                        edited['inventory_policy'] = 'photo-suffix'
+                    elif edit == 'new-member':
+                        (root / 'BMP').write_bytes(b'not previously present')
+                    elif edit == 'changed':
+                        extra.write_bytes(b'bad non-photo')
+                    else:
+                        edited['files'][1]['file_id'][1] += 1
+                    durable_json(manifest, edited)
+                    self.run_command('workflow_v34.py', *cmd, expect=2)
+                    with self.assertRaises(ValueError):
+                        sessions.import_order(state['session_id'], edited, save=False)
+                    if version == 2:
+                        self.run_command('workflow_v34.py', 'rename', *common, expect=2)
+                        self.assertTrue(photo.exists())
+                    if edit == 'new-member':
+                        (root / 'BMP').unlink()
+                    elif edit == 'changed':
+                        extra.write_bytes(b'old non-photo')
+                durable_json(manifest, order)
+                if version == 2:
+                    advanced = dict(order, operation='rename-only')
+                    durable_json(manifest, advanced)
+                    self.run_command('workflow_v34.py', 'check', *common)
+                    advanced['renames'] = [{'source': extras[0].name, 'target': 'changed'}]
+                    durable_json(manifest, advanced)
+                    self.run_command('workflow_v34.py', 'rename', *common, expect=2)
+                    durable_json(manifest, order)
+                    self.run_command('workflow_v34.py', 'rename', *common)
+                    self.assertTrue((root / 'Red-1.png').is_file())
+                self.assertTrue(all(f.read_bytes() == b'old non-photo' for f in extras))
+
     def stop_child_command(self, photo, order, mapping, gate=None):
         return [sys.executable, '-B', '-X', 'utf8', '-c', AFTER_BUILD, str(SCRIPTS),
                 str(gate) if gate else '', 'package', '--root', str(photo.parent),
@@ -91,6 +203,176 @@ class LegacyPackageStatusTests(unittest.TestCase):
     def status(self, job_id, script='workflow.py'):
         records = self.run_command(script, 'status', '--workspace', self.workspace)['recent_tasks']
         return next(row for row in records if row['task_id'] == job_id)
+
+    def activate_product_report(self):
+        report = self.base / 'products.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tSYNTH00001\nME43-Red-S\tSYNTH00002\n', encoding='utf8')
+        preview = self.run_command('workflow_v34.py', 'report-preview', '--workspace', self.workspace, '--source', report)
+        return self.run_command('workflow_v34.py', 'report-apply', '--workspace', self.workspace,
+                                '--preview-id', preview['preview_id'])['version']
+
+    def test_standalone_package_uses_the_default_workspace_product_confirmation(self):
+        from drops_v34 import Drops
+        from session_v34 import Sessions
+
+        stand_alone = self.base / 'isolated checkout' / 'app' / 'scripts'
+        shutil.copytree(SCRIPTS, stand_alone, ignore=shutil.ignore_patterns('__pycache__'))
+        self.workspace = stand_alone.parents[1] / '.local' / 'workspace'
+        self.activate_product_report()
+        primary, order, mapping = self.inputs(2)
+        args = ('--root', primary.parent, '--order', order, '--mapping', mapping)
+        output = self.base / 'output'
+        entry = stand_alone / 'image_zip.py'
+        original = self.run_command(entry, 'build', *args, '--output', output)
+        previous = Path(original['output']) / original['packages'][0]['name']
+        receipt = previous.read_bytes()
+        drops = Drops(Sessions(self.workspace))
+        state = drops.apply(drops.preview([str(primary)])['preview_id'])['session']
+        self.run_command('workflow_v34.py', 'confirm-product', '--workspace', self.workspace,
+                         '--session', state['session_id'], '--sku', 'ME43')
+        for route in (('check',), ('build', '--output', output)):
+            failure = self.run_command(entry, *route, *args, expect=2)
+            self.assertIn('入包图片已确认属于其他款号（ME43）', failure['error'])
+        self.assertEqual(list(output.rglob('*.zip')), [previous])
+        self.assertEqual(previous.read_bytes(), receipt)
+
+    def test_compound_color_after_underscore_cannot_disappear_from_slot_output(self):
+        report = self.base / 'products.tsv'
+        report.write_text('seller-sku\tasin1\nME25-Dark-Blue-S\tSYNTH00001\n', encoding='utf8')
+
+        def cli(*args, expect=0):
+            return self.run_command('workflow_v34.py', *args, '--workspace', self.workspace, expect=expect)
+
+        report_id = cli('report-preview', '--source', report)['preview_id']
+        cli('report-apply', '--preview-id', report_id)
+        root = self.base / 'ME25'
+        root.mkdir()
+        Image.new('RGB', (7, 5), 'navy').save(root / 'Dark-Blue-1.png')
+        sid = cli('open', '--root', root)['session_id']
+        book = Workbook()
+        self.addCleanup(book.close)
+        mapping = self.base / 'ambiguous.xlsx'
+        for row in (('SKU', 'ASIN'), ('ME25-Dark-Blue-S', 'SYNTH00001'), ('ME25_Dark-Blue-M', 'SYNTH00002')):
+            book.active.append(row)
+        book.save(mapping)
+        args = ('--session', sid, '--mapping', mapping, '--sku', 'ME25', '--output-root', self.base)
+        for route in ('preview', 'slot-preview'):
+            self.assertIn('ME25_Dark-Blue-M', cli(route, *args, expect=2)['error'])
+        self.assertFalse(list(self.base.rglob('*.zip')))
+        book.active['A3'] = 'ME25-Dark-Blue-M'
+        book.save(mapping)
+        task = cli('slot-run', *args)
+        with ZipFile(task['zip_files'][0]) as archive:
+            self.assertEqual(set(archive.namelist()), {'SYNTH00001.MAIN.png', 'SYNTH00002.MAIN.png'})
+
+    def test_legacy_package_checks_only_published_photos_against_saved_product_evidence(self):
+        from drops_v34 import Drops
+        from session_v34 import Sessions
+
+        revision = self.activate_product_report()
+        drops = Drops(Sessions(self.workspace))
+        for version, entry in ((1, 'workflow.py'), (2, 'workflow_v34.py')):
+            with self.subTest(version=version):
+                primary, order_path, mapping_path = self.inputs(version)
+                root = primary.parent
+                foreign = (root / 'images' if version == 1 else root) / 'Red-2.png'
+                foreign.parent.mkdir(exist_ok=True)
+                Image.new('RGB', (9, 6), 'blue').save(foreign)
+                relative = foreign.relative_to(root).as_posix()
+                order = load_json(order_path)
+                order['catalog_version'] = revision
+                order['files'].append({'path': relative, 'size': foreign.stat().st_size, 'sha256': sha256(foreign)})
+                group = order['groups'][0]
+                group['order'].append(relative)
+                durable_json(order_path, order)
+
+                args = ('package', '--workspace', self.workspace, '--root', root, '--order', order_path)
+                earlier = self.run_command(entry, *args)
+                previous = Path(earlier['zip_output']) / earlier['packages'][0]['name']
+                receipt = sha256(previous), previous.stat().st_ino, previous.stat().st_mtime_ns
+                selected = drops.apply(drops.preview([str(foreign)])['preview_id'])['session']
+                self.run_command('workflow_v34.py', 'confirm-product', '--workspace', self.workspace,
+                                 '--session', selected['session_id'], '--sku', 'ME43')
+                workbook = Workbook()
+                workbook.active.append(['SKU', 'asin1'])
+                workbook.active.append(['ME42-Red-S', 'SYNTH00001'])
+                excel = mapping_path.with_suffix('.xlsx')
+                workbook.save(excel)
+                for mapping in ((), ('--mapping', mapping_path), ('--mapping', excel)):
+                    failed = self.run_command(entry, *args, *mapping, expect=2)
+                    self.assertIn('入包图片已确认属于其他款号（ME43）', failed['error'])
+                    self.assertIn('当前图序草稿', failed['error'])
+                self.assertEqual(self.status(earlier['task_id'], 'workflow_v34.py')['zip_output'], str(previous.parent))
+                self.assertEqual((sha256(previous), previous.stat().st_ino, previous.stat().st_mtime_ns), receipt)
+
+                group['order'].remove(relative)
+                if version == 1:
+                    group['excluded'].append(relative)
+                else:
+                    order['untouched'].append(relative)
+                durable_json(order_path, order)
+                clean = self.run_command(entry, *args, '--mapping', mapping_path)
+                with ZipFile(Path(clean['zip_output']) / clean['packages'][0]['name']) as archive:
+                    self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+                    self.assertEqual(archive.read('SYNTH00001.MAIN.png'), primary.read_bytes())
+                self.assertEqual(sha256(foreign), order['files'][-1]['sha256'])
+                if version == 2:
+                    order.pop('product')
+                    order.pop('catalog_version')
+                    durable_json(order_path, order)
+                    unbound = self.run_command(entry, *args, '--mapping', mapping_path)
+                    self.assertEqual(unbound['status'], 'packaged')
+
+    def test_legacy_package_rechecks_external_source_confirmation_before_publishing(self):
+        from drops_v34 import Drops
+        from session_v34 import Sessions
+
+        self.activate_product_report()
+        primary, order_path, mapping = self.inputs(2)
+        source = self.base / 'ME42 source' / 'Red-2.png'
+        source.parent.mkdir()
+        Image.new('RGB', (9, 6), 'blue').save(source)
+        sessions = Sessions(self.workspace)
+        source_state = sessions.open_root(source.parent)
+        target = sessions.open_root(primary.parent)
+        drops = Drops(sessions)
+        uploaded = drops.apply(drops.preview([str(source)], target['session_id'])['preview_id'])['session']
+        copied = next(Path(row['source_path']) for row in uploaded['files'] if row.get('drop_origin'))
+        order = load_json(order_path)
+        relative = copied.relative_to(primary.parent).as_posix()
+        order['files'].append({'path': relative, 'size': copied.stat().st_size, 'sha256': sha256(copied)})
+        order['groups'][0]['order'].append(relative)
+        durable_json(order_path, order)
+        script = '''
+import subprocess
+import sys
+from pathlib import Path
+scripts, workspace, source_session, *args = sys.argv[1:]
+sys.path.insert(0, scripts)
+import image_zip
+from workflow import main
+write_archives = image_zip.write_archives
+
+def confirm_during_build(*args, **kwargs):
+    packages = write_archives(*args, **kwargs)
+    subprocess.run([sys.executable, '-B', '-X', 'utf8', str(Path(scripts) / 'workflow_v34.py'),
+                    'confirm-product', '--workspace', workspace, '--session', source_session,
+                    '--sku', 'ME43'], check=True, capture_output=True)
+    return packages
+
+image_zip.write_archives = confirm_during_build
+raise SystemExit(main(args))
+'''
+        child = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', script, str(SCRIPTS), str(self.workspace),
+                                source_state['session_id'], 'package', '--workspace', str(self.workspace),
+                                '--root', str(primary.parent), '--order', str(order_path), '--mapping', str(mapping)],
+                               capture_output=True, encoding='utf8', check=False, timeout=15)
+        self.assertEqual(child.returncode, 2, child.stdout + child.stderr)
+        self.assertIn('入包图片已确认属于其他款号（ME43）', json.loads(child.stdout)['error'])
+        report, = (self.workspace / 'tasks').glob('*/packages/*/report.json')
+        self.assertEqual(load_json(report)['status'], 'failed')
+        self.assertEqual(list(report.parent.glob('*.zip')), [])
+        self.assertEqual(copied.read_bytes(), source.read_bytes())
 
     def test_completed_v1_and_v2_reports_are_adopted_after_hard_exit(self):
         for version in (1, 2):
@@ -214,6 +496,58 @@ raise SystemExit(workflow.main(sys.argv[2:]))
         self.assertEqual((partial.read_bytes(), partial.stat().st_ino, partial.stat().st_mtime_ns), before)
         self.assertTrue(photo.is_file())
 
+    def test_legacy_package_failure_preserves_unrelated_partial_file(self):
+        photo, order, mapping = self.inputs(version=2)
+        script = '''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import image_zip
+from workflow import main
+
+write_archives = image_zip.write_archives
+def write_and_change_input(entries, folder, *args, **kwargs):
+    packages = write_archives(entries, folder, *args, **kwargs)
+    (Path(folder) / 'unrelated.partial').write_bytes(b'outside this task')
+    Path(sys.argv[2]).write_text('{"Red": ["SYNTH00002"]}', encoding='utf-8')
+    return packages
+
+image_zip.write_archives = write_and_change_input
+raise SystemExit(main(sys.argv[3:]))
+'''
+        child = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', script, str(SCRIPTS), str(mapping),
+                                'package', '--root', str(photo.parent), '--order', str(order),
+                                '--mapping', str(mapping), '--workspace', str(self.workspace)],
+                               capture_output=True, encoding='utf8', timeout=15)
+        self.assertEqual(child.returncode, 2, child.stdout + child.stderr)
+        self.assertIn('打包输入文件发生变化', json.loads(child.stdout)['error'])
+        report_path, = (self.workspace / 'tasks').glob('*/packages/*/report.json')
+        self.assertEqual(load_json(report_path)['status'], 'failed')
+        self.assertEqual((report_path.parent / 'unrelated.partial').read_bytes(), b'outside this task')
+        self.assertEqual(list(report_path.parent.glob('*.zip')), [])
+        self.assertTrue(photo.is_file())
+
+    def test_legacy_zip_exclusive_creation_preserves_a_late_occupant(self):
+        photo, _, _ = self.inputs(version=2)
+        output = self.base / 'zip output'
+        output.mkdir()
+        partial = output / 'images-001.zip.partial'
+        exists = Path.exists
+
+        def occupy_after_check(path):
+            result = exists(path)
+            if path == partial and not result:
+                path.write_bytes(b'created by a different task')
+            return result
+
+        entry = {'source': photo.name, 'target': 'SYNTH00001.MAIN.png',
+                 'size': photo.stat().st_size, 'sha256': sha256(photo)}
+        with patch.object(Path, 'exists', occupy_after_check):
+            with self.assertRaises(FileExistsError):
+                write_archives([entry], output, lambda _: photo)
+        self.assertEqual(partial.read_bytes(), b'created by a different task')
+        self.assertEqual(list(output.glob('*.zip')), [])
+
     def test_standalone_excel_mapping_uses_the_confirmed_product(self):
         photo, order, _ = self.inputs(version=2)
         workbook = Workbook()
@@ -223,7 +557,7 @@ raise SystemExit(workflow.main(sys.argv[2:]))
         mapping = self.base / 'mapping.xlsx'
         workbook.save(mapping)
         workbook.close()
-        args = ('check', '--root', photo.parent, '--order', order, '--mapping', mapping)
+        args = ('check', '--workspace', self.workspace, '--root', photo.parent, '--order', order, '--mapping', mapping)
         self.assertEqual(self.run_command('image_zip.py', *args)['entries'][0]['asin'], 'SYNTH00001')
         self.assertEqual(self.run_command('image_zip.py', *args, '--spu', 'ME42')['entries'][0]['asin'], 'SYNTH00001')
         error = self.run_command('image_zip.py', *args, '--spu', 'ME43', expect=2)

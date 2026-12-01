@@ -1,13 +1,11 @@
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const path = require('node:path');
-const test = require('node:test');
+const nodeTest = require('node:test');
 const vm = require('node:vm');
 
-const app = readFileSync(path.join(__dirname, '../app/assets/app-v32.js'), 'utf8');
-const source = app.slice(app.indexOf('const reportDialog ='), app.indexOf("$('switch-catalog').onclick"));
-
-function dialogFixture() {
+function dialogFixture(app) {
+  const source = app.slice(app.indexOf('const reportDialog ='), app.indexOf("$('switch-catalog').onclick"));
   const controls = ['report-path', 'report-sheet', 'report-sku', 'report-asin', 'report-select',
     'report-preview', 'report-apply', 'report-close'];
   const elements = new Map();
@@ -49,8 +47,17 @@ function report(id, extra = {}) {
     ...extra};
 }
 
-test('only the newest preview for the current path can enable confirmation', async () => {
-  const {$, calls} = dialogFixture();
+function test(name, run) {
+  for (const version of ['v31', 'v32']) {
+    nodeTest(version + ' ' + name, () => {
+      const app = readFileSync(path.join(__dirname, '../app/assets', 'app-' + version + '.js'), 'utf8');
+      return run(() => dialogFixture(app));
+    });
+  }
+}
+
+test('only the newest preview for the current path can enable confirmation', async fixture => {
+  const {$, calls} = fixture();
   $('report-button').onclick();
   $('report-path').value = 'Old.xlsx';
   const old = $('report-preview').onclick();
@@ -74,8 +81,8 @@ test('only the newest preview for the current path can enable confirmation', asy
   assert.equal(calls.length, 3);
 });
 
-test('a sheet or column change invalidates its pending response and the reopened dialog', async () => {
-  const {$, dialog, calls} = dialogFixture();
+test('a sheet or column change invalidates its pending response and the reopened dialog', async fixture => {
+  const {$, dialog, calls} = fixture();
   $('report-button').onclick();
   $('report-path').value = 'Multiple.xlsx';
   const initial = $('report-preview').onclick();
@@ -106,8 +113,8 @@ test('a sheet or column change invalidates its pending response and the reopened
   assert.doesNotMatch($('report-summary').textContent, /closed-dialog/);
 });
 
-test('a blank worksheet exposes available sheets without arming the confirmation', async () => {
-  const {$, calls} = dialogFixture();
+test('a blank worksheet exposes available sheets without arming the confirmation', async fixture => {
+  const {$, calls} = fixture();
   $('report-button').onclick();
   $('report-path').value = 'Multiple.xlsx';
   const empty = $('report-preview').onclick();
@@ -126,8 +133,8 @@ test('a blank worksheet exposes available sheets without arming the confirmation
   assert.equal($('report-apply').disabled, false);
 });
 
-test('an invalid worksheet keeps its headers visible and lets a different sheet be approved', async () => {
-  const {$, calls} = dialogFixture();
+test('an invalid worksheet keeps its headers visible and lets a different sheet be approved', async fixture => {
+  const {$, calls} = fixture();
   $('report-button').onclick();
   $('report-path').value = 'Multiple.xlsx';
   const invalid = $('report-preview').onclick();
@@ -151,8 +158,8 @@ test('an invalid worksheet keeps its headers visible and lets a different sheet 
   assert.equal($('report-apply').disabled, false);
 });
 
-test('apply locks the approved selection and submits its preview exactly once', async () => {
-  const {$, dialog, controls, events, calls, notices} = dialogFixture();
+test('apply locks the approved selection and submits its preview exactly once', async fixture => {
+  const {$, dialog, controls, events, calls, notices} = fixture();
   $('report-button').onclick();
   $('report-path').value = 'Report.xlsx';
   const found = $('report-preview').onclick();
@@ -180,8 +187,8 @@ test('apply locks the approved selection and submits its preview exactly once', 
   assert.match(notices[0], /新报告已启用/);
 });
 
-test('an old picker response cannot replace a newer manually entered path', async () => {
-  const {$, calls} = dialogFixture();
+test('an old picker response cannot replace a newer manually entered path', async fixture => {
+  const {$, calls} = fixture();
   $('report-button').onclick();
   const selecting = $('report-select').onclick();
   $('report-path').value = 'Manually selected.xlsx';
@@ -192,8 +199,8 @@ test('an old picker response cannot replace a newer manually entered path', asyn
   assert.equal($('report-apply').disabled, true);
 });
 
-test('a failed apply requires a fresh report preview', async () => {
-  const {$, dialog, calls} = dialogFixture();
+test('a failed apply requires a fresh report preview', async fixture => {
+  const {$, dialog, calls} = fixture();
   $('report-button').onclick();
   $('report-path').value = 'Report.xlsx';
   const found = $('report-preview').onclick();

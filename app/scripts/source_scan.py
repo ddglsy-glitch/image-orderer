@@ -10,12 +10,17 @@ def _scan_error(error, path=None):
     raise OSError(f'无法完整读取图片目录：{location}。{error}') from error
 
 
-def recursive_files(root, extensions=None, *, include_other=False):
+def legacy_bare_photo_name(name, extensions):
+    return not Path(name).suffix and '.' + name.rsplit('.', 1)[-1].lower() in extensions
+
+
+def recursive_files(root, extensions=None, *, include_other=False, legacy_bare_only=False):
     """Yield files using the standard non-following directory walk."""
     for directory, _, names in os.walk(root, onerror=_scan_error):
         for name in names:
             path = Path(directory) / name
-            selected = extensions is None or path.suffix.lower() in extensions
+            selected = (legacy_bare_photo_name(name, extensions) if legacy_bare_only
+                        else extensions is None or path.suffix.lower() in extensions)
             if not selected and not include_other:
                 continue
             try:

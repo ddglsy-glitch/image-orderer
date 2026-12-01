@@ -30,12 +30,18 @@ def inspect_image(path):
                     warnings.simplefilter('error', Image.DecompressionBombWarning)
                     with Image.open(path, formats=FORMATS) as image:
                         result.update(image_format=image.format, image_width=image.width, image_height=image.height)
-                        if path.suffix.lower() not in FORMAT_SUFFIXES[image.format]:
+                        suffixes = FORMAT_SUFFIXES.get(image.format)
+                        if suffixes is None:
+                            result['preview_error'] = f'图片实际格式不受支持：{image.format}'
+                            return result
+                        if path.suffix.lower() not in suffixes:
                             result['preview_error'] = f'文件扩展名与实际 {image.format} 图片格式不一致'
                             return result
                         image.verify()
                     with Image.open(path, formats=FORMATS) as image:
-                        image.load()
+                        for frame in range(getattr(image, 'n_frames', 1)):
+                            image.seek(frame)
+                            image.load()
             finally:
                 ImageFile.LOAD_TRUNCATED_IMAGES = previous
         result['supported'] = True
@@ -43,7 +49,7 @@ def inspect_image(path):
         result['preview_error'] = '图片像素尺寸过大，无法完成解码检查'
     except UnidentifiedImageError:
         result['preview_error'] = '图片内容无法识别，或实际格式不受支持'
-    except (OSError, ValueError, SyntaxError) as exc:
+    except (OSError, EOFError, ValueError, SyntaxError) as exc:
         result['preview_error'] = '图片无法读取或完整解码，可能损坏或内容不完整：' + str(exc)
     return result
 

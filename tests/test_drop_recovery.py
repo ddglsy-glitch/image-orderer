@@ -14,6 +14,7 @@ SCRIPTS = Path(environ.get('IMAGE_ORDERER_TEST_SCRIPTS') or
                Path(__file__).resolve().parents[1] / 'app/scripts').resolve()
 sys.path.insert(0, str(SCRIPTS))
 
+from archive_stage import partial_file_identity
 from drops_v34 import Drops
 from image_zip import InputError, load_json, sha256
 from pipeline_v32 import copy_temporary_name, copy_verified
@@ -64,9 +65,45 @@ drops_v34.Drops(session).apply(preview_id)
                                  str(self.workspace), self.token], capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 72, result.stderr.decode(errors='replace'))
 
+    def test_folder_drop_ignores_unrelated_unavailable_history_and_checks_its_own_draft(self):
+        from session_v3 import DraftUnavailable
+
+        stale = self.sessions.file(self.sid)
+        gone = self.sessions.file('e' * 32)
+        glob = Path.glob
+        stat = Path.stat
+
+        def listed(directory, pattern, **options):
+            if directory == self.sessions.directory and pattern == '*/session.json':
+                yield gone  # Removed after the file was listed.
+            yield from glob(directory, pattern, **options)
+
+        def inaccessible(path, **options):
+            if path in (stale, gone):
+                raise PermissionError('synthetic temporary stat failure')
+            return stat(path, **options)
+
+        with patch.object(Path, 'glob', listed), patch.object(Path, 'stat', inaccessible):
+            opened = self.drops.preview([str(self.external)])
+            self.assertEqual((opened['kind'], opened['recent']), ('open', None))
+            with self.assertRaisesRegex(DraftUnavailable, '当前目录的草稿'):
+                self.drops.preview([str(self.root)])
+
+        latest = self.sessions.open_root(self.root)
+        resumed = self.drops.preview([str(self.root)])
+        self.assertEqual((resumed['kind'], resumed['recent']['session_id']), ('resume', latest['session_id']))
+        file = self.sessions.file(latest['session_id'])
+        broken = {**latest, 'files': None}
+        durable_json(file, broken)
+        with self.assertRaisesRegex(DraftUnavailable, '记录不完整'):
+            self.drops.preview([str(self.root)])
+        self.assertEqual(self.drops.preview([str(self.external)])['kind'], 'open')
+        self.assertEqual(load_json(file), broken)
+
     def assert_reopen_and_reapply(self):
         reopened = Sessions(self.workspace).load(self.sid)
         self.assertEqual(reopened['files'], self.state['files'])
+        self.assertNotIn('drop_recovery_warning', reopened)
         self.assertFalse(self.journal.exists())
         self.assertFalse(self.stage.exists())
         self.assertFalse(self.final.exists())
@@ -108,6 +145,24 @@ Path.mkdir = mkdir
         with self.assertRaisesRegex(InputError, '原图片缺失或已被替换'):
             self.drops.preview([str(self.source)], self.sid)
         self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+
+    def test_drop_does_not_silently_collapse_distinct_unicode_names(self):
+        first = self.external / 'Straße.png'
+        second = self.external / 'Strasse.png'
+        Image.new('RGB', (4, 4), 'red').save(first)
+        Image.new('RGB', (4, 4), 'green').save(second)
+        self.assertNotEqual(identity(first), identity(second))
+        preview_dir = self.workspace / 'drop-previews-v34'
+        before = set(preview_dir.iterdir())
+
+        for inputs in ([str(first), str(second)], [str(self.external)]):
+            with self.subTest(inputs=inputs):
+                with self.assertRaisesRegex(InputError, '无法区分.*Straße.*Strasse|无法区分.*Strasse.*Straße'):
+                    self.drops.preview(inputs)
+                self.assertEqual(set(preview_dir.iterdir()), before)
+
+        repeated = self.drops.preview([str(first), str(first)])
+        self.assertEqual((repeated['kind'], repeated['added_count']), ('select', 1))
 
     def test_drop_folder_again_after_suffix_rename_only_copies_new_photo(self):
         existing = self.drops.apply(self.token)['session']['files']
@@ -265,6 +320,44 @@ Path.mkdir = mkdir
         self.assertFalse(Path(preview['copy_to']).exists())
         self.assertFalse(self.journal.exists())
 
+    def test_mixed_drop_rechecks_local_addition_after_copying_external_images(self):
+        local = self.root / 'Red-2.png'
+        Image.new('RGB', (4, 4), 'pink').save(local)
+        local_id = identity(local)
+        content = local.read_bytes()
+        held = local.with_suffix('.held')
+        preview = self.drops.preview([str(self.root), str(self.external)], self.sid)
+        self.assertEqual((preview['added_count'], preview['copy_count']), (2, 1))
+        stage = self.root.parent / ('.glassbox-drop-' + preview['preview_id'])
+        final = Path(preview['copy_to'])
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+
+        def replace_local_after_external_copy(*args, **kwargs):
+            copy_verified(*args, **kwargs)
+            self.assertTrue((stage / self.source.name).is_file())
+            local.rename(held)
+            local.write_bytes(content)
+            self.assertNotEqual(identity(local), local_id)
+
+        with patch('drops_v34.copy_verified', side_effect=replace_local_after_external_copy):
+            with self.assertRaisesRegex(InputError, '图片缺失或已改动.*Red-2.png'):
+                self.drops.apply(preview['preview_id'])
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertEqual(local.read_bytes(), content)
+        self.assertEqual(identity(held), local_id)
+        self.assertFalse(stage.exists())
+        self.assertFalse(final.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(sha256(self.source), self.source_hash)
+
+        fresh = self.drops.preview([str(self.root), str(self.external)], self.sid)
+        appended = self.drops.apply(fresh['preview_id'])
+        self.assertEqual(appended['added_count'], 2)
+        local_row = next(row for row in appended['session']['files'] if row['source_path'] == str(local))
+        self.assertEqual(local_row['file_id'], identity(local))
+        self.assertEqual(sha256(Path(fresh['copy_to']) / self.source.name), self.source_hash)
+
     def test_second_copy_rejects_same_bytes_from_a_replaced_source(self):
         later = self.external / 'Green-2.png'
         Image.new('RGB', (4, 4), 'green').save(later)
@@ -393,38 +486,52 @@ drops_v34.copy_verified = stop_copy
         self.assertEqual(unrelated.read_bytes(), b'independent temp bytes')
         self.assertTrue(self.journal.is_file())
 
-    def test_exit_after_exclusive_partial_creation_reopens_last_saved_draft(self):
+    def test_exit_after_private_copy_creation_reopens_and_reapplies(self):
         self.interrupt("""
 open_path = Path.open
 def stop_after_exclusive_open(path, mode='r', *args, **kwargs):
     stream = open_path(path, mode, *args, **kwargs)
-    if mode == 'xb' and path.name.endswith('.partial'):
+    if mode == 'xb' and path.name == 'unpublished' and path.parent.name.startswith('.drop-partial-init-'):
         os._exit(72)
     return stream
 Path.open = stop_after_exclusive_open
 """)
-        partial = self.stage / (self.source.name + '.partial')
-        self.assertTrue(partial.is_file())
+        self.assertEqual(list(self.stage.iterdir()), [])
+        scratch, = self.stage.parent.glob('.drop-partial-init-*')
+        self.assertEqual((scratch / 'unpublished').read_bytes(), b'')
         self.assertNotIn(self.source.name, load_json(self.journal)['copy_file_ids'])
-        reopened = Sessions(self.workspace).load(self.sid)
-        self.assertEqual(reopened['files'], self.state['files'])
-        self.assertEqual(reopened['revision'], self.state['revision'])
-        self.assertIn(str(partial), reopened['drop_recovery_warning'])
-        self.sessions.persist(reopened)
-        self.assertNotIn('drop_recovery_warning', load_json(self.sessions.file(self.sid)))
+        self.assert_reopen_and_reapply()
 
+    def test_foreign_copy_created_after_identity_is_recorded_is_preserved(self):
+        self.interrupt("""
+from pipeline_v32 import copy_verified
+def stop_copy(*args, record_temporary, **kwargs):
+    def stop_after_record(temporary, file_id):
+        record_temporary(temporary, file_id)
+        with temporary.open('xb'):
+            pass
+        os._exit(72)
+    copy_verified(*args, record_temporary=stop_after_record, **kwargs)
+drops_v34.copy_verified = stop_copy
+""")
+        partial = self.stage / (self.source.name + '.partial')
+        partial_id = partial_file_identity(partial.lstat())
+        self.assertNotEqual(partial_id, load_json(self.journal)['copy_file_ids'][self.source.name])
         resume = self.drops.preview([str(self.root)])
         restored = self.drops.apply(resume['preview_id'], 'resume')['session']
         self.assertEqual(restored['session_id'], self.sid)
         self.assertEqual(restored['files'], self.state['files'])
+        self.assertEqual(restored['revision'], self.state['revision'])
         self.assertIn(str(partial), restored['drop_recovery_warning'])
+        self.sessions.persist(restored)
+        self.assertNotIn('drop_recovery_warning', load_json(self.sessions.file(self.sid)))
         journal_before = self.journal.read_bytes()
         with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
             self.drops.apply(self.token)
         with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
             self.drops.preview([str(self.external)], self.sid)
         self.assertEqual(self.journal.read_bytes(), journal_before)
-        self.assertTrue(partial.is_file())
+        self.assertEqual(partial_file_identity(partial.lstat()), partial_id)
         self.assertFalse(self.final.exists())
 
         kept = self.stage.parent / 'held-by-user.partial'
@@ -432,19 +539,112 @@ Path.open = stop_after_exclusive_open
         self.assert_reopen_and_reapply()
         self.assertEqual(kept.read_bytes(), b'')
 
+    def test_failed_copy_defers_registered_partial_to_verified_rollback(self):
+        partial = self.stage / copy_temporary_name(self.source.name)
+        changed = b'synthetic concurrent write'
+
+        def inspect(path):
+            if path == partial:
+                path.write_bytes(changed)
+            return sha256(path)
+
+        with patch('pipeline_v32.sha256', side_effect=inspect):
+            with self.assertRaises(InputError):
+                self.drops.apply(self.token)
+        self.assertTrue(partial.is_file())
+        self.assertEqual(partial.read_bytes(), changed)
+        self.assertEqual(load_json(self.journal)['copy_file_ids'][self.source.name],
+                         partial_file_identity(partial.lstat()))
+        self.assertIn('drop_recovery_warning', self.sessions.load(self.sid))
+        partial.write_bytes(self.source.read_bytes()[:8])
+        self.assert_reopen_and_reapply()
+
+
+    def test_partial_rollback_requires_the_registered_original_and_its_prefix(self):
+        self.interrupt("""
+open_path = Path.open
+def stop(path, mode='r', *args, **kwargs):
+    if mode == 'r+b' and path.name.endswith('.partial'):
+        os._exit(72)
+    return open_path(path, mode, *args, **kwargs)
+Path.open = stop
+""")
+        partial = self.stage / (self.source.name + '.partial')
+        registered = partial_file_identity(partial.lstat())
+        original = self.source.read_bytes()
+        journal = self.journal.read_bytes()
+        draft = self.sessions.file(self.sid).read_bytes()
+
+        def assert_preserved(content):
+            partial.write_bytes(content)
+            reopened = Sessions(self.workspace).load(self.sid)
+            self.assertIn('drop_recovery_warning', reopened)
+            self.assertEqual(partial_file_identity(partial.lstat()), registered)
+            self.assertEqual(partial.read_bytes(), content)
+            self.assertEqual(self.journal.read_bytes(), journal)
+            self.assertEqual(self.sessions.file(self.sid).read_bytes(), draft)
+
+        # A valid ID alone cannot establish the provenance of the bytes now in it.
+        assert_preserved(b'independent text')
+        assert_preserved(original + b'extra')
+        parked = self.external / 'parked.png'
+        self.source.rename(parked)
+        assert_preserved(b'')
+        self.source.write_bytes(original)
+        self.assertNotEqual(identity(self.source), identity(parked))
+        assert_preserved(original[:16])
+        self.source.unlink()
+        parked.rename(self.source)
+        self.source.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        assert_preserved(original[:16])
+        self.source.write_bytes(original)
+        self.assert_reopen_and_reapply()
+
+
     def test_interrupted_partial_is_removed_only_after_recording_its_identity(self):
         self.interrupt("""
-from pipeline_v32 import copy_verified
-def stop_copy(*args, record_temporary, **kwargs):
-    def stop_after_record(temporary, file_id):
-        record_temporary(temporary, file_id)
+open_path = Path.open
+def stop_after_publication(path, mode='r', *args, **kwargs):
+    if mode == 'r+b' and path.name.endswith('.partial'):
         os._exit(72)
-    copy_verified(*args, record_temporary=stop_after_record, **kwargs)
-drops_v34.copy_verified = stop_copy
+    return open_path(path, mode, *args, **kwargs)
+Path.open = stop_after_publication
 """)
         partial = self.stage / (self.source.name + '.partial')
         self.assertTrue(partial.is_file())
-        self.assertIn(self.source.name, load_json(self.journal)['copy_file_ids'])
+        self.assertEqual(load_json(self.journal)['copy_file_ids'][self.source.name],
+                         partial_file_identity(partial.lstat()))
+        self.assertEqual(list(self.stage.parent.glob('.drop-partial-init-*')), [])
+        self.assert_reopen_and_reapply()
+
+    def test_copy_failure_does_not_delete_unknown_scratch_contents(self):
+        def stop_copy(*args, record_temporary, **kwargs):
+            def stop_after_record(temporary, file_id):
+                record_temporary(temporary, file_id)
+                scratch, = self.stage.parent.glob('.drop-partial-init-*')
+                (scratch / 'independent.txt').write_bytes(b'independent note')
+                raise OSError('simulated copy interruption')
+            return copy_verified(*args, record_temporary=stop_after_record, **kwargs)
+
+        with patch('drops_v34.copy_verified', side_effect=stop_copy):
+            with self.assertRaisesRegex(OSError, 'simulated copy interruption'):
+                self.drops.apply(self.token)
+        scratch, = self.stage.parent.glob('.drop-partial-init-*')
+        self.assertEqual(list(scratch.iterdir()), [scratch / 'independent.txt'])
+        self.assertEqual((scratch / 'independent.txt').read_bytes(), b'independent note')
+        self.assert_reopen_and_reapply()
+
+    def test_existing_two_field_partial_receipt_can_still_recover(self):
+        self.interrupt("""
+def stop_copy(*args, **kwargs):
+    os._exit(72)
+drops_v34.copy_verified = stop_copy
+""")
+        partial = self.stage / (self.source.name + '.partial')
+        partial.write_bytes(self.source.read_bytes()[:16])
+        journal = load_json(self.journal)
+        journal['copy_file_ids'][self.source.name] = identity(partial)
+        durable_json(self.journal, journal)
         self.assert_reopen_and_reapply()
 
     def test_home_open_rebuild_and_selection_require_the_previewed_file(self):
@@ -514,17 +714,17 @@ drops_v34.copy_verified = stop_copy
         self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
         self.final = Path(self.plan['copy_to'])
         self.interrupt("""
-from pipeline_v32 import copy_verified
-def stop_copy(*args, record_temporary, **kwargs):
-    def stop_after_record(temporary, file_id):
-        record_temporary(temporary, file_id)
+open_path = Path.open
+def stop_after_publication(path, mode='r', *args, **kwargs):
+    if mode == 'r+b' and path.name.startswith('.copy-') and path.name.endswith('.partial'):
         os._exit(72)
-    copy_verified(*args, record_temporary=stop_after_record, **kwargs)
-drops_v34.copy_verified = stop_copy
+    return open_path(path, mode, *args, **kwargs)
+Path.open = stop_after_publication
 """)
         partial = self.stage / copy_temporary_name(self.source.name)
         self.assertLess(len(partial.name), len(self.source.name))
-        self.assertEqual(load_json(self.journal)['copy_file_ids'][self.source.name], identity(partial))
+        self.assertEqual(load_json(self.journal)['copy_file_ids'][self.source.name],
+                         partial_file_identity(partial.lstat()))
 
         parked = self.stage.parent / 'owned.partial'
         partial.rename(parked)
@@ -601,7 +801,54 @@ drops_v34.copy_verified = stop_copy
         self.assertNotIn(self.token, saved.get('drop_receipts', []))
 
         unrelated.unlink()
-        self.assert_reopen_and_reapply()
+        from picture_move import remove_empty_directory_verified
+        retired = False
+
+        def already_unlinked_but_still_closing(path, directory_id):
+            nonlocal retired
+            if path == self.stage and not retired:
+                retired = True
+                error = OSError('Windows has not yet retired the verified directory entries')
+                error.winerror = 145
+                raise error
+            return remove_empty_directory_verified(path, directory_id)
+
+        with patch('drops_v34.remove_empty_directory_verified', side_effect=already_unlinked_but_still_closing):
+            self.assert_reopen_and_reapply()
+        self.assertTrue(retired)
+
+    def test_vanished_directory_entry_does_not_block_verified_supplement(self):
+        entries = Path.iterdir
+
+        def with_disappeared_entry(path):
+            yield from entries(path)
+            if path == self.stage:
+                yield path / 'synthetic-stale-entry-that-no-longer-exists'
+
+        with patch.object(Path, 'iterdir', with_disappeared_entry):
+            result = self.drops.apply(self.token)['session']
+        self.assertEqual(len(result['files']), 2)
+        self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+        self.assertEqual([path.name for path in self.final.iterdir()], [self.source.name])
+        self.assertFalse(self.journal.exists())
+
+    def test_transient_windows_rename_trace_must_disappear_before_publication(self):
+        temporary = self.stage / 'synthetic-transient-rename-trace'
+
+        def put_trace_in_stage(*args, **kwargs):
+            copy_verified(*args, **kwargs)
+            temporary.write_bytes(b'only this test creates and removes the trace')
+
+        def retire_trace(_delay):
+            temporary.unlink(missing_ok=True)
+
+        with (patch('drops_v34.copy_verified', side_effect=put_trace_in_stage),
+              patch('drops_v34.os_name', 'nt'), patch('drops_v34.sleep', side_effect=retire_trace) as wait):
+            result = self.drops.apply(self.token)['session']
+        self.assertTrue(wait.called)
+        self.assertEqual(len(result['files']), 2)
+        self.assertEqual([path.name for path in self.final.iterdir()], [self.source.name])
+        self.assertFalse(self.journal.exists())
 
     def test_exit_after_publish_before_session_write_rolls_back(self):
         self.interrupt("""
@@ -611,6 +858,40 @@ session.persist = stop_persist
 """)
         self.assertTrue(self.final.is_dir())
         self.assert_reopen_and_reapply()
+
+    def test_published_uncommitted_copy_rechecks_its_identity_at_removal(self):
+        from picture_move import remove_file_verified
+
+        self.interrupt("""
+def stop_persist(state):
+    os._exit(72)
+session.persist = stop_persist
+""")
+        copied = self.final / self.source.name
+        approved = self.external / 'original-copy-held-for-test'
+        incoming = self.external / 'incoming-copy-held-for-test'
+        incoming.write_bytes(copied.read_bytes())
+        incoming_id = identity(incoming)
+        journal = self.journal.read_bytes()
+
+        def concurrent_sync(path, receipt):
+            self.assertEqual(path, copied)
+            self.assertEqual(receipt['file_id'], identity(path))
+            path.rename(approved)
+            incoming.rename(path)
+            return remove_file_verified(path, receipt)
+
+        with patch('drops_v34.remove_file_verified', side_effect=concurrent_sync):
+            reopened = self.sessions.load(self.sid)
+        self.assertIn('drop_recovery_warning', reopened)
+        self.assertEqual(reopened['files'], self.state['files'])
+        self.assertEqual(self.journal.read_bytes(), journal)
+        self.assertEqual((identity(copied), sha256(copied)), (incoming_id, self.source_hash))
+
+        copied.rename(incoming)
+        approved.rename(copied)
+        self.assert_reopen_and_reapply()
+        self.assertEqual((identity(incoming), sha256(incoming)), (incoming_id, self.source_hash))
 
     def test_other_workspace_cannot_use_published_but_uncommitted_supplement(self):
         from pipeline_v34 import Pipeline

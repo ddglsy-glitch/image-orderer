@@ -97,26 +97,6 @@ def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=No
     return image_zip.read_mapping(path), mapping_hash
 
 
-def recent_task_records(directory, refresh, warnings):
-    candidates = []
-    for path in directory.glob("*/task.json"):
-        try:
-            candidates.append((path.stat().st_mtime, path))
-        except OSError as exc:
-            warnings.append({"task_id": path.parent.name, "error": "无法读取批次记录：" + str(exc)})
-    records = []
-    for _, path in sorted(candidates, reverse=True)[:20]:
-        task_id = path.parent.name
-        try:
-            record = load_json(path)
-            require(isinstance(record, dict) and record.get("task_id") == task_id
-                    and isinstance(record.get("status"), str), "任务日志与本批不符")
-            records.append(refresh(task_id, record))
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            warnings.append({"task_id": task_id, "error": "无法读取批次记录：" + str(exc)})
-    return records
-
-
 def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
     commands = {"open", "confirm-product", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve", "merge-preview", "merge-run", "suffix-preview", "suffix-run", "prep-status", "prep-undo", "slot-preview", "slot-run"}
@@ -131,29 +111,39 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
     parser.add_argument("--sku-column", type=int, help="Zero-based column index")
     parser.add_argument("--asin-column", type=int, help="Zero-based child ASIN column index")
     parser.add_argument("--revision", type=int)
-    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--action", choices=["organize", "images", "package"])
     parser.add_argument("--only-organize", action="store_true")
     scope_options = parser.add_mutually_exclusive_group()
     scope_options.add_argument("--color", action="append", help="仅处理此颜色；可重复指定")
     scope_options.add_argument("--all-colors", action="store_true", help="本批处理全部颜色")
     parser.add_argument("--folder", action="append", help="合并源目录，可重复")
-    parser.add_argument("--suffix", default="-")
+    parser.add_argument("--suffix")
     parser.add_argument("--slot", action="append", help="只读输出槽位，例如 MAIN 或 PT03，可重复")
     args = parser.parse_args(argv)
     try:
+        legacy.check_open_and_output_arguments(parser, args)
+        if args.command in {"merge-run", "suffix-run"}:
+            legacy.require_frozen_preview_arguments(parser, args)
+            require(args.preview_id, "需要 --preview-id 指定已确认的文件夹准备预览")
         require(args.record is None or args.command == "undo", "--record 仅用于 undo")
-        if args.sheet is not None and args.command != "report-preview":
-            require(args.command in {"preview", "run", "slot-preview", "slot-run"}
-                    and args.sheet and args.mapping and Path(args.mapping).suffix.lower() == ".xlsx",
-                    "--sheet 仅用于报告预览或指定临时 XLSX 映射的工作表")
+        legacy.require_mapping_sheet_option(args, 'report-preview', {'preview', 'run', 'slot-preview', 'slot-run'})
         sessions = session_type(args.workspace)
         pipeline, reports = pipeline_type(sessions), Reports(sessions)
         prep = Preparation(sessions, pipeline)
+        frozen_run = args.command in {"run", "slot-run"} and args.preview_id is not None
+        order = None
+        if not frozen_run and args.order and args.command in {"run", "preview", "slot-run", "slot-preview"}:
+            order = load_json(args.order)
+            require(isinstance(order, dict), "清单必须是一个 JSON 对象")
+            if order.get("format") == "glassbox-image-order" and order.get("format_version") in (1, 2):
+                raise InputError("旧版离线清单不能直接执行，请在桌面恢复、核对后重新导出确认清单。"
+                                 "如要按旧清单原样处理，请使用旧版 rename 或 package 命令。")
         if args.command == "merge-preview":
             result = prep.prepare("merge", sources=args.folder, output_root=args.output_root, session_id=args.session)
         elif args.command == "suffix-preview":
-            result = prep.prepare("suffix", root=args.root, suffix=args.suffix, session_id=args.session)
+            result = prep.prepare("suffix", root=args.root, suffix="-" if args.suffix is None else args.suffix,
+                                  session_id=args.session)
         elif args.command in {"merge-run", "suffix-run"}:
             expected = "merge" if args.command == "merge-run" else "suffix"
             require(prep.preview(args.preview_id)["mode"] == expected, "准备操作类型不一致")
@@ -162,19 +152,19 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             result = prep.task(args.task)
         elif args.command == "prep-undo":
             result = prep.undo(args.task)
-        elif args.command in {"run", "slot-run"} and args.preview_id is not None:
+        elif frozen_run:
             legacy.require_frozen_preview_arguments(parser, args)
             plan = pipeline.preview(args.preview_id)
             require((plan.get("operation") == "export-only") == (args.command == "slot-run"),
                     "预览操作类型不匹配，请选择 run 或 slot-run")
             result = pipeline.start(args.preview_id, background=False)
-        elif args.command in {"slot-preview", "slot-run"} or args.command in {"preview", "run"} and args.order and load_json(args.order).get("format_version") == 5:
+        elif args.command in {"slot-preview", "slot-run"} or order is not None and order.get("format_version") == 5:
             require(not args.only_organize, "按位置输出不支持 --only-organize")
             if args.order:
                 require(not args.session, "按位置清单必须使用原任务")
                 require(not (args.action or args.mapping or args.sku or args.color or args.all_colors or args.slot),
                         "按位置清单使用原确认的输出方式、映射、颜色和槽位，请重新预览以修改这些设置")
-                plan = pipeline.exports.from_manifest(load_json(args.order), output_root=args.output_root)
+                plan = pipeline.exports.from_manifest(order, output_root=args.output_root)
             else:
                 with sessions.lock, sessions.lock_session(args.session):
                     state = sessions.load(args.session)
@@ -192,11 +182,9 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
         elif args.command == "serve":
             if serve_function is None:
                 from local_app_v33 import serve as serve_function
-            serve_function(args.workspace, port=args.port, runtime=args.runtime)
+            serve_function(args.workspace, port=args.port or 0, runtime=args.runtime)
             return 0
         elif args.command == "open":
-            require(args.root, "open 需要 --root")
-            require(not args.sku, "请用 confirm-product --session <任务ID> --sku <款号> 确认本任务的款号")
             result = sessions.open_root(args.root)
         elif args.command == "confirm-product":
             require(args.session and args.sku, "需要 --session 和 --sku")
@@ -218,10 +206,11 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             require(not args.slot, "--slot 只用于 slot-preview 或 slot-run")
             require(not args.order or not (args.color or args.all_colors),
                     "确认清单使用原处理颜色，请重新预览以更改颜色范围")
-            order = load_json(args.order) if args.order else None
-            require(order or args.session, "需要 --session 或 --order")
+            require(order is not None or args.session, "需要 --session 或 --order")
+            if order is not None:
+                require(isinstance(order.get("source_root"), str) and order["source_root"], "确认清单缺少原图目录")
             with sessions.lock:
-                lease = sessions.lock_root(order["source_root"]) if order else sessions.lock_session(args.session)
+                lease = sessions.lock_root(order["source_root"]) if order is not None else sessions.lock_session(args.session)
                 with lease:
                     state, action, operation, targets, output_root, scope, imported = context(sessions, args, order)
                     if args.color is not None:
@@ -243,22 +232,8 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
         elif args.command == "retry":
             result = pipeline.retry_package(args.task, background=False)
         elif args.command == "undo":
-            require(bool(args.task) != bool(args.record), "undo 需要 --task 或 --record，二选一")
-            if args.record:
-                record_path = Path(args.record).resolve()
-                record = load_json(record_path)
-                require(isinstance(record, dict), "不是受支持的改名记录")
-                if record.get("format") == "glassbox-organize-record" and record.get("format_version") == 3:
-                    job_id = record_path.parent.name
-                    expected = pipeline.task_path(job_id) / "organize-record.json"
-                    require(record_path == expected, "改名记录不属于当前工作区的整理批次")
-                    result = pipeline.undo(job_id)
-                else:
-                    require(record.get("format") == "glassbox-rename-record" and record.get("format_version") == 1,
-                            "不是受支持的改名记录")
-                    result = legacy.undo_rename_record(record_path)
-            else:
-                result = pipeline.undo(args.task)
+            job_id, record = legacy.undo_target(sessions.workspace, args.task, args.record)
+            result = pipeline.undo(job_id) if job_id else legacy.undo_rename_record(record)
         elif args.command == "export":
             require(args.output, "需要 --output")
             result = export_draft(sessions, args.session, args.output)
@@ -269,8 +244,8 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
         else:
             warnings = []
             draft_warnings = []
-            recent_preparations = recent_task_records(prep.tasks, lambda task_id, _: prep.task(task_id), warnings)
-            recent_tasks = recent_task_records(
+            recent_preparations = legacy.recent_task_records(prep.tasks, lambda task_id, _: prep.task(task_id), warnings)
+            recent_tasks = legacy.recent_task_records(
                 pipeline.tasks, lambda task_id, record: pipeline.task(task_id) if task_id.startswith("v3-")
                 else legacy.refresh_legacy_task(pipeline.tasks / task_id / "task.json", record), warnings
             )

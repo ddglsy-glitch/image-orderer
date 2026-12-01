@@ -34,7 +34,7 @@ from unittest.mock import patch
 scripts, workspace, job_id, boundary = sys.argv[1:]
 sys.path.insert(0, scripts)
 from image_zip import load_json
-from pipeline_v3 import transition
+import pipeline_v3
 from pipeline_v31 import Pipeline, naming_undo_entries
 from rename_files import durable_json
 from session_v34 import Sessions
@@ -52,18 +52,18 @@ entries = naming_undo_entries(state, record)
 undo = {'entries': entries, 'allowed_roots': [str(root) for root in sessions.allowed(state)], 'status': 'prepared'}
 path = directory / 'name-undo-v31.json'
 durable_json(path, undo)
-original_rename = Path.rename
+original_move = pipeline_v3.move_picture_verified
 
-def stop_after_rename(name, destination):
-    result = original_rename(name, destination)
+def stop_after_rename(name, destination, entry):
+    result = original_move(name, destination, entry)
     if boundary == 'temporary' and destination.suffix == '.tmp':
         os._exit(73)
     if boundary == 'restored' and str(destination) in {entry['new'] for entry in entries}:
         os._exit(73)
     return result
 
-with patch.object(Path, 'rename', stop_after_rename):
-    transition(undo, path, 'new')
+with patch.object(pipeline_v3, 'move_picture_verified', stop_after_rename):
+    pipeline_v3.transition(undo, path, 'new')
 by_id = {row['id']: row for row in state['files']}
 for entry in entries:
     by_id[entry['id']]['source_path'] = entry['new']
@@ -136,7 +136,7 @@ def stop_after_publish(path, value):
         os._exit(73)
     return save(path, value)
 
-def stop_before_publish(stage, folder):
+def stop_before_publish(stage, folder, **kwargs):
     os._exit(73)
 
 pipeline = pipeline_v31.Pipeline(Sessions(sys.argv[2]))
@@ -458,6 +458,7 @@ class LegacyUndoAndReviewReceiptsTests(unittest.TestCase):
         durable_json(receipt, preview)
         durable_json(journal, dict(task, status='packaged', pack_preview_id=token,
                                    zip_output=str(folder), zip_files=[str(old_zip)]))
+        self.assertEqual(legacy.pack_output(token, background=False)['zip_files'], [str(old_zip)])
         Image.new('RGB', (8, 6), 'blue').save(image)
         current = self.pipeline.preview_output(job_id)
         newer = self.pipeline.pack_output(current['preview_id'], background=False)
@@ -471,6 +472,78 @@ class LegacyUndoAndReviewReceiptsTests(unittest.TestCase):
             self.assertEqual(replayed['zip_files'], [str(old_zip)])
             self.assertNotEqual(replayed['zip_files'], newer['zip_files'])
         self.assertEqual((journal.read_bytes(), receipt.read_bytes(), sha256(old_zip)), before)
+
+    def test_replaying_latest_review_checks_delivered_zip_without_original_files(self):
+        _, images = self.slot_images()
+        token = self.pipeline.preview_output(images['task_id'])['preview_id']
+        completed = self.pipeline.pack_output(token, background=False)
+        self.assertEqual(completed['status'], 'packaged')
+        archive = Path(completed['zip_files'][0])
+        job = self.pipeline.task_path(images['task_id'])
+        journal, receipt = job / 'task.json', job / ('pack-' + token + '.json')
+        saved_journal, saved_receipt = journal.read_bytes(), receipt.read_bytes()
+        original = archive.read_bytes()
+        self.photo.rename(self.base / 'moved-original.png')
+        Path(images['images_dir']).rename(self.base / 'moved-images')
+
+        def replay(expected):
+            result = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                                     'output-package', '--workspace', str(self.workspace), '--preview-id', token],
+                                    capture_output=True, encoding='utf8', timeout=20)
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        self.assertEqual(replay(0)['zip_files'], [str(archive)])
+        parked = self.base / 'parked.zip'
+        archive.rename(parked)
+        self.assertTrue(replay(2)['error'])
+        self.assertFalse(archive.exists())
+        with ZipFile(archive, 'w') as replaced:
+            with ZipFile(parked) as old:
+                for member in old.namelist():
+                    replaced.writestr(member, old.read(member))
+            replaced.comment = b'different archive, same members'
+        different = archive.read_bytes()
+        self.assertTrue(replay(2)['error'])
+        self.assertEqual(archive.read_bytes(), different)
+        archive.unlink()
+        parked.rename(archive)
+        durable_json(receipt, {key: value for key, value in load_json(receipt).items() if key != 'packages'})
+        self.assertIn('原交付摘要', replay(2)['error'])
+        receipt.write_bytes(saved_receipt)
+        self.assertEqual(replay(0)['zip_files'], [str(archive)])
+        self.assertEqual((journal.read_bytes(), receipt.read_bytes(), archive.read_bytes()),
+                         (saved_journal, saved_receipt, original))
+
+    def test_naming_undo_preserves_unregistered_new_photos(self):
+        for entry in ('workflow_v31.py', 'workflow_v34.py'):
+            with self.subTest(entry=entry):
+                root = self.base / entry / 'ME42'
+                root.mkdir(parents=True)
+                original = root / self.photo.name
+                original.write_bytes(self.photo.read_bytes())
+                fresh = root / 'Green new.png'
+
+                def cli(command, *args, expected=0):
+                    proc = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / entry),
+                                           command, '--workspace', str(self.workspace), *args],
+                                          capture_output=True, encoding='utf8', timeout=20)
+                    self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+                    return json.loads(proc.stdout)
+
+                sid = cli('open', '--root', root)['session_id']
+                task = cli('run', '--session', sid, '--only-organize')
+                self.assertEqual(task['status'], 'organized')
+                Image.new('RGB', (3, 4), 'green').save(fresh)
+                new_identity = fresh.stat().st_ino, sha256(fresh)
+                original.write_bytes(b'occupied by an unrelated file')
+                self.assertTrue(cli('undo', '--task', task['task_id'], expected=2)['error'])
+                self.assertEqual(original.read_bytes(), b'occupied by an unrelated file')
+                original.unlink()
+                restored = cli('undo', '--task', task['task_id'])
+                self.assertEqual(sha256(original), self.original_hash)
+                self.assertEqual([row['source_path'] for row in restored['files']], [str(original)])
+                self.assertEqual((fresh.stat().st_ino, sha256(fresh)), new_identity)
 
     def test_review_completed_in_live_process_recovers_after_final_status_write_failure(self):
         _, task = self.slot_images()

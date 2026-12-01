@@ -23,8 +23,10 @@ sys.path.insert(0, str(SCRIPTS))
 from archive_stage import ArchiveStage
 from catalog_data import update_catalog
 from image_zip import load_json, sha256
+from launch_support import windows_process_state
 from local_app_v34 import LocalServer
-from pipeline_v3 import process_alive
+from pipeline_v3 import legacy_worker_active, transition
+from preparation_v33 import Preparation
 from rename_files import durable_json
 
 
@@ -233,6 +235,185 @@ class BatchDiscoveryTests(unittest.TestCase):
         self.assertLess(newer['started_at'], new_failure['started_at'])
         self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], old_failure['task_id'])
 
+    def test_child_keeps_exact_photo_through_rename_second_archive_and_undo(self):
+        child = self.folder / 'angles'
+        other = self.folder / 'other'
+        for directory in (child, other):
+            directory.mkdir()
+            self.image(directory / 'Red-2.png')
+        source = child / 'Red-2.png'
+        original_bytes = source.read_bytes()
+        sessions = self.initial.sessions
+        saved = sessions.open_root(child)
+        sid = saved['session_id']
+        sessions.update(sid, {'revision': saved['revision'], 'layout': [
+            {**saved['files'][0], 'position': 5},
+        ]})
+        sessions.confirm_product(sid, 'ME62')
+
+        def cli(*args):
+            run = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                                  '--workspace', str(self.workspace), *map(str, args)],
+                                 capture_output=True, text=True, encoding='utf-8', timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            return json.loads(run.stdout)
+
+        def layout(state, position):
+            draft_id = state['session_id']
+            sessions.update(draft_id, {'revision': state['revision'], 'layout': [
+                {**row, 'position': position(row)} for row in state['files']
+            ]})
+            return draft_id
+
+        parent_sid = layout(sessions.open_root(self.folder),
+                            lambda row: 1 if Path(row['source_path']) == self.original else None)
+        first = cli('run', '--session', parent_sid, '--only-organize')
+        archive, = map(Path, first['archive_roots'])
+        relative = source.relative_to(self.folder)
+        archived = archive / relative
+        neighbor = archive / other.name / source.name
+        neighbor_identity = neighbor.stat().st_ino, sha256(neighbor)
+        with self.restarted() as server:
+            read = lambda: self.request(server, '/api/session/' + sid)
+            self.assertEqual(read()['files'][0]['source_path'], str(archived))
+            archive_draft = cli('open', '--root', archive)
+            archive_sid = archive_draft['session_id']
+            row = next(row for row in archive_draft['files'] if row['source_path'] == str(archived))
+            renamed = archived.with_name('Red final.png')
+            preview = server.pipeline.prepare(archive_sid, 'organize', operation='rename-only',
+                                              targets=[{'id': row['id'], 'name': renamed.name}])
+            named = cli('run', '--preview-id', preview['preview_id'])
+            self.assertEqual(named['status'], 'organized')
+            self.assertEqual(read()['files'][0]['source_path'], str(renamed))
+
+            layout(server.sessions.load(archive_sid),
+                   lambda row: None if Path(row['source_path']) == renamed else 2)
+            later = cli('run', '--session', archive_sid, '--only-organize')
+            self.assertEqual(later['status'], 'organized')
+            further_archive = next(Path(p) for p in later['archive_roots'] if Path(p).parent != archive.parent)
+            further = further_archive / relative.with_name(renamed.name)
+            self.assertEqual(further.read_bytes(), original_bytes)
+            self.assertFalse(renamed.exists())
+            self.assertFalse(archived.exists())
+            rebound = read()
+            self.assertEqual([(row['source_path'], row['position']) for row in rebound['files']], [(str(further), 5)])
+            self.assertEqual(sessions.allowed(sessions.load(sid)), [child, further])
+            self.assertEqual(rebound['archive_roots'], [])
+
+            zipped = cli('slot-run', '--session', sid, '--color', 'Red', '--slot', 'PT04', '--output-root', self.output)
+            self.assertEqual(zipped['status'], 'packaged')
+            cli('undo', '--task', named['task_id'])
+            restored = further_archive / relative
+            self.assertFalse(further.exists())
+            self.assertEqual(restored.read_bytes(), original_bytes)
+            after = read()
+            self.assertEqual([(row['source_path'], row['position']) for row in after['files']], [(str(restored), 5)])
+            self.assertEqual(after['revision'], rebound['revision'] + 1)
+            self.assertEqual(read(), after)
+            self.assertEqual((neighbor.stat().st_ino, sha256(neighbor)), neighbor_identity)
+            self.assertEqual(sessions.allowed(sessions.load(sid)), [child, restored])
+            new_zip = cli('slot-run', '--session', sid, '--color', 'Red', '--slot', 'PT04', '--output-root', self.output)
+            self.assertEqual(new_zip['status'], 'packaged')
+            with ZipFile(zipped['zip_files'][0]) as result:
+                self.assertEqual(result.namelist(), ['SYNTH00001.PT04.png'])
+                self.assertEqual(result.read('SYNTH00001.PT04.png'), original_bytes)
+
+            archive_draft = server.sessions.load(archive_sid)
+            row = next(row for row in archive_draft['files'] if row['source_path'] == str(restored))
+            renamed_here = restored.with_name('Red nested.png')
+            preview = server.pipeline.prepare(archive_sid, 'organize', operation='rename-only',
+                                              targets=[{'id': row['id'], 'name': renamed_here.name}])
+            named_here = cli('run', '--preview-id', preview['preview_id'])
+            self.assertEqual(named_here['status'], 'organized')
+            self.assertEqual(read()['files'][0]['source_path'], str(renamed_here))
+            cli('undo', '--task', named_here['task_id'])
+            self.assertEqual(read()['files'][0]['source_path'], str(restored))
+
+    def test_archive_draft_tracks_an_exact_rename_committed_by_a_child_draft(self):
+        def cli(*args):
+            result = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                 '--workspace', str(self.workspace), *map(str, args)],
+                capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        child = self.folder / 'angles'
+        child.mkdir()
+        original = child / 'Red (2).png'
+        Image.new('RGB', (4, 3), 'maroon').save(original)
+        blue = self.folder / 'Blue-1.png'
+        self.image(blue)
+        child_open = cli('open', '--root', child)
+        child_id = child_open['session_id']
+        parent = cli('open', '--root', self.folder)
+        parent_id = parent['session_id']
+        self.initial.sessions.update(parent_id, {'revision': parent['revision'], 'layout': [
+            {**row, 'color': 'Blue', 'position': 1} if row['source_path'] == str(blue)
+            else {**row, 'color': 'Red', 'position': None} for row in parent['files']
+        ]})
+        parent_job = cli('run', '--session', parent_id, '--only-organize')
+        self.assertEqual(parent_job['status'], 'organized')
+        archive_root, = map(Path, parent_job['archive_roots'])
+        archived = archive_root / original.relative_to(self.folder)
+        unrelated = archive_root / self.original.name
+        renamed = archived.with_name('Red-approved.png')
+        data = archived.read_bytes()
+        unrelated_digest = sha256(unrelated)
+        original_id = archived.stat().st_ino
+        archive_state = cli('open', '--root', archive_root)
+        archive_id = archive_state['session_id']
+        approved_row = next(row for row in archive_state['files'] if row['source_path'] == str(archived))
+
+        with self.restarted() as server:
+            child_state = self.request(server, '/api/session/' + child_id)
+            row, = child_state['files']
+            self.assertEqual(row['source_path'], str(archived))
+            preview = server.pipeline.prepare(child_id, 'organize', operation='rename-only',
+                                              targets=[{'id': row['id'], 'name': renamed.name}])
+            self.assertEqual(preview['shared_rename_targets'], {row['id']: str(renamed)})
+            self.assertNotIn(str(archive_root), preview['allowed_roots'])
+            self.assertNotIn(str(unrelated), preview['allowed_roots'])
+            completed = cli('run', '--preview-id', preview['preview_id'])
+            self.assertEqual(completed['status'], 'organized')
+
+            stored_path = server.sessions.file(archive_id)
+            stale = stored_path.read_bytes()
+            held = renamed.rename(self.folder.parent / 'known-held.png')
+            renamed.write_bytes(data)
+            self.assertNotEqual(renamed.stat().st_ino, original_id)
+            refused = self.request(server, '/api/session/' + archive_id)
+            row = next(row for row in refused['files'] if row['id'] == approved_row['id'])
+            self.assertEqual(row['source_path'], str(archived))
+            self.assertEqual(stored_path.read_bytes(), stale)
+            replaced = renamed.rename(self.folder.parent / 'different-identity.png')
+            held.rename(renamed)
+
+            archived.write_bytes(data)
+            old_occupant = archived.stat().st_ino
+            self.assertNotEqual(old_occupant, original_id)
+            reopened = self.request(server, '/api/session/' + archive_id)
+            expected_files = [
+                {**row, 'source_path': str(renamed)} if row['id'] == approved_row['id'] else row
+                for row in archive_state['files']
+            ]
+            self.assertEqual(reopened['files'], expected_files)
+            self.assertEqual(reopened['history'], archive_state['history'])
+            self.assertEqual(reopened['revision'], archive_state['revision'] + 1)
+            self.assertEqual(self.request(server, '/api/session/' + archive_id)['revision'], reopened['revision'])
+            self.assertEqual(archived.stat().st_ino, old_occupant)
+            archived.rename(self.folder.parent / 'old-name-occupant.png')
+
+            cli('undo', '--task', completed['task_id'])
+            restored = self.request(server, '/api/session/' + archive_id)
+            self.assertEqual(restored['files'], archive_state['files'])
+            self.assertEqual(restored['history'], archive_state['history'])
+            self.assertEqual(archived.stat().st_ino, original_id)
+            self.assertEqual(archived.read_bytes(), data)
+            self.assertEqual(replaced.read_bytes(), data)
+            self.assertEqual(sha256(unrelated), unrelated_digest)
+
     def test_home_drop_resumes_empty_child_with_verified_parent_archive(self):
         child = self.folder / 'angles'
         child.mkdir()
@@ -337,6 +518,126 @@ class BatchDiscoveryTests(unittest.TestCase):
         pipeline.undo(organized['task_id'])
         self.assertEqual(sha256(self.original), self.digest)
         self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], failed['task_id'])
+
+    def test_legacy_archive_only_batch_offers_full_undo_in_the_current_draft(self):
+        extra = self.folder / 'Red-99.png'
+        Image.new('RGB', (3, 4), 'pink').save(extra)
+        extra_bytes = extra.read_bytes()
+        state = self.initial.sessions.open_root(self.folder)
+        sid = state['session_id']
+        self.initial.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'position': None} if row['source_path'] == str(extra) else row for row in state['files']
+        ]})
+
+        def cli(program, *args):
+            result = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / program),
+                 '--workspace', str(self.workspace), *map(str, args)],
+                capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        legacy = cli('workflow.py', 'run', '--session', sid, '--only-organize')
+        self.assertEqual((legacy['version'], legacy['status']), ('3.0.0', 'organized'))
+        legacy_id = legacy['task_id']
+        entry, = load_json(Path(legacy['record']))['entries']
+        archived = Path(entry['new'])
+        self.assertEqual(archived.name, extra.name)
+        self.assertNotEqual(archived.parent, extra.parent)
+        self.assertEqual(archived.read_bytes(), extra_bytes)
+        self.assertFalse(extra.exists())
+        links = cli('workflow_v34.py', 'status', '--session', sid)['session_batches']
+        self.assertEqual((links.get('undo_job'), links.get('undo_kind')), (legacy_id, 'organize'))
+
+        with self.restarted() as server:
+            draft = self.request(server, '/api/session/' + sid)
+            self.assertEqual((draft.get('undo_job'), draft.get('undo_kind')), (legacy_id, 'organize'))
+            extra.write_bytes(extra_bytes)
+            occupied = self.request(server, '/api/session/' + sid)
+            self.assertIsNone(occupied['undo_job'])
+            self.assertNotIn('undo_kind', occupied)
+            extra.unlink()
+
+            saved = self.request(server, '/api/save', {
+                'session_id': sid, 'revision': draft['revision'], 'layout': draft['files'],
+                'include_retry_job': True,
+            })
+            self.assertEqual((saved.get('undo_job'), saved.get('undo_kind')), (legacy_id, 'organize'))
+            self.assertNotIn('undo_kind', load_json(server.sessions.file(sid)))
+            self.request(server, '/api/undo', {'job_id': legacy_id})
+            restored = self.request(server, '/api/session/' + sid)
+            self.assertIsNone(restored['undo_job'])
+            self.assertNotIn('undo_kind', restored)
+            self.assertEqual(extra.read_bytes(), extra_bytes)
+            self.assertEqual(sha256(self.original), self.digest)
+            self.assertFalse(archived.exists())
+
+            modern = cli('workflow_v34.py', 'run', '--session', sid, '--only-organize')
+            self.assertEqual(modern['status'], 'organized')
+            modern_entry, = load_json(Path(modern['record']))['entries']
+            modern_archive = Path(modern_entry['new'])
+            self.assertEqual(modern_archive.name, extra.name)
+            self.assertFalse(extra.exists())
+            self.assertEqual(modern_archive.read_bytes(), extra_bytes)
+            current = self.request(server, '/api/session/' + sid)
+            self.assertIsNone(current['undo_job'])
+            self.assertNotIn('undo_kind', current)
+
+    def test_later_archive_only_zip_leaves_prior_naming_undo(self):
+        raw = self.original.rename(self.original.with_name('Red (1).png'))
+        blue = self.folder / 'Blue-1.png'
+        self.image(blue)
+        report = self.folder.parent / 'synthetic.tsv'
+        report.write_text('seller-sku\tasin1\nME62-Red-M\tSYNTH00001\nME62-Blue-M\tSYNTH00002\n',
+                          encoding='utf-8')
+        update_catalog(report, self.workspace)
+        with self.restarted() as server:
+            sessions, pipeline = server.sessions, server.pipeline
+            sid = sessions.open_root(self.folder)['session_id']
+            first = pipeline.start(pipeline.prepare(sid, 'organize')['preview_id'], background=False)
+            self.assertEqual(first['status'], 'organized')
+            state = sessions.load(sid)
+            sessions.update(sid, {'revision': state['revision'], 'layout': [
+                {**row, 'position': None} if row['color'] == 'Red' else row for row in state['files']
+            ]})
+            packaged = pipeline.start(pipeline.prepare(sid, 'package', output_root=self.output)['preview_id'],
+                                      background=False)
+            self.assertEqual(packaged['status'], 'packaged', packaged)
+            entry, = load_json(Path(packaged['record']))['entries']
+            archived = Path(entry['new'])
+            self.assertEqual(archived.name, Path(entry['old']).name)
+            self.assertNotEqual(archived.parent, Path(entry['old']).parent)
+            self.assertEqual(sha256(archived), self.digest)
+            first_id, last_id = first['task_id'], packaged['task_id']
+            draft = self.request(server, '/api/session/' + sid)
+            self.assertEqual((draft['visible_job'], draft['undo_job']), (last_id, first_id))
+
+            record = Path(packaged['record'])
+            before_record = record.read_bytes()
+            def interrupt_undo(record, path, direction):
+                return transition(record, path, direction, fault_after=1)
+
+            with patch('pipeline_v31.transition', side_effect=interrupt_undo):
+                failed = self.request(server, '/api/undo', {'job_id': first_id}, status=400)
+            self.assertIn('命名撤销未完成', failed['error'])
+            interrupted = self.request(server, '/api/session/' + sid)
+            self.assertEqual(interrupted['history'], [first_id, last_id])
+            self.assertEqual(interrupted['pending_job'], first_id)
+            self.assertIsNone(interrupted['undo_job'])
+            self.request(server, '/api/undo', {'job_id': first_id})
+            restored = self.request(server, '/api/session/' + sid)
+            self.assertEqual(restored['history'], [last_id])
+            self.assertEqual(restored['visible_job'], last_id)
+            self.assertIsNone(restored['undo_job'])
+            self.assertEqual(record.read_bytes(), before_record)
+            self.assertEqual(sha256(archived.with_name(raw.name)), self.digest)
+            self.assertFalse(raw.exists())
+            self.assertEqual([(row['color'], row['position']) for row in restored['files']],
+                             [('Blue', 1), ('Red', None)])
+            with ZipFile(packaged['zip_files'][0]) as archive:
+                self.assertEqual(archive.namelist(), ['SYNTH00002.MAIN.png'])
+                self.assertEqual(archive.read('SYNTH00002.MAIN.png'), blue.read_bytes())
 
     def test_later_ordinary_zip_without_moves_leaves_prior_naming_undo(self):
         raw = self.original.rename(self.original.with_name('Red (1).png'))
@@ -453,6 +754,157 @@ class BatchDiscoveryTests(unittest.TestCase):
             self.assertEqual(sha256(raw), row['sha256'])
             self.assertTrue(Path(images['images_dir']).is_dir())
 
+    def recover_legacy_worker(self, mode, token, boundary, job_id, *, before=False):
+        worker = r"""
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+scripts, workspace, token, boundary, ready, mode, point = sys.argv[1:]
+sys.path.insert(0, scripts)
+import pipeline_v3
+from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
+from session_v34 import Sessions
+
+move = pipeline_v3.move_picture_verified if mode == 'ordinary' else Path.rename
+def pause_at_move(source, target, *identity):
+    if Path(target) != Path(boundary) and (source != Path(boundary) or Path(target).suffix != '.tmp'):
+        return move(source, target, *identity)
+    if point == 'after':
+        move(source, target, *identity)
+    Path(ready).touch()
+    sys.stdin.readline()
+    os._exit(73)
+
+sessions = Sessions(workspace)
+pipeline = Pipeline(sessions)
+object_to_patch, method = (pipeline_v3, 'move_picture_verified') if mode == 'ordinary' else (Path, 'rename')
+with patch.object(object_to_patch, method, pause_at_move):
+    if mode == 'preparation':
+        Preparation(sessions, pipeline).start(token, background=False)
+    elif mode == 'reviewed':
+        pipeline.pack_output(token, background=False)
+    else:
+        pipeline.start(token, background=False)
+raise AssertionError('the worker did not reach the rename boundary')
+"""
+        pipeline = self.initial.pipeline
+        if mode == 'preparation':
+            preparation = Preparation(self.initial.sessions, pipeline)
+            journal = preparation.task_dir(job_id) / 'task.json'
+            inspect = preparation.task
+        else:
+            journal = pipeline.task_path(job_id) / 'task.json'
+            inspect = pipeline.task
+        ready = self.workspace.parent / ('ready-' + token)
+        with subprocess.Popen(
+            [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), str(self.workspace),
+             token, str(boundary), str(ready), mode, 'before' if before else 'after'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+        ) as child:
+            try:
+                deadline = time.monotonic() + 8
+                while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(ready.exists())
+                task = load_json(journal)
+                self.assertEqual(task['status'], 'running')
+                self.assertIs(windows_process_state(task['worker_pid'])[0], False)
+                self.assertTrue(task.pop(mode + '_worker_claim'))
+                durable_json(journal, task)
+                # The old schema used only the PID. Its actual worker
+                # predates the latest journal and remains active.
+                self.assertEqual(inspect(job_id), task)
+            finally:
+                stdout, stderr = child.communicate(input='\n', timeout=10)
+            self.assertEqual(child.returncode, 73, stdout + stderr)
+        with subprocess.Popen([sys.executable, '-B', '-c', 'import sys; sys.stdin.readline()'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding='utf-8') as unrelated:
+            try:
+                self.assertIs(windows_process_state(unrelated.pid)[0], False)
+                finished_ns = journal.stat().st_mtime_ns - 5_000_000_000
+                task['worker_pid'] = unrelated.pid
+                durable_json(journal, task)
+                os.utime(journal, ns=(finished_ns, finished_ns))
+                with patch('pipeline_v3.windows_process_state', return_value=(None, None)):
+                    self.assertEqual(inspect(job_id), task)
+                with patch('ctypes.windll.kernel32.GetDriveTypeW', return_value=4):
+                    self.assertEqual(inspect(job_id), task)
+                with patch('pipeline_v3.time.time_ns', return_value=finished_ns):
+                    self.assertEqual(inspect(job_id), task)
+                self.assertTrue(legacy_worker_active(journal, dict(task, status='queued')))
+                recovered = inspect(job_id)
+                self.assertIsNone(unrelated.poll())
+            finally:
+                unrelated.communicate(input='\n', timeout=10)
+        return recovered
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows process creation times')
+    def test_unrelated_reused_pid_cannot_hide_interrupted_ordinary_or_slot_batches(self):
+        raw = self.original.rename(self.original.with_name('Red (1).png'))
+        pipeline = self.initial.pipeline
+        sessions = self.initial.sessions
+        sid = sessions.open_root(self.folder)['session_id']
+        for kind in ('ordinary', 'slot'):
+            with self.subTest(kind=kind):
+                if kind == 'ordinary':
+                    plan = pipeline.prepare(sid, 'organize')
+                    boundary = raw
+                else:
+                    plan = pipeline.exports.prepare(sid, 'package', output_root=self.output)
+                    boundary = Path(plan['delivery_root'])
+                job_id = plan['job_id']
+                recovered = self.recover_legacy_worker(kind, plan['preview_id'], boundary, job_id)
+                if kind == 'ordinary':
+                    self.assertEqual((recovered['status'], recovered['recovery_status']),
+                                     ('organize-failed', 'needs-recovery'))
+                    pipeline.undo(job_id)
+                    self.assertEqual(sha256(raw), self.digest)
+                else:
+                    self.assertEqual(recovered['status'], 'packaged')
+                    self.assertTrue(recovered['recovered_slot_publication'])
+                    with ZipFile(recovered['zip_files'][0]) as archive:
+                        self.assertEqual(archive.read('SYNTH00001.MAIN.png'), raw.read_bytes())
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows process creation times')
+    def test_unrelated_reused_pid_releases_reviewed_zip_for_recovery_or_new_review(self):
+        pipeline = self.initial.pipeline
+        for before in (False, True):
+            with self.subTest(before_publication=before):
+                plan = pipeline.exports.prepare(self.sid, 'images', output_root=self.output)
+                images = pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(images['status'], 'images-ready')
+                job_id = images['task_id']
+                preview = pipeline.preview_output(job_id)
+                boundary = pipeline._reviewed_destination(images, preview['preview_id'])
+                recovered = self.recover_legacy_worker('reviewed', preview['preview_id'], boundary, job_id, before=before)
+                if before:
+                    self.assertEqual(recovered['status'], 'review-pack-failed')
+                    self.assertIn('重新检查本批图片', recovered['error'])
+                    self.assertFalse(boundary.exists())
+                    preview = pipeline.preview_output(job_id)
+                    recovered = pipeline.pack_output(preview['preview_id'], background=False)
+                self.assertEqual(recovered['status'], 'packaged')
+                with ZipFile(recovered['zip_files'][0]) as archive:
+                    self.assertEqual(archive.read('SYNTH00001.MAIN.png'), self.original.read_bytes())
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows process creation times')
+    def test_unrelated_reused_pid_does_not_hide_a_published_merge(self):
+        source = self.workspace.parent / 'supplement'
+        source.mkdir()
+        other = source / 'Red-2.png'
+        self.image(other)
+        preparation = Preparation(self.initial.sessions, self.initial.pipeline)
+        plan = preparation.prepare('merge', sources=[self.folder, source], output_root=self.output)
+        boundary = Path(plan['destination'])
+        recovered = self.recover_legacy_worker('preparation', plan['preview_id'], boundary, plan['task_id'])
+        self.assertEqual((recovered['status'], recovered['image_count']), ('merge-ready', 2))
+        self.assertEqual({path.name for path in boundary.iterdir()}, {self.original.name, other.name})
+        self.assertEqual(self.initial.sessions.load(recovered['session_id'])['root'], str(boundary))
+
     def test_late_ordinary_status_read_cannot_overwrite_completed_retry(self):
         pipeline = self.initial.pipeline
         output = pipeline.prepare(self.sid, 'package', output_root=self.output)
@@ -488,14 +940,14 @@ class BatchDiscoveryTests(unittest.TestCase):
         durable_json(journal, legacy)
         restarted = False
 
-        def worker_after_retry(pid):
+        def worker_after_retry(path, task):
             nonlocal restarted
             if not restarted:
                 restarted = True
                 self.assertEqual(pipeline.retry_package(job_id, background=False)['status'], 'packaged')
-            return process_alive(pid)
+            return legacy_worker_active(path, task)
 
-        with patch('pipeline_v33.process_alive', side_effect=worker_after_retry):
+        with patch('pipeline_v33.legacy_worker_active', side_effect=worker_after_retry):
             self.assertEqual(pipeline.task(job_id)['status'], 'packaged')
         self.assertEqual(load_json(journal)['status'], 'packaged')
 

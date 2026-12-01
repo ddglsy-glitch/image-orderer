@@ -32,8 +32,12 @@ def _committed_records(workspace, root):
             if not owner.is_absolute():
                 continue
             related = root.is_relative_to(owner) or owner.is_relative_to(root)
-            if not related and not _parent_archive_path(root, owner):
-                continue
+            if not related:
+                archive_owner = _parent_archive_path(root, owner)
+                # An archive draft can also observe an exact rename approved by a child draft.
+                shared_root = root if _parent_archive_path(owner, root) else None
+                if not archive_owner and shared_root is None:
+                    continue
             task = load_json(path.with_name('task.json'))
             if (task['task_id'] != path.parent.name or task['session_id'] != record['session_id']
                     or Path(task['root']) != owner
@@ -41,15 +45,18 @@ def _committed_records(workspace, root):
                     or record['status'] not in {'applied', 'undone', 'names-undone'}):
                 continue
             if not related:
-                entries = _confirmed_archive_renames(path, owner, record)
-                if entries:
-                    yield owner, {**record, 'entries': entries}
-                continue
+                entries = _confirmed_archive_moves(path, owner, record,
+                                                   archive_owner=archive_owner, shared_root=shared_root)
+                if not entries:
+                    continue
+                record = {**record, 'entries': entries}
             yield owner, record
             if record['status'] == 'names-undone':
                 undo = load_json(path.with_name('name-undo-v31.json'))
                 if (undo['status'] == 'undone' and undo['session_id'] == task['session_id']
                         and undo.get('job_id', task['task_id']) == task['task_id']):
+                    if not related:
+                        undo = {**undo, 'entries': _confirmed_archive_undo(owner, record['entries'], undo['entries'])}
                     yield owner, undo
         except (OSError, ValueError, KeyError, TypeError):
             # Unavailable records cannot prove a move. The usual file check still applies.
@@ -89,8 +96,8 @@ def _committed_records(workspace, root):
             continue
 
 
-def _confirmed_archive_renames(path, owner, record):
-    """Use only the confirmed in-place renames from a draft opened in a parent archive."""
+def _confirmed_archive_moves(path, owner, record, *, archive_owner, shared_root):
+    """Check recorded moves in an archive beyond the original draft directory."""
     plan = load_json(path.with_name('plan-v3.json'))
     if (plan['job_id'] != path.parent.name or plan['session_id'] != record['session_id']
             or Path(plan['root']) != owner or plan['allowed_roots'] != record['allowed_roots']):
@@ -99,13 +106,50 @@ def _confirmed_archive_renames(path, owner, record):
     approved = [(row['id'], row['old'], row['new'], _fingerprint(row)) for row in plan['entries']]
     if approved != [(row['id'], row['old'], row['new'], _fingerprint(row)) for row in entries]:
         return []
-    renames = []
+    archive_parent = archive_directory(owner)
+    further_archive = archive_parent / path.parent.name
+    can_archive = archive_owner and plan['operation'] == 'organize' and Path(plan['archive_root']) == further_archive
+    shared = {}
+    exact = set()
+    if (shared_root is not None and plan['operation'] == 'rename-only' and plan['action'] == 'organize'
+            and plan['before']['session_id'] == record['session_id'] and Path(plan['before']['root']) == owner):
+        shared = plan.get('shared_rename_targets', {})
+        require(isinstance(shared, dict), '归档改名记录与本批确认不一致')
+        exact = set(record['allowed_roots'])
+    before = {row['id']: row for row in plan['before']['files']}
+    prior_archives = [Path(value) for value in plan['before']['archive_roots'] if Path(value).parent == archive_parent]
+    moves = []
     for row in entries:
         old, new = Path(row['old']), Path(row['new'])
-        if old.parent == new.parent and old.parent.is_relative_to(owner):
-            renames.append(row)
-    # The approved edge works in both directions if the name is later undone.
-    return renames
+        prior = before.get(row['id'])
+        if not prior or prior['source_path'] != row['old'] or _fingerprint(prior) != _fingerprint(row):
+            continue
+        shared_rename = (shared_root is not None and shared.get(row['id']) == row['new']
+                         and row['old'] in exact and row['new'] in exact
+                         and old.is_relative_to(shared_root) and old.suffix == new.suffix)
+        inside_owner = archive_owner and any(old.is_relative_to(base) for base in [owner, *prior_archives])
+        if old.parent == new.parent and (inside_owner or shared_rename):
+            moves.append(row)
+        elif can_archive and old.is_relative_to(owner):
+            origin = _original_path(owner, prior)
+            if origin is not None and new == further_archive / origin.relative_to(owner).parent / old.name:
+                moves.append(row)
+    return moves
+
+
+def _confirmed_archive_undo(owner, approved, entries):
+    """An undo can restore the filename in a later archive of the same photo."""
+    by_id = {row['id']: row for row in approved}
+    moves = []
+    for row in entries:
+        prior = by_id.get(row['id'])
+        old, new = Path(row['old']), Path(row['new'])
+        if (prior and _fingerprint(row) == _fingerprint(prior)
+                and old.parent == new.parent and old.name != new.name
+                and old.name == Path(prior['new']).name and new.name == Path(prior['old']).name
+                and (old.is_relative_to(owner) or _parent_archive_path(owner, old))):
+            moves.append(row)
+    return moves
 
 
 def _legacy_rename_record(path, root):
@@ -114,7 +158,8 @@ def _legacy_rename_record(path, root):
             or record['status'] not in {'applied', 'undone'}):
         return None
     owner = Path(record['root'])
-    if not owner.is_absolute() or not (root.is_relative_to(owner) or owner.is_relative_to(root)):
+    related = root.is_relative_to(owner) or owner.is_relative_to(root)
+    if not owner.is_absolute() or not (related or _parent_archive_path(root, owner, include_container=True)):
         return None
     task = load_json(path.with_name('task.json'))
     if (task['task_id'] != path.parent.name or Path(task['root']) != owner
@@ -141,17 +186,26 @@ def _legacy_rename_record(path, root):
                 and type(item['size']) is int and item['size'] >= 0
                 and re.fullmatch(r'[0-9a-f]{64}', item['sha256'])
                 and inventory[item['old']] == (item['size'], item['sha256']), '旧改名记录与确认清单不一致')
-        entries.append({**item, 'old': str(old), 'new': str(new)})
+        # The old page can open the entire archive container. Only its batch
+        # entries are candidates for a draft outside that directory.
+        if related or _parent_archive_path(root, old):
+            entries.append({**item, 'old': str(old), 'new': str(new)})
     return owner, {**record, 'allowed_roots': [str(owner)], 'entries': entries}
 
 
-def _parent_archive_path(root, path):
-    for ancestor in root.parents:
+def _parent_archive_path(root, path, *, include_container=False):
+    for ancestor in (root, *root.parents):
         if not ancestor.name:
             continue
         archive = archive_directory(ancestor)
         if path.is_relative_to(archive):
             parts = path.relative_to(archive).parts
+            # A draft opened at the batch folder can archive into its own
+            # sibling, inside this same archive tree.
+            while parts and re.fullmatch(r'v3-[0-9a-f]{24}-未选用图片', parts[0]):
+                parts = parts[1:]
+            if not parts and include_container:
+                return True
             if parts and re.fullmatch(r'v3-[0-9a-f]{24}', parts[0]):
                 return True
     return False

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import hmac
-import json
 import os
 import secrets
 import threading
@@ -79,9 +78,7 @@ class Handler(previous.Handler):
                 if not hmac.compare_digest(key, self.server.token):
                     self.authenticate()
                 template = (ASSETS / 'image-orderer-v33.html').read_text(encoding='utf-8')
-                boot = json.dumps({'token': self.server.token, 'version': VERSION}).replace('<', '\\u003c')
-                template = template.replace('<!--BOOT-->', '<script nonce="' + self.server.token + '">window.BOOT=' + boot + ';</script>')
-                self.send_data(template, content_type='text/html; charset=utf-8', cookie=True)
+                self.send_page(template, VERSION)
                 return
             self.authenticate()
             if url.path == '/api/health':
@@ -124,7 +121,7 @@ class Handler(previous.Handler):
                     os.startfile(str(directory))
                 result = {'path': str(directory)}
             elif path == '/api/slot-preview':
-                result = export_public(self.server.pipeline.exports.prepare(data['session_id'], data.get('action', 'package'),
+                result = export_public(self.preview_draft(data, self.server.pipeline.exports.prepare,
                     colors=data.get('colors'), slots=data.get('slots'), output_root=data.get('output_root')))
             elif path == '/api/slot-from-order':
                 result = export_public(self.server.pipeline.exports.from_manifest(data['order']))
@@ -148,6 +145,8 @@ def serve(workspace, *, port=0, runtime=None, server_type=LocalServer):
         durable_json(runtime, {'port': server.server_port, 'token': server.token, **runtime_process_fields(),
                               'workspace': str(server.sessions.workspace), 'version': server.version})
     try:
+        if not runtime:
+            legacy.announce_server(server)
         server.serve_forever(poll_interval=.2)
     finally:
         server.server_close()

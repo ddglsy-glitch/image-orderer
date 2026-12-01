@@ -2,7 +2,6 @@
 import argparse
 from functools import partial
 import hmac
-import json
 import os
 import secrets
 import threading
@@ -58,7 +57,8 @@ class LocalServer(previous.LocalServer):
 
 
 class Handler(previous.Handler):
-    def send_data(self, value, code=200, content_type='application/json; charset=utf-8', *, filename=None, cookie=False):
+    def send_data(self, value, code=200, content_type='application/json; charset=utf-8', *, filename=None, cookie=False,
+                  script_nonce=None):
         # Transport-only keys: keep saved drafts, batch signatures and exported manifests unchanged.
         if code == 200 and isinstance(value, dict) and filename is None:
             path = urlsplit(self.path).path
@@ -78,7 +78,7 @@ class Handler(previous.Handler):
                 value['session'].pop('product_proof', None)
             elif path == '/api/slot-from-order':
                 value = {**value, 'color_keys': color_keys(value['colors'])}
-        return super().send_data(value, code, content_type, filename=filename, cookie=cookie)
+        return super().send_data(value, code, content_type, filename=filename, cookie=cookie, script_nonce=script_nonce)
 
     def do_GET(self):
         url = urlsplit(self.path)
@@ -91,9 +91,7 @@ class Handler(previous.Handler):
                 if not hmac.compare_digest(parse_qs(url.query).get('key', [''])[0], self.server.token):
                     self.authenticate()
                 template = (previous.ASSETS / 'image-orderer-v34.html').read_text(encoding='utf-8')
-                boot = json.dumps(dict(token=self.server.token, version=VERSION, colorKeys=True)).replace('<', '\\u003c')
-                tag = '<script nonce="' + self.server.token + '">window.BOOT=' + boot + ';</script>'
-                self.send_data(template.replace('<!--BOOT-->', tag), content_type='text/html; charset=utf-8', cookie=True)
+                self.send_page(template, VERSION, colorKeys=True)
             else:
                 self.authenticate()
                 if url.path in assets:

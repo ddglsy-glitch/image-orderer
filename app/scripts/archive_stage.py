@@ -1,18 +1,20 @@
 """Verified ZIP publication and restartable cleanup on the output volume."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 from functools import cached_property
 from os import fstat, fsync, link, name as os_name
 from pathlib import Path
+from stat import S_ISREG
 from shutil import copyfileobj
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 import uuid
 import zipfile
 
 import image_zip
 from image_zip import load_json, require, sha256
+from picture_move import open_stable_reader, remove_empty_directory_verified, remove_file_verified
 from rename_files import durable_json
 from task_journal import file_claim as cleanup_claim
 
@@ -90,10 +92,14 @@ class ArchivePrefix(AppendOnly):
 
 
 def write_batch(stream, entries, resolve_source):
+    _write_entries(stream, entries, lambda row: image_zip.open_source(resolve_source(row), row))
+
+
+def _write_entries(stream, entries, open_entry):
     with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
         for row in entries:
             digest, size = hashlib.sha256(), 0
-            with Path(resolve_source(row)).open('rb') as source, archive.open(row['target'], 'w') as member:
+            with open_entry(row) as source, archive.open(row['target'], 'w') as member:
                 while chunk := source.read(1024 * 1024):
                     digest.update(chunk)
                     size += len(chunk)
@@ -101,13 +107,25 @@ def write_batch(stream, entries, resolve_source):
             require(size == row['size'] and digest.hexdigest() == row['sha256'], '打包期间图片变化：' + row['source'])
 
 
+def verify_written_zip(path, entries):
+    """Require the exact bytes of a completed append-only output before discarding it."""
+    with path.open('rb') as existing, zipfile.ZipFile(path) as archive:
+        try:
+            _write_entries(ArchivePrefix(existing), entries, lambda row: archive.open(row['target']))
+        except EndOfArchivePrefix as exc:
+            raise image_zip.InputError('已完成的暂存 ZIP 提前结束，已保留：' + str(path)) from exc
+        require(not existing.read(1), '已完成的暂存 ZIP 包含额外数据，已保留：' + str(path))
+
+
 def verify_partial(path, entries, resolve_source):
     if path.stat().st_size == 0:
         return  # A marked stage may own an empty file created immediately before an exit.
     for row in entries:
         source = Path(resolve_source(row))
-        require(source.stat().st_size == row['size'] and sha256(source) == row['sha256'],
-                '原确认图片变化，未完成的 ZIP 内容无法核验，已保留：' + str(path))
+        with image_zip.open_source(source, row) as original:
+            require(fstat(original.fileno()).st_size == row['size']
+                    and hashlib.file_digest(original, 'sha256').hexdigest() == row['sha256'],
+                    '原确认图片变化，未完成的 ZIP 内容无法核验，已保留：' + str(path))
     with path.open('rb') as existing:
         try:
             write_batch(ArchivePrefix(existing), entries, resolve_source)
@@ -129,15 +147,18 @@ def require_partial_identity(path, expected):
 
 
 @contextmanager
-def create_partial(path, *, preparation_root=None, record_temporary=None):
+def create_partial(path, *, preparation_root=None, record_temporary=None, init_prefix='.slot-partial-init-'):
     if record_temporary is None:
         with path.open('xb') as stream:
             yield stream, None
         return
 
     # The canonical path is populated only after its owner is durably recorded.
-    with TemporaryDirectory(prefix='.slot-partial-init-', dir=preparation_root) as folder:
-        private = Path(folder) / 'unpublished'
+    folder = Path(mkdtemp(prefix=init_prefix, dir=preparation_root))
+    folder_id = partial_file_identity(folder.lstat())
+    private = folder / 'unpublished'
+    owned = None
+    try:
         with private.open('xb') as stream:
             owned = partial_file_identity(fstat(stream.fileno()))
         record_temporary(path, owned)
@@ -148,6 +169,17 @@ def create_partial(path, *, preparation_root=None, record_temporary=None):
         else:
             link(private, path)
             private.unlink()
+    finally:
+        # Nothing here is required for recovery. Never recursively remove a
+        # scratch directory, since it may now contain other files.
+        try:
+            if folder.resolve() == folder and partial_file_identity(folder.lstat()) == folder_id:
+                if owned is not None and private.exists():
+                    require_partial_identity(private, owned)
+                    private.unlink()
+                folder.rmdir()
+        except (OSError, ValueError):
+            pass
     require_partial_identity(path, owned)
     with path.open('r+b') as stream:
         require(partial_file_identity(fstat(stream.fileno())) == owned, '临时输出文件身份已变化：' + str(path))
@@ -157,7 +189,13 @@ def create_partial(path, *, preparation_root=None, record_temporary=None):
 def write_zip(path, entries, resolve_source, *, preparation_root=None, record_temporary=None):
     partial = path.with_suffix('.zip.partial')
     with create_partial(partial, preparation_root=preparation_root, record_temporary=record_temporary) as (output, owned):
-        write_batch(AppendOnly(output), entries, resolve_source)
+        try:
+            write_batch(AppendOnly(output), entries, resolve_source)
+        except (OSError, ValueError):
+            # ZipFile closes a rejected input with a central directory for the
+            # incomplete batch. An empty file on our own handle is retryable.
+            output.truncate(0)
+            raise
         output.flush()
         fsync(output.fileno())
     verify_zip(partial, entries)
@@ -176,14 +214,14 @@ def verify_image_partial(path, row, resolve_source):
     source = Path(resolve_source(row))
     verify_image(source, row)
     require(path.stat().st_size <= row['size'], '未完成的 ASIN 图片大小已变化，已保留：' + str(path))
-    with path.open('rb') as partial, source.open('rb') as original:
+    with path.open('rb') as partial, image_zip.open_source(source, row) as original:
         while chunk := partial.read(1024 * 1024):
             require(chunk == original.read(len(chunk)), '未完成的 ASIN 图片内容已变化，已保留：' + str(path))
 
 
 def write_image(path, row, resolve_source, *, preparation_root, record_temporary):
     partial = path.with_name(path.name + '.partial')
-    with Path(resolve_source(row)).open('rb') as source:
+    with image_zip.open_source(resolve_source(row), row) as source:
         with create_partial(partial, preparation_root=preparation_root, record_temporary=record_temporary) as (output, owned):
             copyfileobj(source, output, length=1024 * 1024)
             output.flush()
@@ -197,6 +235,21 @@ def write_image(path, row, resolve_source, *, preparation_root, record_temporary
 def file_fingerprint(path):
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def verified_file_receipt(path, verify):
+    """Bind a cleanup verifier's approval to the opened file and its exact bytes."""
+    with open_stable_reader(path) as stream:
+        info = fstat(stream.fileno())
+        fingerprint = file_fingerprint(path)
+        error = '核验期间临时文件已变化，已保留：' + str(path)
+        require(S_ISREG(info.st_mode) and path.resolve() == path
+                and fingerprint[:4] == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), error)
+        verify(path)
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        require(file_fingerprint(path) == fingerprint, error)
+        owned = partial_file_identity(info)
+        return {'file_id': owned[:2], 'birthtime_ns': owned[2], 'size': info.st_size, 'sha256': digest}
 
 
 def direct_children(folder):
@@ -232,8 +285,11 @@ class VerifiedStage:
 
     @cached_property
     def owner(self):
+        # Keep hashes comparable to the original content-only stage receipts on retry.
+        contents = {name: ([image_zip.content_entry(row) for row in value] if isinstance(value, list)
+                           else image_zip.content_entry(value)) for name, value in self.expected.items()}
         return {'kind': self.stage_kind, 'token': self.token,
-                'entries_sha256': hashlib.sha256(json.dumps(self.expected, sort_keys=True).encode()).hexdigest()}
+                'entries_sha256': hashlib.sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()}
 
     def _content_path(self, stage):
         payload = stage / PAYLOAD
@@ -249,6 +305,18 @@ class VerifiedStage:
             return direct_children(files[0]) if files else []
         return files
 
+    def _verify_payload(self, path, *, removing=False):
+        if path.name in self.expected:
+            if removing:
+                self._verify_removable_output(path, self.expected[path.name])
+            else:
+                self._verify_complete(path, self.expected[path.name])
+        else:
+            name = path.name.removesuffix('.partial')
+            require(name != path.name and name in self.expected,
+                    '临时输出目录包含其他文件，已保留：' + str(path))
+            self._verify_unfinished(path, self.expected[name])
+
     def _inspect(self, stage):
         children = {path.name: path for path in direct_children(stage)}
         marker = children.get(OWNER)
@@ -259,13 +327,7 @@ class VerifiedStage:
         for path in self._payload_files(stage, children):
             require(path.is_file(), '临时输出目录包含其他文件，已保留：' + str(path))
             fingerprint = file_fingerprint(path)
-            if path.name in self.expected:
-                self._verify_complete(path, self.expected[path.name])
-            else:
-                name = path.name.removesuffix('.partial')
-                require(name != path.name and name in self.expected,
-                        '临时输出目录包含其他文件，已保留：' + str(path))
-                self._verify_unfinished(path, self.expected[name])
+            self._verify_payload(path)
             require(file_fingerprint(path) == fingerprint, '核验期间临时输出已变化，已保留：' + str(path))
             inventory[path.name] = fingerprint
         return inventory
@@ -273,22 +335,30 @@ class VerifiedStage:
     def _remove_retired(self, retired, contents):
         paths = {path.name: path for path in direct_children(retired)}
         marker = paths.get(OWNER)
-        require(marker and marker.is_file() and load_json(marker) == self.owner,
-                '临时输出目录归属无法核验，已保留：' + str(retired))
+        ownership_error = '临时输出目录归属无法核验，已保留：' + str(retired)
+        require(marker and marker.is_file(), ownership_error)
+        marker_receipt = verified_file_receipt(marker, lambda path: require(load_json(path) == self.owner, ownership_error))
         payload = retired / PAYLOAD
         content = self._content_path(retired)
         found = {path.name: file_fingerprint(path) for path in self._payload_files(retired, paths)}
         require(paths.keys() <= {OWNER, PAYLOAD} and found == contents,
                 '核验期间临时输出目录已变化，已保留：' + str(retired))
-        for name in contents:
-            (content / name).unlink()
-        if self.payload_directory and content.exists():
-            content.rmdir()
+        def verify_for_removal(path):
+            require(file_fingerprint(path) == contents[path.name], '核验期间临时输出已变化，已保留：' + str(path))
+            self._verify_payload(path, removing=True)
+
+        receipts = {name: verified_file_receipt(content / name, verify_for_removal) for name in contents}
+        directories = [content] if self.payload_directory and content.exists() else []
         if payload.exists():
-            payload.rmdir()
+            directories.append(payload)
+        directory_ids = [(path, partial_file_identity(path.lstat())[:2]) for path in [*directories, retired]]
+        for name, receipt in receipts.items():
+            remove_file_verified(content / name, receipt)
+        for path, file_id in directory_ids[:-1]:
+            remove_empty_directory_verified(path, file_id)
         # Keep the owner marker until all potentially large payloads are gone.
-        (retired / OWNER).unlink()
-        retired.rmdir()
+        remove_file_verified(marker, marker_receipt)
+        remove_empty_directory_verified(*directory_ids[-1])
 
     def reclaim_retired(self):
         for path in cleanup_candidates(self.output_root, self.token, prefix=self.stage_prefix):
@@ -324,11 +394,12 @@ class VerifiedStage:
         self._create()
         return False
 
-    def publish(self, folder):
+    def publish(self, folder, *, publication=nullcontext):
         require(self._inspect(self.stage).keys() == self.expected.keys(), '临时输出清单与本批不同，已保留')
         require(folder.resolve() == folder and not folder.is_symlink() and not folder.exists(),
                 '本批输出目录已存在，不能覆盖')
-        self.payload.rename(folder)
+        with publication():
+            self.payload.rename(folder)
 
 
 class ArchiveStage(VerifiedStage):
@@ -341,6 +412,7 @@ class ArchiveStage(VerifiedStage):
         return dict(zip(archive_names(self.product, len(batches)), batches))
 
     _verify_complete = staticmethod(verify_zip)
+    _verify_removable_output = staticmethod(verify_written_zip)
 
     def _verify_unfinished(self, path, entries):
         verify_partial(path, entries, self.resolve_source)
@@ -361,7 +433,7 @@ class ImageStage(VerifiedStage):
     def expected(self):
         return {row['target']: row for row in self.entries}
 
-    _verify_complete = staticmethod(verify_image)
+    _verify_complete = _verify_removable_output = staticmethod(verify_image)
 
     def _verify_unfinished(self, path, row):
         verify_image_partial(path, row, self.resolve_source)

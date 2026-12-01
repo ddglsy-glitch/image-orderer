@@ -32,19 +32,19 @@ from unittest.mock import patch
 
 scripts, workspace, job_id = sys.argv[1:]
 sys.path.insert(0, scripts)
-from pipeline_v3 import Pipeline
+import pipeline_v3
 from session_v34 import Sessions
 
-rename = Path.rename
+move_picture = pipeline_v3.move_picture_verified
 
-def stop_after_temporary(path, destination):
-    result = rename(path, destination)
+def stop_after_temporary(path, destination, entry):
+    result = move_picture(path, destination, entry)
     if Path(destination).suffix == '.tmp':
         os._exit(73)
     return result
 
-with patch.object(Path, 'rename', stop_after_temporary):
-    Pipeline(Sessions(workspace)).undo(job_id)
+with patch.object(pipeline_v3, 'move_picture_verified', stop_after_temporary):
+    pipeline_v3.Pipeline(Sessions(workspace)).undo(job_id)
 raise AssertionError('worker did not rename an original')
 """
 
@@ -148,10 +148,10 @@ class LiveTaskWorkerLeaseTests(unittest.TestCase):
         job_id = task['task_id']
         journal = self.pipeline.task_path(job_id) / 'task.json'
         other = Pipeline(Sessions(self.workspace))
-        rename = Path.rename
+        move_picture = pipeline_v3.move_picture_verified
 
-        def stop_in_temporary(path, destination):
-            result = rename(path, destination)
+        def stop_in_temporary(path, destination, entry):
+            result = move_picture(path, destination, entry)
             if path.name == 'Red-1.png' and Path(destination).suffix == '.tmp':
                 raise OSError('synthetic interruption after staging')
             return result
@@ -159,7 +159,7 @@ class LiveTaskWorkerLeaseTests(unittest.TestCase):
         with ExitStack() as handles:
             with (self.terminal_lock(journal, handles, pipeline_v32,
                                      lambda value: value.get('naming_undo_status') == 'needs-recovery'),
-                  patch.object(Path, 'rename', stop_in_temporary)):
+                  patch.object(pipeline_v3, 'move_picture_verified', stop_in_temporary)):
                 with self.assertRaises(PermissionError):
                     self.pipeline.undo(job_id)
         pending = other.task(job_id)

@@ -14,11 +14,12 @@ from pathlib import Path
 import image_zip
 import task_journal
 from image_zip import InputError, load_json, require, sha256
-from pipeline_v3 import transition, process_alive
+from picture_move import remove_empty_directory_verified, remove_file_verified
+from pipeline_v3 import legacy_worker_active, transition
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
-from session_v3 import (BASIC_COLORS, available_copy_name, generated_component, identity, infer_color_match, infer_product,
-                        natural, now, path_key, photo_inventory)
+from session_v3 import (BASIC_COLORS, DraftUnavailable, archive_directory, available_copy_name, generated_component, identity,
+                        infer_color_match, infer_product, natural, now, path_key, photo_inventory, read_draft_record)
 from session_v33 import merge_product_candidates, resolve_merge_product
 from source_scan import recursive_files
 
@@ -77,7 +78,7 @@ class Preparation:
                 with task_journal.worker_claim(path, 'preparation') as claimed:
                     if claimed:
                         return self._recover_execution(path, task, record)
-            elif not process_alive(task.get('worker_pid')):
+            elif not legacy_worker_active(path, task):
                 return self._recover_execution(path, task, record)
         return task
 
@@ -168,13 +169,40 @@ class Preparation:
         require(path.is_file(), '准备预览不存在，请重新预览')
         return load_json(path)
 
-    def _states(self, paths):
+    @staticmethod
+    def _read_draft(file):
+        state = read_draft_record(file)
+        if any(not isinstance(row, dict) or not isinstance(row.get('source_path'), str) or not row['source_path']
+               for row in state['files']):
+            raise DraftUnavailable(f'暂时无法读取草稿 {file.parent.name}，请恢复草稿记录后重试')
+        return state
+
+    def _states(self, paths, *, required=(), skip_unavailable=False, unavailable=None):
         keys = {path_key(p) for p in paths}
+        required = set(required)
         states = []
         for file in self.sessions.session_paths():
-            state = load_json(file)
+            session_id = file.parent.name
+            try:
+                state = self._read_draft(file)
+            except DraftUnavailable:
+                if session_id in required or not skip_unavailable:
+                    raise
+                if unavailable is not None:
+                    unavailable.add(file)
+                # Unknown drafts stay untouched. Once readable, the committed
+                # move record lets them reconnect to the exact file.
+                continue
+            required.discard(session_id)
             if any(path_key(f['source_path']) in keys for f in state['files']):
-                states.append(self.sessions.load(file.parent.name))
+                try:
+                    states.append(self.sessions.load(session_id))
+                except (OSError, ValueError):
+                    if unavailable is None:
+                        raise
+                    unavailable.add(file)
+        if required:
+            raise DraftUnavailable(f'暂时无法读取草稿 {min(required)}，请恢复草稿记录后重试')
         return sorted(states, key=lambda s: s.get('updated_at', ''), reverse=True)
 
     def _source_root(self, root):
@@ -182,11 +210,12 @@ class Preparation:
         require(root.is_dir() and not self.sessions.workspace.is_relative_to(root), '请选择有效的图片目录')
         return root
 
-    def _scan(self, root, active_session=None):
+    def _scan(self, root, active_session=None, *, suffix=False, unavailable=None):
         paths = sorted(recursive_files(root, image_zip.PHOTO_EXT, include_other=True),
                        key=lambda p: natural(p.relative_to(root).as_posix()))
         photos = [p for p in paths if p.suffix.lower() in image_zip.PHOTO_EXT]
-        states = self._states(photos)
+        states = self._states(photos, required=[active_session] if suffix and active_session else (),
+                              skip_unavailable=True, unavailable=unavailable)
         active = next((s for s in states if s['session_id'] == active_session), states[0] if states else None)
         by_path = {path_key(f['source_path']): f for f in active['files']} if active else {}
         data = self.sessions.catalog()
@@ -211,6 +240,55 @@ class Preparation:
                 inferred.append(row)
         self.sessions.restore_source_colors(inferred, path_field='source')
         return root, rows, len(paths) - len(photos), states
+
+    @staticmethod
+    def _draft_routes(file):
+        try:
+            data = load_json(file)
+            require(data['session_id'] == file.parent.name and isinstance(data['archive_roots'], list),
+                    '草稿路由不完整')
+            root = Path(data['root'])
+            archives = [Path(value) for value in data['archive_roots']]
+            require(all(path.is_absolute() for path in [root, *archives]), '草稿路由不完整')
+            return [path.resolve() for path in [root, archive_directory(root), *archives]]
+        except (OSError, ValueError, KeyError, TypeError):
+            return ()
+
+    def _merge_product_preview(self, scans, active_session, catalog, unavailable):
+        paths = set(self.sessions.product_evidence_paths())
+        if active_session:
+            paths.add(self.sessions.file(active_session))
+        drafts = []
+        for path in sorted(paths - unavailable):
+            try:
+                drafts.append(self._read_draft(path))
+            except DraftUnavailable:
+                unavailable.add(path)
+
+        roots = [root for root, rows, _, _ in scans if rows]
+        message = '草稿款号依据暂时无法核对，仍可合并副本。合并后请核对款号，再生成图片或 ZIP。'
+        if unavailable:
+            sources = {self.sessions._source_identity(row['source'], row)
+                       for _, rows, _, _ in scans for row in rows}
+            try:
+                lineage = self.sessions._registered_source_lineage(drafts, sources)
+            except (OSError, ValueError, KeyError, TypeError):
+                return [], list(map(str, roots)), None, message
+            boundaries = [*roots, *(original for entries in lineage.values() for original, _, _, _ in entries)]
+            uncertain = []
+            for path in sorted(unavailable):
+                routes = self._draft_routes(path)
+                if (path.parent.name == active_session or not routes
+                        or any(route.is_relative_to(source) or source.is_relative_to(route)
+                               for route in routes for source in boundaries)):
+                    uncertain.append(path.parent.name)
+            if uncertain:
+                return [], list(map(str, roots)), None, '草稿 ' + '、'.join(uncertain) + ' 无法读取。' + message
+        try:
+            with self.sessions.use_merge_product_evidence(drafts):
+                return (*self._merge_products(scans, active_session, catalog), None)
+        except (DraftUnavailable, OSError, KeyError, TypeError):
+            return [], list(map(str, roots)), None, message
 
     def _merge_products(self, scans, active_session, catalog):
         candidates = set()
@@ -268,12 +346,17 @@ class Preparation:
             if not explicit_root:
                 # A partial claim can expose a mismatch. Complete nested sources
                 # already contribute their product, as before.
+                unclaimed = {}
                 for row in rows:
                     claim = manual_claims.get(path_key(row['source']))
                     if claim:
                         evidence = claim['product'], claim['catalog_version']
                         if not (claim['full_root'] and verified_nested.get(path_key(claim['root'])) == evidence):
                             partial.add(evidence)
+                    else:
+                        path = Path(row['source'])
+                        unclaimed[self.sessions._source_identity(path, row)] = path
+                partial.update(self.sessions.nested_source_products(root, unclaimed, states, catalog).values())
             evidence_by_root.append((root, root_products, set(verified_nested.values()), partial))
 
         # A proof from any source can establish that spellings from the same
@@ -335,7 +418,8 @@ class Preparation:
             for source in sorted(roots, key=path_key):
                 leases.enter_context(self.sessions.lock_root(source))
             self.sessions.require_recovered_sources(roots)
-            scans = [self._scan(source, session_id) for source in roots]
+            unavailable = set() if mode == 'merge' else None
+            scans = [self._scan(source, session_id, suffix=mode == 'suffix', unavailable=unavailable) for source in roots]
             rows = [r for _, items, _, _ in scans for r in items]
             require(rows, '源目录没有图片')
             job_id = 'prep-' + uuid.uuid4().hex[:24]
@@ -359,9 +443,12 @@ class Preparation:
                     row['destination'] = str(target)
             if mode == 'suffix':
                 require(len({tuple(r['file_id']) for r in rows}) == len(rows), '多张图片指向同一文件，无法安全改名')
+                moving_sources = {path_key(row['source']): row['file_id'] for row in rows}
                 for row in rows:
-                    require(not Path(row['destination']).exists(),
-                            '目标名称已被其他文件占用：' + row['destination'])
+                    target = Path(row['destination'])
+                    if target.exists() or target.is_symlink():
+                        require(not target.is_symlink() and moving_sources.get(path_key(target)) == identity(target),
+                                '目标名称已被其他文件占用：' + str(target))
             states = {s['session_id']: s for _, _, _, values in scans for s in values}
             plan = {'preview_id': uuid.uuid4().hex, 'task_id': job_id, 'mode': mode, 'version': self.pipeline.version,
                     'sources': [str(p) for p in roots], 'rows': rows, 'skipped_non_images': sum(n for _, _, n, _ in scans),
@@ -370,11 +457,13 @@ class Preparation:
                     'session_revisions': {sid: s['revision'] for sid, s in states.items()}, 'created_at': now()}
             if mode == 'merge':
                 catalog = self.sessions.catalog()
-                candidates, unresolved, exact_version = self._merge_products(scans, session_id, catalog)
+                candidates, unresolved, exact_version, warning = self._merge_product_preview(scans, session_id, catalog, unavailable)
                 plan.update(merge_product_candidates=candidates, merge_catalog_version=catalog['version'],
                             merge_exact_catalog_version=exact_version,
                             merge_unresolved_sources=unresolved,
                             merge_product='' if unresolved else resolve_merge_product(catalog, candidates))
+                if warning:
+                    plan['merge_product_warning'] = warning
             durable_json(self.plans / (plan['preview_id'] + '.json'), plan)
             return plan
 
@@ -396,17 +485,23 @@ class Preparation:
             require(path.is_file() and identity(path) == row['file_id'] and path.stat().st_size == row['size'] and sha256(path) == row['sha256'],
                     '源图片缺失或已改动：' + path.name)
         for sid, revision in plan['session_revisions'].items():
+            read_draft_record(self.sessions.file(sid))
             require(self.sessions.load(sid)['revision'] == revision, '相关排图任务已变化，请重新预览')
         if plan['mode'] == 'suffix':
-            affected = {state['session_id'] for state in self._states(r['source'] for r in plan['rows'])}
+            states = self._states((row['source'] for row in plan['rows']),
+                                  required=plan['session_revisions'], skip_unavailable=True)
+            affected = {state['session_id'] for state in states}
             require(affected == set(plan['session_revisions']), '相关排图任务已变化，请重新预览')
         if plan['mode'] == 'merge':
-            scans = []
+            scans, unavailable = [], set()
             for root in roots:
                 rows = [row for row in plan['rows'] if Path(row['source']).is_relative_to(root)]
-                scans.append((root, rows, 0, self._states([row['source'] for row in rows])))
-            candidates, unresolved, exact_version = self._merge_products(scans, plan['session_id'], catalog)
+                states = self._states([row['source'] for row in rows], skip_unavailable=True, unavailable=unavailable)
+                scans.append((root, rows, 0, states))
+            candidates, unresolved, exact_version, warning = self._merge_product_preview(
+                scans, plan['session_id'], catalog, unavailable)
             require(candidates == plan['merge_product_candidates'] and unresolved == plan['merge_unresolved_sources']
+                    and warning == plan.get('merge_product_warning')
                     and plan.setdefault('merge_exact_catalog_version', exact_version) == exact_version,
                     '合并来源的款号依据已变化，请重新预览')
 
@@ -490,7 +585,7 @@ class Preparation:
     def _lock_sources(self, plan, leases):
         roots = set(plan['sources'])
         for session_id in plan['session_revisions']:
-            roots.add(load_json(self.sessions.file(session_id))['root'])
+            roots.add(read_draft_record(self.sessions.file(session_id))['root'])
         for root in sorted(roots, key=path_key):
             leases.enter_context(self.sessions.lock_root(root))
 
@@ -505,8 +600,8 @@ class Preparation:
         try:
             for count, row in enumerate(plan['rows'], 1):
                 copied = stage / Path(row['destination']).name
-                copy_verified(row['source'], copied, row)
-                merge_output_files.append({'source_path': row['destination'], 'file_id': identity(copied),
+                copied_id = copy_verified(row['source'], copied, row)
+                merge_output_files.append({'source_path': row['destination'], 'file_id': copied_id,
                                            'size': row['size'], 'sha256': row['sha256']})
                 task['progress'] = count
                 durable_json(self.task_dir(plan['task_id']) / 'task.json', task)
@@ -526,9 +621,12 @@ class Preparation:
             if published:
                 raise InputError(f'合并副本已保留在 {final}，请打开核对后继续。{exc}') from exc
             try:
-                for path in verify_merge_directory(stage, directory_id, merge_output_files):
-                    path.unlink()
-                stage.rmdir()
+                verify_merge_directory(stage, directory_id, merge_output_files)
+                for row in merge_output_files:
+                    path = stage / Path(row['source_path']).name
+                    require(stage.resolve() == stage and identity(stage) == directory_id, '合并临时目录已变化')
+                    remove_file_verified(path, row)
+                remove_empty_directory_verified(stage, directory_id)
             except (OSError, ValueError) as cleanup:
                 raise InputError(f'合并未发布；临时目录已保留在 {stage}，请核对后重新预览。{cleanup}。{exc}') from exc
             raise
@@ -557,10 +655,12 @@ class Preparation:
                 '合并目录含有本批以外的内容')
         result = dict(task, status='merge-ready', session_id=session_id, image_count=len(files), merge_product=state['product'],
                       merge_product_candidates=candidates, merge_output_files=files)
+        if warning := plan.get('merge_product_warning'):
+            result['merge_product_warning'] = warning
         result.pop('error', None)
         return result
 
-    def _sync_paths(self, rows, destination):
+    def _sync_paths(self, rows, destination, session_ids):
         lookup = {tuple(r['file_id']): r for r in rows}
         affected = []
 
@@ -571,10 +671,8 @@ class Preparation:
                 return move
             return None
 
-        for file in self.sessions.session_paths():
-            if not any(matching_move(row) for row in load_json(file)['files']):
-                continue
-            state = self.sessions.load(file.parent.name)
+        for session_id in session_ids:
+            state = self.sessions.load(session_id)
             matched = changed = False
             for row in state['files']:
                 move = matching_move(row)
@@ -609,7 +707,7 @@ class Preparation:
         durable_json(record_file, record)
         try:
             transition(record, record_file, 'new')
-            self._sync_paths(plan['rows'], 'destination')
+            self._sync_paths(plan['rows'], 'destination', states_before)
             self.sessions.remember_colors(plan['rows'], plan['task_id'])
             record['status'] = 'applied'
             durable_json(record_file, record)
@@ -645,7 +743,9 @@ class Preparation:
             require(task['status'] not in {'queued', 'running'}, '本批仍在执行')
             plan = load_json(job / 'plan.json')
             self._lock_sources(plan, leases)
-            for state in self._states(row[key] for row in plan['rows'] for key in ('source', 'destination')):
+            states = self._states((row[key] for row in plan['rows'] for key in ('source', 'destination')),
+                                  required=plan['session_revisions'], skip_unavailable=True)
+            for state in states:
                 leases.enter_context(self.sessions.lock_root(state['root']))
             task = self.task(job_id)
             if task['status'] == 'undone':
@@ -656,7 +756,7 @@ class Preparation:
             if record['status'] == 'applied':
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
             transition(record, record_file, 'old')
-            affected_session_ids = self._sync_paths(plan['rows'], 'source')
+            affected_session_ids = self._sync_paths(plan['rows'], 'source', [state['session_id'] for state in states])
             record.update(status='undone', affected_session_ids=affected_session_ids)
             durable_json(record_file, record)
             task = self._undone_task(task, record)

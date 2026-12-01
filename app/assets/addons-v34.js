@@ -208,9 +208,11 @@ function drawPreparationPreview34(plan) {
   if (merge && Object.hasOwn(plan, 'merge_product')) {
     const candidates = plan.merge_product_candidates || [];
     const hint = candidates.length ? `（来源款号：${candidates.join('、')}）` : '';
-    $('prep-summary').textContent += plan.merge_product
-      ? `\n合并后沿用款号 ${plan.merge_product}`
-      : `\n合并后请先选择款号再出包${hint}`;
+    $('prep-summary').textContent += plan.merge_product_warning
+      ? `\n${plan.merge_product_warning}`
+      : plan.merge_product
+        ? `\n合并后沿用款号 ${plan.merge_product}`
+        : `\n合并后请先选择款号再出包${hint}`;
   }
   $('prep-table').open = false;
   $('prep-rows').replaceChildren();
@@ -231,7 +233,7 @@ renderResult = function() {
   const imageCount = job.image_count ?? 0, zips = job.zip_files || [];
   const reviewed = status === 'review-pack-failed', retry = status === 'package-failed';
   const retryKnown = !S.session?.retry_status_unavailable && !S.session?.batch_sync_pending && S.saved === S.dirty;
-  const undoJob = retryKnown && !S.session?.pending_job && S.session?.undo_job;
+  const undo = batchUndoAction(job);
   const scope = job.operation === 'export-only'
     ? `仅生成 ${job.slots.join('、')} · ${job.colors.join('、')}`
     : job.scope?.mode === 'colors' ? '处理颜色 ' + job.scope.colors.join('、') : '本批处理全部颜色';
@@ -265,13 +267,12 @@ renderResult = function() {
     primary.push(button('undo',job.naming_undo_status === 'needs-recovery' ? '继续撤销本批命名' : '恢复中断操作'));
   if (retryKnown && !running && job.recovery_status !== 'needs-recovery' && S.session?.retry_job && S.session.retry_job !== job.task_id)
     primary.push(button('retry-output','重试上一次失败输出'));
-  if (undoJob && !running && job.recovery_status !== 'needs-recovery' && undoJob !== job.task_id)
-    primary.push(button('undo-naming','撤销上一次命名'));
+  if (undo?.previous) primary.push(button(undo.action,undo.label));
   const version = outputVersion(job);
   const query = version ? '?version=' + encodeURIComponent(version) : '';
   const links = zips.map((p,i) => `<a data-zip-download download href="/api/download/${esc(job.task_id)}/${i}${esc(query)}">${esc(fileName(p))}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
-  if (undoJob === job.task_id) links.push(button('undo','撤销本批命名'));
+  if (undo && !undo.previous) links.push(button(undo.action,undo.label));
   const isOpen = el.dataset.task === job.task_id && el.querySelector('.result-info')?.open;
   el.dataset.task = job.task_id;
   el.hidden = false;

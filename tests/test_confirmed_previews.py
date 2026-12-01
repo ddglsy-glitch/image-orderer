@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
+import zlib
 
 from openpyxl import Workbook
 from PIL import Image
@@ -487,6 +488,30 @@ with patch.object(rename_files, 'durable_json', interrupt):
             sessions.import_order(sid, manifest)
         self.assertEqual(sessions.file(sid).read_bytes(), before)
 
+    def test_v2_restore_preserves_an_assigned_archive_photo_outside_the_manifest(self):
+        sessions = Sessions(self.workspace)
+        state = sessions.load(self.session)
+        sessions.update(self.session, {'revision': state['revision'], 'layout': [
+            {**row, 'position': None} if row['color'] == 'Blue' else row for row in state['files']]})
+        self.command('run', '--session', self.session, '--only-organize')
+        organized = sessions.load(self.session)
+        blue = next(row for row in organized['files'] if row['color'] == 'Blue')
+        self.assertFalse(Path(blue['source_path']).is_relative_to(self.root))
+        red = next(row for row in organized['files'] if row['color'] == 'Red')
+        edited = sessions.update(self.session, {'revision': organized['revision'], 'layout': [
+            {**row, 'position': 3} if row['id'] == blue['id'] else row for row in organized['files']]})
+        name = Path(red['source_path']).name
+        manifest = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'draft',
+                    'folder_name': self.root.name, 'files': [{'path': name, 'size': red['size'], 'sha256': red['sha256']}],
+                    'groups': [{'label': 'Red', 'order': [name], 'slots': {name: 'PT01'}}]}
+        restored = sessions.restore_order(self.session, manifest, edited['revision'])
+        self.assertEqual({row['color']: row['position'] for row in restored['files']}, {'Red': 2, 'Blue': 3})
+        result = self.command('slot-run', '--session', self.session, '--color', 'Blue', '--slot', 'PT02',
+                              '--output-root', self.output)
+        with ZipFile(result['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B012345672.PT02.jpg'])
+            self.assertEqual(package.read(package.namelist()[0]), Path(blue['source_path']).read_bytes())
+
     def test_v2_draft_restores_custom_palette_and_active_color(self):
         sessions = Sessions(self.workspace)
         photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
@@ -542,6 +567,55 @@ with patch.object(rename_files, 'durable_json', interrupt):
             self.assertIn('扩展名与实际 PNG 图片格式不一致', result['error'])
         self.assertFalse(list(self.output.iterdir()))
         self.assertEqual(self.source_inventory(), before)
+
+    def test_folder_with_mpo_can_open_and_export_its_regular_jpegs(self):
+        multiple = self.root / 'Red-2.jpg'
+        Image.new('RGB', (7, 5), 'red').save(multiple, format='MPO', save_all=True,
+                                             append_images=[Image.new('RGB', (7, 5), 'blue')])
+        before = self.source_inventory()
+        opened = self.command('open', '--root', self.root)
+        by_name = {Path(row['source_path']).name: row for row in opened['files']}
+        rejected = by_name[multiple.name]
+        self.assertFalse(rejected['supported'])
+        self.assertIsNone(rejected['position'])
+        self.assertIn('MPO', rejected['preview_error'])
+        self.assertTrue(by_name[self.red.name]['supported'])
+        self.assertEqual(by_name[self.red.name]['position'], 1)
+
+        output = self.command('slot-run', '--session', opened['session_id'], '--color', 'Red',
+                              '--slot', 'MAIN', '--output-root', self.output)
+        with ZipFile(output['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B012345671.MAIN.jpg'])
+            self.assertEqual(archive.read(archive.namelist()[0]), self.red.read_bytes())
+        self.assertEqual(self.source_inventory(), before)
+
+    def test_animated_png_requires_decodable_later_frames(self):
+        root = self.root.parent / 'APNG' / 'ME1'
+        root.mkdir(parents=True)
+        good, broken = root / 'Red-1.png', root / 'Red-2.png'
+        first, second = Image.new('RGB', (7, 5), 'red'), Image.new('RGB', (7, 5), 'blue')
+        first.save(good, format='PNG', save_all=True, append_images=[second], duration=100, loop=0)
+        data = bytearray(good.read_bytes())
+        # Damage only the second frame's compressed pixels, leaving the chunk CRC valid.
+        start = data.index(b'fdAT')
+        length = int.from_bytes(data[start - 4:start], 'big')
+        end = start + 4 + length
+        data[start + 8:end] = bytes(length - 4)
+        data[end:end + 4] = zlib.crc32(data[start:end]).to_bytes(4, 'big')
+        broken.write_bytes(data)
+
+        self.assertTrue(inspect_image(good)['supported'])
+        self.assertFalse(inspect_image(broken)['supported'])
+        opened = self.command('open', '--root', root)
+        rows = {Path(row['source_path']).name: row for row in opened['files']}
+        self.assertIsNone(rows[broken.name]['position'])
+        self.assertTrue(rows[broken.name]['preview_error'])
+        self.assertEqual(rows[good.name]['position'], 1)
+        result = self.command('slot-run', '--session', opened['session_id'], '--output-root', self.output)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B012345671.MAIN.png'])
+            self.assertEqual(archive.read(archive.namelist()[0]), good.read_bytes())
+        self.assertEqual(broken.read_bytes(), data)
 
     def test_confirm_product_accepts_an_exact_seller_sku_without_moving_photos(self):
         state = self.command('confirm-product', '--session', self.session, '--sku', 'ME1-Red-S')

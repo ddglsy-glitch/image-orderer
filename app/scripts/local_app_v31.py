@@ -17,6 +17,7 @@ import local_app_v3 as legacy
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from launch_support import runtime_process_fields
+from local_app_v32 import Handler as VersionedZipHandler
 from pipeline_v31 import Pipeline
 from rename_files import durable_json
 from session_v31 import Sessions, VERSION
@@ -58,9 +59,7 @@ class Handler(legacy.Handler):
                 if not hmac.compare_digest(key, self.server.token):
                     self.authenticate()
                 template = (ASSETS / "image-orderer-v31.html").read_text(encoding="utf-8")
-                boot = json.dumps({"token": self.server.token, "version": VERSION}).replace("<", "\\u003c")
-                template = template.replace("<!--BOOT-->", '<script nonce="' + self.server.token + '">window.BOOT=' + boot + ';</script>')
-                self.send_data(template, content_type="text/html; charset=utf-8", cookie=True)
+                self.send_page(template, VERSION)
                 return
             self.authenticate()
             if url.path.startswith("/assets/"):
@@ -75,13 +74,23 @@ class Handler(legacy.Handler):
                     require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
                     task = self.server.pipeline.task(parts[3])
                     index = int(parts[4])
-                    require(0 <= index < len(task.get("zip_files", [])), "本批没有该 ZIP")
-                    path = Path(task["zip_files"][index]).resolve()
+                    version = parse_qs(url.query).get('version', [None])[0]
+                    expected = None
+                    if version:
+                        folder, receipt = VersionedZipHandler.zip_delivery(self, task, version)
+                        if receipt is not None or task.get('packages'):
+                            path, expected = VersionedZipHandler.zip_package(task, folder, receipt, index)
+                            require(path.resolve() == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
+                    if expected is None:
+                        # Old links and historical ordinary jobs can lack a ZIP receipt.
+                        require(0 <= index < len(task.get("zip_files", [])), "本批没有该 ZIP")
+                        path = Path(task["zip_files"][index]).resolve()
+                        expected = self.zip_receipt(task, path, index)
                     roots = [self.server.pipeline.task_path(task["task_id"]).resolve()]
                     if task.get("delivery_root"):
                         roots.append(Path(task["delivery_root"]).resolve())
                     require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")
-                    self.send_file(path, download=True)
+                    self.send_file(path, download=True, expected=expected)
         except ConnectionError:
             pass
         except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
@@ -97,7 +106,7 @@ class Handler(legacy.Handler):
             self.authenticate(write=True)
             data = self.body()
             if path == "/api/preview":
-                plan = self.server.pipeline.prepare(data["session_id"], data.get("action", "package"),
+                plan = self.preview_draft(data, self.server.pipeline.prepare,
                     operation=data.get("operation", "organize"), targets=data.get("targets"))
                 result = {k: plan[k] for k in ("preview_id", "job_id", "revision", "action", "operation", "root", "archive_root", "summary", "output_count", "asin_count", "output_mode")}
                 result["delivery_root"] = plan.get("delivery_root")
@@ -146,7 +155,12 @@ class Handler(legacy.Handler):
             else:
                 task = self.server.pipeline.task(data["job_id"])
                 job = self.server.pipeline.task_path(task["task_id"]).resolve()
-                destination = Path(task.get("images_dir") if data.get("which") == "images" else task.get("zip_output") or task.get("delivery_root") or job).resolve()
+                if data.get("which") == "images":
+                    destination = Path(task["images_dir"]).resolve()
+                elif data.get("version"):
+                    destination, _ = VersionedZipHandler.zip_delivery(self, task, data["version"])
+                else:
+                    destination = Path(task.get("zip_output") or task.get("delivery_root") or job).resolve()
                 allowed = [job] + ([Path(task["delivery_root"]).resolve()] if task.get("delivery_root") else [])
                 require(destination.is_dir() and any(destination.is_relative_to(p) for p in allowed), "输出目录不存在或超出本批范围")
                 if os.name == "nt":
@@ -165,6 +179,8 @@ def serve(workspace, *, port=0, runtime=None):
         durable_json(runtime, {"port": server.server_port, "token": server.token, **runtime_process_fields(),
                                "workspace": str(server.sessions.workspace), "version": VERSION})
     try:
+        if not runtime:
+            legacy.announce_server(server)
         server.serve_forever(poll_interval=0.2)
     finally:
         server.server_close()

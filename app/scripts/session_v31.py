@@ -9,7 +9,7 @@ from pathlib import Path
 import catalog_data
 from image_zip import InputError, color_key, load_json, require
 from rename_files import durable_json
-from session_v3 import Sessions as LegacySessions, slot
+from session_v3 import Sessions as LegacySessions, require_safe_retained_product_change, set_layout_row, slot
 
 VERSION = "3.1.0"
 
@@ -42,6 +42,7 @@ class Sessions(LegacySessions):
         with self.lock, self.lock_session(session_id):
             require(session_id not in self.busy, "该任务正在执行，请稍候")
             state = self.load(session_id)
+            self.require_legacy_editable_scope(state)
             require(payload.get("revision") == state["revision"], "页面数据已过期，请重新载入任务")
             rows = payload.get("layout")
             require(isinstance(rows, list) and len(rows) == len(state["files"]), "图片布局不完整")
@@ -55,11 +56,11 @@ class Sessions(LegacySessions):
                 if n is not None:
                     slot(n)
                     require(color and original[uid]["supported"], "图片缺少颜色或格式无法用于槽位")
-                    key = color_key(color), n
+                    key = color, n
                     require(key not in occupied, "同色同位置有多张图片")
                     occupied.add(key)
-                original[uid].update(color=color, position=n)
-            version = payload.get("catalog_version", state["catalog_version"])
+                set_layout_row(original[uid], color, n)
+            version = self.version_for_update(state, payload)
             if version:
                 self.catalog(version)
             product = self.update_product(state, payload, version)
@@ -67,7 +68,8 @@ class Sessions(LegacySessions):
             require(isinstance(extra, list) and all(isinstance(c, str) and color_key(c) for c in extra), "新增颜色无效")
             behavior = payload.get("drag_behavior", state["drag_behavior"])
             require(behavior in {"insert", "swap"}, "未知拖动方式")
-            state.update(product=product, catalog_version=version, extra_colors=list(dict.fromkeys(extra)),
+            state.update(files=[original[row['id']] for row in rows], product=product,
+                         catalog_version=version, extra_colors=list(dict.fromkeys(extra)),
                          drag_behavior=behavior,
                          mode="click" if payload.get("mode") == "click" else "drag",
                          display="slots" if payload.get("display") == "slots" else "numbers",
@@ -144,8 +146,11 @@ class Sessions(LegacySessions):
         previous = state["product"]
         product = payload.get("product", previous)
         if product != previous:
+            require(isinstance(product, str), '请输入款号或 seller SKU')
             if product:
                 product = catalog_data.resolve_product(self.catalog(version), product)
+            if not self.records_product_proof:
+                require_safe_retained_product_change(state, product)
             if product != previous:
                 state.pop("exact_product_catalog_version", None)
         elif product and version != state["catalog_version"]:

@@ -3,9 +3,9 @@ from zipfile import BadZipFile
 
 from image_zip import load_json, require
 from rename_files import durable_json
-from pipeline_v3 import batch_is_running, process_alive
+from pipeline_v3 import INTERRUPTED_ORGANIZE_ERROR, batch_is_running, legacy_worker_active
 from pipeline_v32 import Pipeline as BasePipeline
-from export_v33 import SLOT_WORKER, SlotExport
+from export_v33 import SLOT_WORKER, SlotExport, without_unpublished_delivery
 from task_journal import compare_and_write, worker_active
 
 
@@ -32,26 +32,38 @@ class Pipeline(BasePipeline):
                 return super().task(job_id)
             if task.get('operation') == 'export-only':
                 running = batch_is_running(task)
-                if not running and task.get('status') != 'package-failed':
+                misclassified = (
+                    task.get('status') == 'organize-failed' and task.get('stage') == 'exporting'
+                    and task.get('recovery_status') == 'prepared' and task.get('error') == INTERRUPTED_ORGANIZE_ERROR
+                    and not path.with_name('organize-record.json').exists()
+                )
+                if not (running or misclassified or task.get('status') == 'package-failed'):
                     return task
                 active = (worker_active(path, SLOT_WORKER) if task.get('slot_worker_claim')
-                          else running and process_alive(task.get('worker_pid')))
+                          else (running or misclassified) and legacy_worker_active(path, task))
                 if active:
-                    return task
+                    return without_unpublished_delivery(task) if task.get('status') == 'package-failed' else task
                 error = '上次输出未保存完成状态，可以按原范围重试；已发布成品会核验后沿用'
                 try:
-                    complete = self.exports.recover_published(path, task)
+                    complete = self.exports.recover_published(path, task, repair_legacy_status=misclassified)
+                    if misclassified and complete is None:
+                        self.exports._frozen_publication_plan(path, task)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError, EOFError, BadZipFile) as exc:
+                    if misclassified:
+                        return without_unpublished_delivery(task)
                     complete = None
                     error = '已有成品无法核验，文件已保留：' + str(exc)
                 if complete is not None:
-                    return complete
-                if not running:
-                    return task
-                failed = dict(task, status='package-failed', error=error)
+                    return without_unpublished_delivery(complete) if complete.get('status') == 'package-failed' else complete
+                if not (running or misclassified):
+                    return without_unpublished_delivery(task)
+                failed = dict(without_unpublished_delivery(task), status='package-failed', error=error)
+                if misclassified:
+                    failed.pop('recovery_status', None)
                 # A retry must first record a new attempt, so the journal CAS
                 # can resolve concurrent reads without acquiring a worker lease.
-                return compare_and_write(path, task, failed, durable_json)[1]
+                _, current = compare_and_write(path, task, failed, durable_json)
+                return without_unpublished_delivery(current) if current.get('status') == 'package-failed' else current
         return super().task(job_id)
 
     def start(self, preview_id, *, background=True):
