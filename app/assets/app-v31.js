@@ -4,7 +4,8 @@ const S={session:null,files:[],catalog:{products:{},sku_lookup:{},all_colors:[],
 let saveTimer,noticeTimer,saveQueue=Promise.resolve(),dragId=null;
 function notice(text,error=false){$('notice').textContent=text;$('notice').className='notice'+(error?' error':'');$('notice').hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$('notice').hidden=true,error?12000:4500);}
 function busy(value,text='正在处理…'){ $('busy').hidden=!value;$('busy-text').textContent=text; }
-async function api(path,data){const response=await fetch(path,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:data===undefined?undefined:JSON.stringify(data),credentials:'same-origin'});const value=await response.json();if(!response.ok||value.error)throw Error(value.error||`请求失败 ${response.status}`);return value;}
+async function apiJson(path,body){const response=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body,credentials:'same-origin'});const value=await response.json();if(!response.ok||value.error)throw Error(value.error||`请求失败 ${response.status}`);return value;}
+function api(path,data){return apiJson(path,data===undefined?undefined:JSON.stringify(data));}
 function titleOf(f){return f.source_path.split(/[\\/]/).pop();}
 function paint(color){let h=0;for(const c of color||'')h=(31*h+c.codePointAt(0))>>>0;return `hsl(${h%360} 43% 38%)`;}
 function productColors(){return Object.keys(S.catalog.products[S.session?.product]?.colors||{});}
@@ -104,7 +105,7 @@ async function pollJob(id){
 }
 
 async function execute(){if(!S.preview)throw Error('请重新预览');$('preview-dialog').close();const task=await api('/api/run',{preview_id:S.preview.preview_id});await pollJob(task.task_id);}
-async function downloadOrder(confirmed){await flush();const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({session_id:S.session.session_id,kind:confirmed?'confirmed':'draft',preview_id:confirmed?S.preview?.preview_id:undefined})});if(!response.ok){const value=await response.json();throw Error(value.error||'导出失败');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=S.session.root.split(/[\\/]/).pop()+(confirmed?'-确认清单.json':'-草稿.json');document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出，包含完整原图路径和任务 ID。');}
+async function downloadOrder(confirmed){await flush();const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({session_id:S.session.session_id,kind:confirmed?'confirmed':'draft',preview_id:confirmed?S.preview?.preview_id:undefined})});if(!response.ok){const value=await response.json();throw Error(value.error||'导出失败');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;const name=/filename\*=UTF-8''([^;]+)/i.exec(response.headers.get('Content-Disposition')||'');a.download=name?decodeURIComponent(name[1]):(confirmed?'图序-确认清单.json':'图序-草稿.json');document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出，包含完整原图路径和任务 ID。');}
 function library(){const text=$('color-search').value.trim().toLowerCase(),names=[...new Set([...S.catalog.basic_colors.map(r=>r[0]),...S.catalog.all_colors])];$('color-library').innerHTML=names.filter(c=>c.toLowerCase().includes(text)||(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'').includes(text)).slice(0,150).map(c=>`<button data-color="${esc(c)}">${esc(c)} <small>${esc(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'')}</small></button>`).join('')||'<small>没有匹配项，可直接使用输入的新名称。</small>';}
 function useColor(color){if(S.working)throw Error('请等待文件操作完成');if(!M.key(color))throw Error('请输入颜色名');const existing=palette().find(c=>M.key(c)===M.key(color));S.active=existing||color.trim();if(!existing)S.extra.push(S.active);if(S.session)changed();$('color-dialog').close();render();}
 function guarded(fn){return (...args)=>Promise.resolve().then(()=>fn(...args)).catch(e=>{busy(false);if(S.working){S.working=false;render();}notice(e.message,true);});}
@@ -118,7 +119,23 @@ $('boards').addEventListener('dragstart',e=>{const card=e.target.closest('[data-
 $('boards').onchange=e=>{if(e.target.dataset.check){if(e.target.checked)S.checked.add(e.target.dataset.check);else S.checked.delete(e.target.dataset.check);render();}};$('boards').onclick=guarded(e=>{if(e.target.closest('input'))return;const zoom=e.target.closest('[data-zoom]');if(zoom){const f=S.files.find(f=>f.id===zoom.dataset.zoom);$('zoom-name').textContent=titleOf(f);$('zoom-image').src=`/api/image/${S.session.session_id}/${f.id}?v=${encodeURIComponent(f.sha256||f.id)}`;$('zoom-dialog').showModal();return;}const card=e.target.closest('[data-file]');if(card&&S.mode==='click')change(()=>M.toggle(S.files,card.dataset.file,S.active));});
 $('batch-slot').innerHTML=Array.from({length:9},(_,i)=>`<option value="${i+1}">${M.slot(i+1)}</option>`).join('');$('check-all').onchange=e=>{S.checked=e.target.checked?new Set(S.files.map(f=>f.id)):new Set();render();};$('uncheck').onclick=()=>{S.checked.clear();render();};$('apply-batch').onclick=guarded(()=>change(()=>M.batch(S.files,[...S.checked],Number($('batch-slot').value),$('batch-color').value==='active'?S.active:null)));
 $('organize-only').onclick=guarded(()=>preview('organize'));$('organize-package').onclick=guarded(()=>preview('package'));$('replace-preview').onclick=guarded(()=>preview('organize',true));$('execute').onclick=guarded(execute);$('export-draft').onclick=guarded(()=>downloadOrder(false));$('export-confirmed').onclick=guarded(()=>downloadOrder(true));
-$('import-button').onclick=()=>{if(!S.session)return notice('请先选择原图片目录',true);$('import-file').click();};$('import-file').onchange=guarded(async e=>{const file=e.target.files[0];if(!file)return;await flush();busy(true,'正在恢复清单并核对图片…');const data=JSON.parse(await file.text());const state=await api('/api/import',{session_id:S.session.session_id,order:data});await syncCatalog(state);setSession(state);busy(false);notice('已恢复，原位置和空格均已保留。');e.target.value='';});
+$('import-button').onclick=()=>{if(!S.session)return notice('请先选择原图片目录',true);$('import-file').click();};
+$('import-file').onchange=guarded(async e=>{
+  const file=e.target.files[0], session=S.session;
+  if(!file||!session)return;
+  busy(true,'正在恢复清单并核对图片…');
+  try {
+    await flush();
+    const context=JSON.stringify({session_id:session.session_id,revision:session.revision});
+    const order=(await file.text()).trim();
+    JSON.parse(order);
+    if(S.session!==session)throw Error('页面数据已过期，请重新载入任务');
+    const state=await apiJson('/api/import',context.slice(0,-1)+',"order":'+order+'}');
+    await syncCatalog(state);
+    setSession(state);
+    notice('已恢复，原位置和空格均已保留。');
+  }finally{e.target.value='';busy(false);}
+});
 $('recent').onclick=guarded(e=>{const b=e.target.closest('[data-session]');if(b)return loadSession(b.dataset.session);});$('result').onclick=guarded(async e=>{const b=e.target.closest('[data-job-action]');if(!b||!S.job)return;if(b.dataset.jobAction==='open')await api('/api/open-output',{job_id:S.job.task_id});if(b.dataset.jobAction==='images')await api('/api/open-output',{job_id:S.job.task_id,which:'images'});if(b.dataset.jobAction==='pack')await inspectOutput();if(b.dataset.jobAction==='retry'){const task=await api('/api/retry',{job_id:S.job.task_id});await pollJob(task.task_id);}if(b.dataset.jobAction==='undo'){busy(true,'正在尽力恢复本批文件名…');const state=await api('/api/undo',{job_id:S.job.task_id});const task=await api('/api/task/'+S.job.task_id);setSession(state);S.job=task;renderResult();await recent();busy(false);}});
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'&&!document.querySelector('dialog[open]')&&!/INPUT|TEXTAREA/.test(e.target.tagName)){e.preventDefault();$('undo-layout').click();}});window.addEventListener('beforeunload',e=>{if(S.dirty!==S.saved||S.working){e.preventDefault();e.returnValue='';}});
 (async()=>{busy(true,'正在载入本机工具…');try{history.replaceState(null,'',location.pathname);S.output_root=(await api('/api/settings')).output_root;S.latestCatalog=await api('/api/catalog');S.catalog=S.latestCatalog;await recent();let last=null;try{last=localStorage.getItem('glassbox-v31-last');}catch{}if(last)await loadSession(last);render();}finally{busy(false);}})().catch(e=>notice(e.message,true));

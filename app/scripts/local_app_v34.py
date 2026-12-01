@@ -50,6 +50,7 @@ class LocalServer(previous.LocalServer):
         self.picker = lambda: self.pick('images')
         self.token = token or secrets.token_hex(32)
         self.desktop_windows = desktop_window_directory(runtime_directory, self.token) if runtime_directory else None
+        self.desktop_exit_guard = threading.Lock()
         self.picker_lock = threading.Lock()
         self.zip_downloads = ZipDownloadStatus()
         ThreadingHTTPServer.__init__(self, ('127.0.0.1', port), Handler)
@@ -107,12 +108,18 @@ class Handler(previous.Handler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        if path not in {'/api/drop/preview', '/api/drop/apply', '/api/color-key'}:
+        if path not in {'/api/drop/preview', '/api/drop/apply', '/api/color-key', '/api/window/ready'}:
             return super().do_POST()
         try:
             self.authenticate(write=True)
             data = self.body()
-            if path == '/api/color-key':
+            if path == '/api/window/ready':
+                with self.server.desktop_exit_guard:
+                    if self.server.stopping:
+                        self.send_data({'status': 'stopping', 'error': '本机后台正在退出，请重新双击启动图序。'}, 409)
+                        return
+                result = {'status': 'ready'}
+            elif path == '/api/color-key':
                 label = data.get('label')
                 require(isinstance(label, str) and label, '请输入颜色名')
                 result = {'color_keys': color_keys([label])}

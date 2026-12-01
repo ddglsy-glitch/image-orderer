@@ -15,6 +15,8 @@ import image_zip
 import task_journal
 from image_validation import require_image
 from image_zip import load_json, require, sha256
+from output_mapping import (OUTPUT_PREVIEW_REVISION, current_output_preview, require_current_output_preview,
+                            validate_previous_mapping, validate_reviewed_mapping)
 from pipeline_v3 import Pipeline as LegacyPipeline, transition, process_alive, undo_work_running
 from pipeline_v31 import (Pipeline as OldPipeline, apply_naming_undo, committed_output_signature, discover_naming_undo,
                           naming_undo_entries)
@@ -45,17 +47,23 @@ def copy_verified(source, destination, expected, *, record_temporary=None):
     owned = None
     try:
         digest, size = hashlib.sha256(), 0
-        with Path(source).open("rb") as src, temporary.open("xb") as out:
-            stat = os.fstat(out.fileno())
-            owned = stat.st_dev, stat.st_ino
-            if record_temporary is not None:
-                record_temporary(temporary, owned)
-            while chunk := src.read(1024 * 1024):
-                digest.update(chunk)
-                size += len(chunk)
-                out.write(chunk)
-            out.flush()
-            os.fsync(out.fileno())
+        source = Path(source)
+        with source.open("rb") as src:
+            if "file_id" in expected:
+                source_stat = os.fstat(src.fileno())
+                require((source_stat.st_dev, source_stat.st_ino) == tuple(expected["file_id"]),
+                        f"图片缺失或已改动：{source.name}，请重新预览")
+            with temporary.open("xb") as out:
+                stat = os.fstat(out.fileno())
+                owned = stat.st_dev, stat.st_ino
+                if record_temporary is not None:
+                    record_temporary(temporary, owned)
+                while chunk := src.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
         require(digest.hexdigest() == expected["sha256"] and size == expected["size"], "复制期间图片发生变化")
         require(sha256(temporary) == expected["sha256"], "成品内容校验失败")
         stat = temporary.lstat()
@@ -132,6 +140,11 @@ def verify_legacy_output(delivery, job, product, entries):
 class Pipeline(LegacyPipeline):
     version = "3.2.1"
     supported_versions = {"3.2.0", "3.2.1"}
+    output_preview_revision = OUTPUT_PREVIEW_REVISION
+    current_output_preview = current_output_preview
+    require_current_output_preview = require_current_output_preview
+    validate_previous_mapping = validate_previous_mapping
+    retry_mapping_guard = validate_previous_mapping
 
     def _older(self):
         pipeline = OldPipeline(self.sessions)
@@ -305,8 +318,13 @@ class Pipeline(LegacyPipeline):
             job = self.task_path(plan['job_id'])
             if (job/'task.json').exists():
                 return self.task(plan['job_id'])
+            if plan['action'] != 'organize':
+                self.require_current_output_preview(plan)
             state = self.sessions.load(plan['session_id'])
             require(state['revision']==plan['revision'],'预览之后布局已变更，请重新预览')
+            if plan['action'] == 'package' and self.product_provenance is not self.sessions:
+                approved = plan['before'] if 'draft_before' in plan else state
+                self.product_provenance.check_product(approved)
             require(state['session_id'] not in self.sessions.busy and path_key(state['root']) not in self.running_roots,'这个图片目录已有任务正在执行')
             self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
             self.sessions.verify(state)
@@ -696,10 +714,14 @@ class Pipeline(LegacyPipeline):
         require(found, "成品文件夹中没有可打包图片")
         return found
 
+    def _validate_reviewed_mapping(self, task):
+        validate_reviewed_mapping(self, task)
+
     def preview_output(self, job_id):
         with self.guard:
             task = self.task(job_id)
             folder = self._reviewed_images(task)
+            self._validate_reviewed_mapping(task)
             current = self._inventory(folder, set(task["allowed_asins"]))
             old = task["generated_inventory"]
             changes = {"added": sorted(current.keys() - old.keys()), "removed": sorted(old.keys() - current.keys()),
@@ -843,6 +865,7 @@ class Pipeline(LegacyPipeline):
             require(not undo_work_running(task), '本批正在恢复命名')
             observed = dict(task)
             images = self._reviewed_images(task)
+            self._validate_reviewed_mapping(task)
             current = self._inventory(images, set(task['allowed_asins']))
             require(str(images) == preview['images_dir'] and current == preview['files'], '成品在预览后发生变化，请重新检查并确认')
             folder = self._reviewed_destination(task, preview_id)
@@ -916,7 +939,7 @@ class Pipeline(LegacyPipeline):
         if record["status"] in {"moving", "needs-recovery"}:
             return self._recover_scoped(task, state, record)
         require(record["status"] == "applied" and task.get("naming_undo_status") != "undone", "本批命名未执行或已撤销")
-        require(state["last_job"] == job_id, "请先处理较新的命名批次")
+        require(self._undo_is_in_order(state, job_id), "请先处理较新的命名批次")
         self.sessions.require_recovered_sources(self.sessions.allowed(state), excluding=job_id)
         self.sessions.verify(state)
         entries = naming_undo_entries(state, record)

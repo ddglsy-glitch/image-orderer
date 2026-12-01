@@ -62,10 +62,65 @@ def active_directory():
     return state_directory() / 'root-locks-v1'
 
 
+def _drop_marker(journal):
+    return state_directory() / 'pending-drops-v1' / (path_hash(journal) + '.drop-pending')
+
+
+def track_drop(journal, root, preview_id, *, finished=False):
+    """Publish a root reservation until drop cleanup or a draft commit is durable."""
+    journal = Path(journal).resolve()
+    root = Path(root).resolve()
+    marker = _drop_marker(journal)
+    if finished and not marker.exists():
+        return
+    from rename_files import durable_json
+
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    reference = {'journal': str(journal), 'root': str(root), 'preview_id': preview_id}
+    with registry_transaction(marker):
+        if marker.is_file():
+            require(load_json(marker) == reference, '补图恢复登记与记录不一致：' + str(journal))
+            if finished:
+                marker.unlink()
+        elif not finished:
+            durable_json(marker, reference)
+
+
+def require_no_registered_drops(workspace, roots, *, allow_own=False):
+    directory = state_directory() / 'pending-drops-v1'
+    if not directory.is_dir():
+        return
+    workspace = Path(workspace).resolve() if workspace is not None else None
+    with registry_transaction(directory / 'index'):
+        for marker in directory.glob('*.drop-pending'):
+            try:
+                reference = load_json(marker)
+                root = Path(reference['root'])
+                require(root.is_absolute(), '补图登记中没有有效源目录')
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise InputError('补图恢复登记无法核对，请恢复此记录后重试：' + str(marker)) from exc
+            if not rename_roots_overlap(roots, [root]):
+                continue
+            journal = Path(reference['journal'])
+            require(root.is_absolute() and journal.is_absolute() and journal.name == 'drop-pending.json'
+                    and _drop_marker(journal) == marker, '补图恢复登记无法核对：' + str(marker))
+            owner = journal.parent.parent
+            if allow_own and owner.name in {'sessions-v3', 'sessions-selected-v34'} and owner.parent == workspace:
+                continue
+            raise InputError(f'原图目录有未完成的补图恢复，请从原工作区继续并完成恢复。记录：{journal}')
+
+
 def _rename_reference(path, record):
     entries = [[row['old'], row['new'], row['file_id'], row['size'], row['sha256']] for row in record['entries']]
     signature = sha256(json.dumps(entries, ensure_ascii=False).encode('utf-8')).hexdigest()
     return {'record': str(path), 'roots': sorted(map(str, rename_record_roots(record))), 'signature': signature}
+
+
+def _same_rename_reference(saved, expected):
+    return (isinstance(saved, dict) and saved.keys() == expected.keys()
+            and saved['record'] == expected['record'] and saved['signature'] == expected['signature']
+            and isinstance(saved['roots'], list) and all(isinstance(root, str) for root in saved['roots'])
+            and {Path(root) for root in saved['roots']} == {Path(root) for root in expected['roots']})
 
 
 def track_rename(path, record):
@@ -81,13 +136,13 @@ def track_rename(path, record):
         reference = _rename_reference(journal, record)
         with registry_transaction(marker):
             if marker.is_file():
-                require(load_json(marker) == reference, '改名恢复登记与记录不一致：' + str(journal))
+                require(_same_rename_reference(load_json(marker), reference), '改名恢复登记与记录不一致：' + str(journal))
             else:
                 durable_json(marker, reference)
     elif status in COMPLETED_RENAME_STATES and marker.is_file():
         try:
             with registry_transaction(marker):
-                if marker.is_file() and load_json(marker) == _rename_reference(journal, record):
+                if marker.is_file() and _same_rename_reference(load_json(marker), _rename_reference(journal, record)):
                     marker.unlink()
         except (OSError, ValueError, KeyError, TypeError):
             # A complete journal remains authoritative if the marker is locked.
@@ -101,8 +156,13 @@ def require_no_registered_renames(workspace, roots, *, excluding=None):
     workspace = Path(workspace).resolve() if workspace is not None else None
     with registry_transaction(directory / 'index'):
         for marker in directory.glob('*.rename-pending'):
-            reference = load_json(marker)
-            if not rename_roots_overlap(roots, [Path(root) for root in reference['roots']]):
+            try:
+                reference = load_json(marker)
+                marker_roots = [Path(root) for root in reference['roots']]
+                require(marker_roots and all(root.is_absolute() for root in marker_roots), '登记中没有有效源目录')
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise InputError('改名恢复登记无法核对，请恢复此记录后重试：' + str(marker)) from exc
+            if not rename_roots_overlap(roots, marker_roots):
                 continue
             journal = Path(reference['record'])
             if journal.parent.name == excluding and journal.parent.parent.parent == workspace:
@@ -112,7 +172,7 @@ def require_no_registered_renames(workspace, roots, *, excluding=None):
                 require(journal.is_absolute() and journal.name in ORIGINAL_FILE_JOURNALS and
                         marker.name == path_hash(journal) + '.rename-pending', '登记路径无法核对')
                 record = load_json(journal)
-                require(reference == _rename_reference(journal, record), '改名记录与登记不一致')
+                require(_same_rename_reference(reference, _rename_reference(journal, record)), '改名记录与登记不一致')
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise InputError(message + '。记录暂无法核对，请恢复记录后继续。') from exc
             require(record.get('status') in COMPLETED_RENAME_STATES, message)

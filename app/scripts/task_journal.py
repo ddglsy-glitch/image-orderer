@@ -157,14 +157,48 @@ class WorkerStartup:
         return task
 
 
-def require_recovered_sources(workspace, roots, *, excluding=None):
+def _companion_rename_roots(path):
+    """Infer the scope only when records created before the rename agree."""
+    job = path.parent
+    task = load_json(job / 'task.json')
+    require(task['task_id'] == job.name, '批次标识不一致')
+    if job.parent.name == 'prep-tasks-v33':
+        plan = load_json(job / 'plan.json')
+        require(path.name == 'rename-record.json' and plan['task_id'] == job.name
+                and plan['mode'] == task['mode'] == 'suffix'
+                and plan['sources'] == [task['destination']] == [plan['destination']], '后缀范围无法核对')
+        roots = plan['sources']
+    elif path.name == 'organize-record.json':
+        plan = load_json(job / 'plan-v3.json')
+        require(plan['job_id'] == job.name and plan['root'] == task['root']
+                and plan['session_id'] == task['session_id'] and task['root'] in plan['allowed_roots'],
+                '整理范围无法核对')
+        roots = plan['allowed_roots']
+    elif path.name == 'name-undo-v31.json':
+        # The task journal acknowledges a naming undo only after the move
+        # and both rename records have been committed.
+        require(is_batch_task(job / 'task.json') and task.get('naming_undo_status') == 'undone'
+                and task.get('recovery_status') == 'undone' and not task.get('undo_worker_lock'),
+                '命名撤销范围无法核对')
+        return set()
+    else:
+        # Legacy same-directory renames never move files outside their source.
+        require(path.name == 'rename-record.json' and not job.name.startswith('v3-'), '改名范围无法核对')
+        roots = [task['root']]
+    require(isinstance(roots, list) and roots and all(Path(root).is_absolute() for root in roots),
+            '改名记录缺少有效范围')
+    return {Path(root).resolve() for root in roots}
+
+
+def require_recovered_sources(workspace, roots, *, excluding=None, allow_own_drops=False):
     """Protect the physical paths still needed by an interrupted rename."""
-    from root_journal import require_no_registered_renames
+    from root_journal import require_no_registered_drops, require_no_registered_renames
 
     paths = {Path(root).resolve() for root in roots}
     if not paths:
         return
     require_no_registered_renames(workspace, paths, excluding=excluding)
+    require_no_registered_drops(workspace, paths, allow_own=allow_own_drops)
     if workspace is None:
         return
     for pattern in ('tasks/*/organize-record.json', 'tasks/*/name-undo-v31.json',
@@ -172,10 +206,21 @@ def require_recovered_sources(workspace, roots, *, excluding=None):
         for path in Path(workspace).glob(pattern):
             if path.parent.name == excluding:
                 continue
-            record = load_json(path)
-            if record.get('status') not in PENDING_RENAME_STATES:
-                continue
-            require(not rename_roots_overlap(paths, rename_record_roots(record)),
+            try:
+                record = load_json(path)
+                status = record['status']
+                require(status in PENDING_RENAME_STATES | COMPLETED_RENAME_STATES | {'prepared'}, '改名状态无效')
+                if status not in PENDING_RENAME_STATES:
+                    continue
+                affected = rename_record_roots(record)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                try:
+                    if not rename_roots_overlap(paths, _companion_rename_roots(path)):
+                        continue
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                raise InputError(f'改名批次 {path.parent.name} 的日志无法核对：{path}。请恢复日志后再继续。') from exc
+            require(not rename_roots_overlap(paths, affected),
                     f'原图目录有未完成的改名恢复，请先恢复批次 {path.parent.name}')
 
 

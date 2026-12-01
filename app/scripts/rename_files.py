@@ -7,15 +7,24 @@ import os
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path, PurePosixPath
 from tempfile import mkstemp
 
-from image_zip import PHOTO_EXT, JSON_IO_LOCK, InputError, color_key, load_json, require, safe_source, sha256, validate_order, write_json
+from image_zip import (PHOTO_EXT, REPORT_EXT, JSON_IO_LOCK, InputError, color_key, load_json, require, safe_source,
+                       sha256, validate_order, write_json)
 from task_journal import ORIGINAL_FILE_JOURNALS, is_batch_task, require_recovered_sources, transaction
 from root_journal import track_rename, transaction as source_transaction
 from source_scan import recursive_files
+
+
+WORKSPACE_RECORD_ENTRIES = {
+    "catalog-current.json", "color-hints-v33.json", "preferences-v31.json",
+    "catalogs", "drop-imports-v34", "drop-previews-v34", "prep-previews-v33", "prep-tasks-v33",
+    "previews-v3", "report-previews-v31", "sessions-selected-v34", "sessions-v3", "tasks",
+}
 
 
 def durable_json(path, value):
@@ -27,26 +36,85 @@ def durable_json(path, value):
         track_rename(path, value)
 
 
-def _durable_json(path, value):
+@contextmanager
+def protect_output(path, action, *, workspace, is_own_output):
+    target = Path(path).absolute()
+    with source_transaction(target.parent):
+        resolved = target.resolve()
+        suffixes = {target.suffix.lower(), resolved.suffix.lower()}
+        existing = target.exists() or target.is_symlink()
+        if existing:
+            require(suffixes.isdisjoint(PHOTO_EXT), f"{action}不能覆盖已有图片：{target}")
+        workspace = Path(workspace).resolve()
+        for location in (target, resolved):
+            if location.is_relative_to(workspace):
+                parts = location.relative_to(workspace).parts
+                require(not parts or os.path.normcase(parts[0]) not in WORKSPACE_RECORD_ENTRIES,
+                        f"{action}不能覆盖工作区内部记录：{target}")
+        if existing and not is_own_output(target):
+            if suffixes & REPORT_EXT:
+                description = '商品报告'
+            elif '.zip' in suffixes:
+                description = ' ZIP 文件'
+            elif '.json' in suffixes:
+                description = ' JSON 文件'
+            else:
+                description = '文件'
+            raise InputError(f'{action}不能覆盖已有{description}，请选择新的输出路径：{target}')
+        yield target, existing
+
+
+def export_draft(sessions, session_id, path):
+    with sessions.lock, protect_output(path, "导出草稿", workspace=sessions.workspace,
+                                       is_own_output=_is_exported_draft) as (target, replacing):
+        value = sessions.export(sessions.load(session_id))
+        _durable_json(target, value, replacing=replacing)
+        return value
+
+
+def _is_exported_draft(path):
+    try:
+        with path.open('rb') as stream:
+            if not stream.read(64).removeprefix(b'\xef\xbb\xbf').lstrip().startswith(b'{'):
+                return False
+        value = load_json(path)
+        return (isinstance(value, dict) and value.get('format') == 'glassbox-image-order'
+                and value.get('kind') == 'draft' and isinstance(value.get('task_id'), str)
+                and isinstance(value.get('files'), list))
+    except (OSError, ValueError):
+        return False
+
+
+def _durable_json(path, value, *, replacing=True):
     import json
-    with JSON_IO_LOCK:
-        fd, temporary_name = mkstemp(dir=path.parent, prefix='.json-', suffix='.writing')
-        temporary = Path(temporary_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(value, stream, ensure_ascii=False, indent=2)
-                stream.flush()
-                os.fsync(stream.fileno())
-            for attempt in range(8):
-                try:
+    with JSON_IO_LOCK, atomic_text_writer(path, prefix='.json-', replacing=replacing) as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+
+
+@contextmanager
+def atomic_text_writer(path, *, prefix, replacing=True):
+    fd, temporary_name = mkstemp(dir=path.parent, prefix=prefix, suffix='.writing')
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(8):
+            try:
+                if replacing:
                     temporary.replace(path)
-                    break
-                except PermissionError as exc:
-                    if os.name != 'nt' or getattr(exc, 'winerror', None) not in {5, 32} or attempt == 7:
-                        raise
-                    time.sleep(.025 * (attempt + 1))
-        finally:
-            temporary.unlink(missing_ok=True)
+                elif os.name == 'nt':
+                    temporary.rename(path)
+                else:
+                    path.hardlink_to(temporary)
+                break
+            except PermissionError as exc:
+                if os.name != 'nt' or getattr(exc, 'winerror', None) not in {5, 32} or attempt == 7:
+                    raise
+                time.sleep(.025 * (attempt + 1))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def valid_name(name):

@@ -1,13 +1,17 @@
 """Validate dependency errors and local backend identity without opening a desktop window."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
@@ -16,7 +20,9 @@ SCRIPTS = Path(__file__).resolve().parents[1] / 'app' / 'scripts'
 sys.path.insert(0, str(SCRIPTS))
 
 from image_zip import InputError
-from launch_support import OutdatedService, ensure_service, read_runtime, service_request, source_fingerprint
+from launch_support import (PROCESS_CREATION_FIELD, OutdatedService, WindowAdmissionError, ensure_service, read_runtime,
+                            runtime_process_fields, service_request, source_fingerprint, verify_window_admission,
+                            windows_process_state)
 from launch_v34 import launch
 from local_app_v34 import LocalServer, VERSION
 
@@ -32,7 +38,7 @@ class DesktopLaunchTests(unittest.TestCase):
         self.runtime = self.runtime_directory / 'server.json'
 
     def existing_backend(self):
-        server = LocalServer(self.workspace)
+        server = LocalServer(self.workspace, runtime_directory=self.runtime_directory)
         info = {'port': server.server_port, 'token': server.token, 'pid': os.getpid(),
                 'workspace': str(self.workspace), 'version': VERSION}
         self.runtime.write_text(json.dumps(info), encoding='utf-8')
@@ -173,6 +179,7 @@ class DesktopLaunchTests(unittest.TestCase):
             (b'{invalid json', '登记文件内容损坏'),
             (b'\xff', '登记文件内容损坏'),
             (b'{}', '登记文件内容无效'),
+            (json.dumps({**info, PROCESS_CREATION_FIELD: True}).encode('utf-8'), '登记文件内容无效'),
             (json.dumps({**info, 'workspace': str(self.base / 'other')}).encode('utf-8'), '属于另一工作区'),
         ):
             with self.subTest(message=message):
@@ -228,6 +235,70 @@ class DesktopLaunchTests(unittest.TestCase):
                     spawn.assert_not_called()
                     self.assertEqual(json.loads(self.runtime.read_text(encoding='utf-8')), info)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows process creation FILETIME')
+    def test_launch_replaces_a_reused_pid_registration_without_stopping_the_other_process(self):
+        old_creation = runtime_process_fields()[PROCESS_CREATION_FIELD]
+        old_port = self.enterContext(socket.socket())
+        old_port.bind(('127.0.0.1', 0))
+        other = subprocess.Popen([sys._base_executable, '-B', '-c', 'import time; time.sleep(60)'])
+
+        def stop_fixture_process():
+            if other.poll() is None:
+                other.terminate()
+            other.wait(timeout=5)
+
+        self.addCleanup(stop_fixture_process)
+        exited, creation_time = windows_process_state(other.pid)
+        self.assertIs(exited, False)
+        self.assertGreater(creation_time, old_creation)
+        old = {'port': old_port.getsockname()[1], 'token': 'a' * 64, 'pid': other.pid,
+               'workspace': str(self.workspace), 'version': VERSION, PROCESS_CREATION_FIELD: old_creation}
+        self.runtime.write_text(json.dumps(old), encoding='utf-8')
+
+        def stop_fixture_backend():
+            if self.runtime.is_file():
+                current = json.loads(self.runtime.read_text(encoding='utf-8'))
+                if current['token'] != old['token'] and windows_process_state(current['pid'])[0] is not True:
+                    status, result = service_request(current, 'POST', '/api/exit')
+                    self.assertEqual((status, result['status']), (200, 'stopping'))
+                    deadline = time.monotonic() + 5
+                    while self.runtime.exists() and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertFalse(self.runtime.exists())
+
+        self.addCleanup(stop_fixture_backend)
+        checkout = self.base / 'launcher-source'
+        shutil.copytree(SCRIPTS.parent, checkout / 'app', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copyfile(SCRIPTS.parents[1] / 'requirements.txt', checkout / 'requirements.txt')
+        launcher = checkout / 'app' / 'scripts' / 'launch_v34.py'
+        command = [sys.executable, '-B', '-X', 'utf8', str(launcher), '--no-browser',
+                   '--workspace', str(self.workspace), '--runtime', str(self.runtime_directory)]
+        opened = subprocess.run(command, capture_output=True, encoding='utf8', timeout=20, check=False)
+        self.assertEqual(opened.returncode, 0, opened.stderr + opened.stdout)
+        current, health = read_runtime(self.runtime, self.workspace)
+        self.assertEqual((current['port'], health['pid']), (json.loads(opened.stdout)['port'], current['pid']))
+        self.assertEqual(windows_process_state(current['pid']), (False, current[PROCESS_CREATION_FIELD]))
+        self.assertNotEqual(current['pid'], other.pid)
+        self.assertIsNone(other.poll())
+        reused = subprocess.run(command, capture_output=True, encoding='utf8', timeout=20, check=False)
+        self.assertEqual(reused.returncode, 0, reused.stderr + reused.stdout)
+        self.assertEqual(json.loads(reused.stdout)['port'], current['port'])
+        self.assertEqual(read_runtime(self.runtime, self.workspace)[0], current)
+        self.assertTrue(verify_window_admission(current))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows process creation FILETIME')
+    def test_unverifiable_process_creation_time_does_not_replace_the_backend(self):
+        _, info = self.existing_backend()
+        info.update(runtime_process_fields())
+        self.runtime.write_text(json.dumps(info), encoding='utf-8')
+        with (patch('launch_support.windows_process_state', return_value=(False, None)),
+              patch('launch_support.service_request', side_effect=ConnectionRefusedError),
+              patch('launch_support.subprocess.Popen') as spawn):
+            with self.assertRaisesRegex(InputError, '无法核对已登记的图序后台'):
+                ensure_service(self.workspace, self.runtime_directory, VERSION)
+            spawn.assert_not_called()
+        self.assertEqual(json.loads(self.runtime.read_text(encoding='utf-8')), info)
+
     def test_exited_registration_is_rechecked_before_recovery(self):
         _, info = self.existing_backend()
         updated = {**info, 'token': 'f' * 64}
@@ -270,6 +341,95 @@ class DesktopLaunchTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.args[0][0], str(host))
             self.assertTrue(spawn.call_args.args[0][1].startswith(f'http://127.0.0.1:{info["port"]}/'))
         self.assertTrue(self.runtime.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows window registration handles')
+    def test_launch_reserves_a_window_before_spawn_and_releases_it_if_spawn_fails(self):
+        server, info = self.existing_backend()
+        host = self.base / 'ImageOrderer.exe'
+
+        def fail_spawn(command, **kwargs):
+            filename = server.desktop_windows / (command[4] + '.lock')
+            self.assertTrue(filename.is_file())
+            self.assertEqual(kwargs['startupinfo'].lpAttributeList['handle_list'], [int(command[5])])
+            status, refusal = service_request(info, 'POST', '/api/exit')
+            self.assertEqual(status, 400, refusal)
+            self.assertIn('其他图序窗口', refusal['error'])
+            raise OSError('synthetic host spawn failure')
+
+        with (patch('launch_v34.runpy.run_path', return_value={'build': lambda: host}),
+              patch('launch_v34.subprocess.Popen', side_effect=fail_spawn) as spawn):
+            with self.assertRaisesRegex(OSError, 'synthetic host spawn failure'):
+                launch(self.workspace, self.runtime_directory)
+            spawn.assert_called_once()
+        self.assertFalse(any(server.desktop_windows.glob('*.lock')))
+        self.assertEqual(service_request(info, 'POST', '/api/exit'), (200, {'status':'stopping'}))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows window registration handles')
+    def test_launch_waits_for_the_exit_decision_after_a_window_scan(self):
+        server, info = self.existing_backend()
+        host = self.base / 'ImageOrderer.exe'
+        checked, admitting, release_exit, finish_shutdown = (threading.Event() for _ in range(4))
+        scan = server.other_desktop_window_open
+        shutdown = server.shutdown
+
+        def hold_after_check(window_id):
+            result = scan(window_id)
+            checked.set()
+            if not release_exit.wait(5):
+                raise TimeoutError('synthetic shutdown barrier')
+            return result
+
+        def wait_for_admission(*args, **kwargs):
+            admitting.set()
+            return verify_window_admission(*args, **kwargs)
+
+        def hold_shutdown():
+            finish_shutdown.wait(5)
+            shutdown()
+
+        with (ThreadPoolExecutor(max_workers=2) as threads,
+              patch.object(server, 'other_desktop_window_open', side_effect=hold_after_check),
+              patch.object(server, 'shutdown', side_effect=hold_shutdown),
+              patch('launch_v34.verify_window_admission', side_effect=wait_for_admission),
+              patch('launch_v34.wait_for_backend_exit', return_value=False),
+              patch('launch_v34.runpy.run_path', return_value={'build': lambda: host}),
+              patch('launch_v34.subprocess.Popen') as spawn):
+            try:
+                exit_request = threads.submit(service_request, info, 'POST', '/api/exit')
+                self.assertTrue(checked.wait(2))
+                new_window = threads.submit(launch, self.workspace, self.runtime_directory)
+                self.assertTrue(admitting.wait(2))
+                self.assertEqual(len(list(server.desktop_windows.glob('*.lock'))), 1)
+                self.assertFalse(new_window.done())
+                release_exit.set()
+                self.assertEqual(exit_request.result(timeout=2), (200, {'status':'stopping'}))
+                with self.assertRaisesRegex(InputError, '后台正在退出'):
+                    new_window.result(timeout=2)
+                spawn.assert_not_called()
+                self.assertFalse(any(server.desktop_windows.glob('*.lock')))
+            finally:
+                release_exit.set()
+                finish_shutdown.set()
+
+    def test_launch_uses_a_new_backend_only_after_the_confirmed_exit_clears_registration(self):
+        old = {'pid':os.getpid(), 'token':'a' * 64, 'port':10000}
+        new = {'pid':os.getpid(), 'token':'b' * 64, 'port':10001}
+        self.runtime.write_text(json.dumps(old), encoding='utf-8')
+        host = self.base / 'ImageOrderer.exe'
+        calls = []
+
+        def open_after_exit(host_path, workspace, runtime, info, *, reopen_old):
+            calls.append(info)
+            if info == old:
+                self.runtime.unlink()
+                raise WindowAdmissionError('synthetic acknowledged shutdown', stopping=True)
+
+        with (patch('launch_v34.runpy.run_path', return_value={'build': lambda: host}),
+              patch('launch_v34.ensure_service', side_effect=[old, new]) as ensure,
+              patch('launch_v34.open_native_window', side_effect=open_after_exit)):
+            self.assertEqual(launch(self.workspace, self.runtime_directory), new)
+            self.assertEqual(ensure.call_count, 2)
+            self.assertEqual(calls, [old, new])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows executable sharing modes')
     def test_open_legacy_host_cannot_block_outdated_prompt_or_a_side_by_side_rebuild(self):

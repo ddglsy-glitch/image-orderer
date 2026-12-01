@@ -1,6 +1,7 @@
 """Synthetic stale-worker and retry discovery tests for the shared batch state."""
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -113,7 +114,7 @@ class BatchDiscoveryTests(unittest.TestCase):
                 text=True, encoding='utf-8',
             )
             self.assertEqual(json.loads(cli)['session_batches'],
-                             {'pending_job': None, 'retry_job': failed_id, 'visible_job': failed_id})
+                             {'pending_job': None, 'retry_job': failed_id, 'undo_job': None, 'visible_job': failed_id})
             self.request(server, '/api/retry', {'job_id': failed_id})
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -232,6 +233,88 @@ class BatchDiscoveryTests(unittest.TestCase):
         self.assertLess(newer['started_at'], new_failure['started_at'])
         self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], old_failure['task_id'])
 
+    def test_home_drop_resumes_empty_child_with_verified_parent_archive(self):
+        child = self.folder / 'angles'
+        child.mkdir()
+        source = child / 'Red-2.png'
+        self.image(source)
+        original_bytes = source.read_bytes()
+        sessions = self.initial.sessions
+        saved = sessions.open_root(child)
+        sid = saved['session_id']
+        sessions.update(sid, {'revision': saved['revision'], 'layout': [
+            {**saved['files'][0], 'position': 5},
+        ]})
+        sessions.confirm_product(sid, 'ME62')
+        parent = sessions.open_root(self.folder)
+        sessions.update(parent['session_id'], {'revision': parent['revision'], 'layout': [
+            {**row, 'position': None} if Path(row['source_path']) == source else row for row in parent['files']
+        ]})
+
+        def cli(*args):
+            run = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                                  '--workspace', str(self.workspace), *map(str, args)],
+                                 capture_output=True, text=True, encoding='utf-8', timeout=30)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            return json.loads(run.stdout)
+
+        finished = cli('run', '--session', parent['session_id'], '--only-organize')
+        self.assertEqual(finished['status'], 'organized')
+        archived = Path(finished['archive_roots'][0]) / child.name / source.name
+        self.assertEqual(list(child.iterdir()), [])
+
+        with self.restarted() as server:
+            def preview(path):
+                return self.request(server, '/api/drop/preview', {'paths': [str(path)]})
+
+            def resume(plan, choice='resume', **kwargs):
+                return self.request(server, '/api/drop/apply', {'preview_id': plan['preview_id'], 'choice': choice},
+                                    **kwargs)
+
+            plan = preview(child)
+            self.assertEqual(plan['kind'], 'resume')
+            self.assertEqual(plan['added_count'], 0)
+            resumed = resume(plan)
+            self.assertEqual(resumed['session']['session_id'], sid)
+            self.assertEqual(resumed['added_count'], 0)
+            self.assertEqual([(row['source_path'], row['position']) for row in resumed['session']['files']],
+                             [(str(archived), 5)])
+            state_file = sessions.file(sid)
+            committed = state_file.read_bytes()
+            self.assertEqual(resume(preview(child))['session']['revision'], resumed['session']['revision'])
+            self.assertEqual(state_file.read_bytes(), committed)
+            self.assertIn('没有可识别的图片', resume(plan, 'new', status=400)['error'])
+
+            empty = self.folder.parent / 'unregistered'
+            empty.mkdir()
+            rejected = self.request(server, '/api/drop/preview', {'paths': [str(empty)]}, status=400)
+            self.assertIn('没有可识别的图片', rejected['error'])
+            rejected = self.request(server, '/api/drop/preview', {'paths': [str(child)], 'session_id': sid}, status=400)
+            self.assertIn('没有可识别的图片', rejected['error'])
+
+            replaced = child.rename(child.with_name('parked angles'))
+            child.mkdir()
+            self.assertIn('目录', resume(plan, status=400)['error'])
+            self.assertIn('目录', resume(preview(child), status=400)['error'])
+            child.rmdir()
+            replaced.rename(child)
+
+            legacy = load_json(state_file)
+            legacy.pop('root_file_id')
+            durable_json(state_file, legacy)
+            self.assertEqual(resume(preview(child))['session']['files'][0]['source_path'], str(archived))
+            original = archived.rename(archived.with_suffix('.held'))
+            archived.write_bytes(original_bytes)
+            self.assertIn('图片缺失或已改动', resume(preview(child), status=400)['error'])
+            archived.unlink()
+            original.rename(archived)
+
+        zipped = cli('slot-run', '--session', sid, '--color', 'Red', '--slot', 'PT04', '--output-root', self.output)
+        self.assertEqual(zipped['status'], 'packaged', zipped)
+        with ZipFile(zipped['zip_files'][0]) as result:
+            self.assertEqual(result.namelist(), ['SYNTH00001.PT04.png'])
+            self.assertEqual(result.read('SYNTH00001.PT04.png'), original_bytes)
+
     def test_ordinary_failed_output_is_hidden_after_renaming_an_input(self):
         pipeline = self.initial.pipeline
         output = pipeline.prepare(self.sid, 'package', output_root=self.output)
@@ -254,6 +337,121 @@ class BatchDiscoveryTests(unittest.TestCase):
         pipeline.undo(organized['task_id'])
         self.assertEqual(sha256(self.original), self.digest)
         self.assertEqual(pipeline.session_batch_links(self.sid)['retry_job'], failed['task_id'])
+
+    def test_later_ordinary_zip_without_moves_leaves_prior_naming_undo(self):
+        raw = self.original.rename(self.original.with_name('Red (1).png'))
+        state = self.initial.sessions.open_root(self.folder)
+        sid = state['session_id']
+
+        def cli(*args):
+            result = subprocess.run(
+                [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                 '--workspace', str(self.workspace), *map(str, args)],
+                capture_output=True, text=True, encoding='utf-8', timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        named = cli('run', '--session', sid, '--only-organize')
+        self.assertEqual(named['status'], 'organized')
+        self.assertFalse(raw.exists())
+        named_id = named['task_id']
+        packaged = cli('run', '--session', sid, '--output-root', self.output)
+        self.assertEqual(packaged['status'], 'packaged', packaged)
+        self.assertEqual(load_json(Path(packaged['record']))['entries'], [])
+        packaged_id = packaged['task_id']
+        self.assertEqual(cli('status', '--session', sid)['session_batches']['undo_job'], named_id)
+
+        with self.restarted() as server:
+            draft = self.request(server, '/api/session/' + sid)
+            self.assertEqual(draft['history'], [named_id, packaged_id])
+            self.assertEqual(draft['last_job'], packaged_id)
+            self.assertEqual(draft['visible_job'], packaged_id)
+            self.assertEqual(draft['undo_job'], named_id)
+            self.request(server, '/api/undo', {'job_id': named_id})
+            restored = self.request(server, '/api/session/' + sid)
+            self.assertEqual(restored['history'], [packaged_id])
+            self.assertEqual(restored['last_job'], packaged_id)
+            self.assertEqual(restored['visible_job'], packaged_id)
+            self.assertIsNone(restored['undo_job'])
+            self.assertEqual(sha256(raw), self.digest)
+            self.assertFalse(self.original.exists())
+            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=8)
+            try:
+                connection.request('GET', f'/api/download/{packaged_id}/0',
+                    headers={'X-Glassbox-Token': server.token, 'Origin': server.origin})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                with ZipFile(BytesIO(response.read())) as archive:
+                    self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+                    self.assertEqual(archive.read('SYNTH00001.MAIN.png'), raw.read_bytes())
+            finally:
+                connection.close()
+
+    def test_later_slot_zip_stays_downloadable_after_undoing_earlier_naming(self):
+        with self.restarted() as server:
+            row, = server.sessions.load(self.sid)['files']
+            named = server.pipeline.prepare(self.sid, 'organize', operation='rename-only',
+                targets=[{'id': row['id'], 'name': 'approved.png'}])
+            named_task = server.pipeline.start(named['preview_id'], background=False)
+            self.assertEqual(named_task['status'], 'organized')
+            named_id = named_task['task_id']
+            planned_zip = server.pipeline.exports.prepare(self.sid, 'package', output_root=self.output)
+            zipped = server.pipeline.start(planned_zip['preview_id'], background=False)
+            self.assertEqual(zipped['status'], 'packaged', zipped.get('error'))
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertEqual(state['visible_job'], zipped['task_id'])
+            self.assertEqual(state['undo_job'], named_id)
+            self.assertFalse(self.original.exists())
+
+            server.sessions.busy.add(self.sid)
+            try:
+                self.assertIsNone(self.request(server, '/api/session/' + self.sid)['undo_job'])
+            finally:
+                server.sessions.busy.remove(self.sid)
+
+            # An unrelated file in the old name blocks a new naming undo.
+            self.image(self.original)
+            self.assertIsNone(self.request(server, '/api/session/' + self.sid)['undo_job'])
+            self.original.unlink()
+
+            self.request(server, '/api/undo', {'job_id': named_id})
+            self.assertEqual(sha256(self.original), self.digest)
+            state = self.request(server, '/api/session/' + self.sid)
+            self.assertIsNone(state['undo_job'])
+            self.assertEqual(state['visible_job'], zipped['task_id'])
+            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=8)
+            try:
+                connection.request('GET', f"/api/download/{zipped['task_id']}/0",
+                    headers={'X-Glassbox-Token': server.token, 'Origin': server.origin})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                with ZipFile(BytesIO(response.read())) as archive:
+                    self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
+                    self.assertEqual(archive.read(archive.namelist()[0]), self.original.read_bytes())
+            finally:
+                connection.close()
+
+    def test_reviewed_zip_failure_exposes_same_batch_naming_undo(self):
+        with self.restarted() as server:
+            row, = server.sessions.load(self.sid)['files']
+            raw = self.original.with_name('Red (1).png')
+            self.original.rename(raw)
+            # Start a fresh draft for the real ordinary organizer.
+            session = server.sessions.open_root(self.folder)
+            plan = server.pipeline.prepare(session['session_id'], 'images', output_root=self.output)
+            images = server.pipeline.start(plan['preview_id'], background=False)
+            self.assertEqual(images['status'], 'images-ready', images.get('error'))
+            self.assertFalse(raw.exists())
+            job_id = images['task_id']
+            reviewed = self.request(server, '/api/output/preview', {'job_id': job_id})
+            with patch.object(ArchiveStage, 'build', side_effect=OSError('Synthetic ZIP unavailable')):
+                failed = server.pipeline.pack_output(reviewed['preview_id'], background=False)
+            self.assertEqual(failed['status'], 'review-pack-failed')
+            self.assertEqual(self.request(server, '/api/session/' + session['session_id'])['undo_job'], job_id)
+            self.request(server, '/api/undo', {'job_id': job_id})
+            self.assertEqual(sha256(raw), row['sha256'])
+            self.assertTrue(Path(images['images_dir']).is_dir())
 
     def test_late_ordinary_status_read_cannot_overwrite_completed_retry(self):
         pipeline = self.initial.pipeline
@@ -425,7 +623,7 @@ class BatchDiscoveryTests(unittest.TestCase):
                                    'status': 'organize-failed', 'recovery_status': 'needs-recovery'})
         with self.restarted() as server:
             self.assertEqual(server.pipeline.session_batch_links(self.sid),
-                             {'pending_job': blocked_id, 'retry_job': failed_id, 'visible_job': blocked_id})
+                             {'pending_job': blocked_id, 'retry_job': failed_id, 'undo_job': None, 'visible_job': blocked_id})
 
 
 if __name__ == '__main__':

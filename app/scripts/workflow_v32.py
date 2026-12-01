@@ -6,46 +6,20 @@ import json
 import sys
 from pathlib import Path
 
-import image_zip
 import workflow as legacy
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v32 import Pipeline
-from rename_files import durable_json
-from session_v3 import path_key
+from rename_files import export_draft
 from session_v32 import Sessions
-
-
-def context(sessions, args):
-    order = load_json(args.order) if args.order else None
-    targets = None
-    if order:
-        legacy.require_executable_order(sessions.workspace, args.order, order)
-        require(order.get("format_version") in {3,4} and order.get("kind") == "confirmed", "需要第3或4版确认清单，草稿须先预览确认")
-        sid = order.get("task_id")
-        if sid and sessions.file(sid).is_file():
-            state = sessions.load(sid)
-            require(path_key(state["root"]) == path_key(order["source_root"]), "清单与任务目录不一致")
-            require(state["revision"] == order["revision"], "导出之后任务已有变化，请重新确认")
-        else:
-            state = sessions.open_root(order["source_root"])
-        old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
-        state = sessions.import_order(state["session_id"], order)
-        ids = {path_key(row["source_path"]): row["id"] for row in state["files"]}
-        targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
-    else:
-        require(args.session, "需要 --session 或 --order")
-        state = sessions.load(args.session)
-    action = "organize" if args.only_organize else args.action or (order or {}).get("action", "package")
-    return state, action, (order or {}).get("operation", "organize"), targets, (order or {}).get("output_root")
 
 
 def main():
     commands = {"open", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve"}
-    # Old catalog/check/rename/package/page commands keep their exact semantics.
-    if len(sys.argv) > 1 and sys.argv[1] not in commands:
-        return legacy.main()
+    argv = sys.argv[1:]
+    if legacy.uses_legacy_parser(argv):
+        return legacy.main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=sorted(commands))
     parser.add_argument("--workspace", default=str(legacy.DEFAULT_WORKSPACE))
@@ -60,7 +34,7 @@ def main():
     scope_options = parser.add_mutually_exclusive_group()
     scope_options.add_argument("--color", action="append", help="仅处理此颜色；可重复指定")
     scope_options.add_argument("--all-colors", action="store_true", help="本批处理全部颜色")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         sessions = Sessions(args.workspace)
         pipeline, reports = Pipeline(sessions), Reports(sessions)
@@ -82,12 +56,12 @@ def main():
             result = sessions.switch_preview(args.session, args.version)
         elif args.command == "switch-apply":
             result = sessions.switch_catalog(args.session, args.version, args.revision)
+        elif args.command == "run" and args.preview_id is not None:
+            result = legacy.start_retained_preview(parser, args, pipeline, pipeline.supported_versions)
         elif args.command in {"run", "preview"}:
-            state, action, operation, targets, output_root = context(sessions, args)
-            mapping = image_zip.read_mapping(args.mapping, args.sku or state["product"]) if args.mapping else None
-            plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
-                operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
-                scope={"mode":"colors","colors":args.color} if args.color is not None else {"mode":"all","colors":[]} if args.all_colors else None)
+            plan = legacy.retained_prepare(sessions, pipeline, args, order_versions={3, 4},
+                scope={"mode": "colors", "colors": args.color} if args.color is not None
+                else {"mode": "all", "colors": []} if args.all_colors else None)
             result = pipeline.start(plan["preview_id"], background=False) if args.command == "run" else plan
         elif args.command == "retry":
             result = pipeline.retry_package(args.task, background=False)
@@ -95,8 +69,7 @@ def main():
             result = pipeline.undo(args.task)
         elif args.command == "export":
             require(args.output, "需要 --output")
-            result = sessions.export(sessions.load(args.session))
-            durable_json(args.output, result)
+            result = export_draft(sessions, args.session, args.output)
         elif args.command == "output-preview":
             result = pipeline.preview_output(args.task)
         elif args.command == "output-package":

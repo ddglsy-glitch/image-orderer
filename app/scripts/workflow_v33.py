@@ -14,7 +14,7 @@ from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v33 import Pipeline
 from preparation_v33 import Preparation
-from rename_files import durable_json
+from rename_files import export_draft
 from session_v3 import path_key
 from session_v33 import Sessions
 
@@ -73,12 +73,9 @@ def require_draft_sku(sessions, state, args):
     requested = getattr(args, "sku", None)
     if requested is None or getattr(args, "mapping", None):
         return
-    require(requested.strip(), "请输入款号或 seller SKU")
     require(state["catalog_version"], catalog_data.CATALOG_REQUIRED)
-    current = sessions.check_product(state)
-    catalog = sessions.catalog(state["catalog_version"])
-    require(catalog_data.resolve_product(catalog, requested.strip()) == catalog_data.resolve_product(catalog, current),
-            "指定款号与当前草稿不同，请核对 --sku 或先确认草稿款号")
+    sessions.check_product(state)
+    sessions.draft_mapping_product(state, sessions.catalog(state["catalog_version"]), requested)
 
 
 def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=None):
@@ -86,18 +83,17 @@ def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=No
         return None, None
     mapping_hash = image_zip.sha256(path)
     workbook = Path(path).suffix.lower() == ".xlsx"
-    if workbook or requested:
+    if workbook or requested is not None:
         require(state["catalog_version"], catalog_data.CATALOG_REQUIRED)
-        current = sessions.check_product(state)
+        sessions.check_product(state)
         catalog = sessions.catalog(state["catalog_version"])
-        canonical = catalog_data.resolve_product(catalog, current)
-        chosen = catalog_data.resolve_product(catalog, requested.strip()) if requested else canonical
         mapping_label = "临时 Excel 映射" if workbook else "临时 JSON 映射"
-        require(chosen == canonical, mapping_label + "的款号与当前草稿不同，请先确认草稿款号或更换映射")
+        canonical, exact = sessions.draft_mapping_product(
+            state, catalog, requested,
+            mismatch=mapping_label + "的款号与当前草稿不同，请先确认草稿款号或更换映射")
     if workbook:
-        contested = any(product != canonical and product.casefold() == canonical.casefold()
-                        for product in catalog['products'])
-        return image_zip.read_mapping(path, canonical, sheet=sheet, exact_product=contested, colors=colors), mapping_hash
+        return image_zip.read_mapping(path, canonical, sheet=sheet, exact_product=exact, colors=colors,
+                                      known_products=catalog["products"]), mapping_hash
     return image_zip.read_mapping(path), mapping_hash
 
 
@@ -121,28 +117,11 @@ def recent_task_records(directory, refresh, warnings):
     return records
 
 
-def leading_command(argv):
-    """Read the explicit command after any leading global workspace option."""
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--workspace":
-            i += 2
-        elif arg.startswith("--workspace="):
-            i += 1
-        elif arg == "--":
-            return argv[i + 1] if i + 1 < len(argv) else None
-        else:
-            return arg
-    return None
-
-
 def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
     commands = {"open", "confirm-product", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve", "merge-preview", "merge-run", "suffix-preview", "suffix-run", "prep-status", "prep-undo", "slot-preview", "slot-run"}
     argv = sys.argv[1:]
-    # Only explicit legacy commands use the legacy parser and engine.
-    if leading_command(argv) in {"catalog", "page", "check", "rename", "package"}:
+    if legacy.uses_legacy_parser(argv):
         return legacy.main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=sorted(commands))
@@ -183,10 +162,8 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             result = prep.task(args.task)
         elif args.command == "prep-undo":
             result = prep.undo(args.task)
-        elif args.command in {"run", "slot-run"} and args.preview_id:
-            extra = [name.replace("_", "-") for name, value in vars(args).items()
-                     if name not in {"command", "workspace", "preview_id"} and value != parser.get_default(name)]
-            require(not extra, "按预览编号执行不能同时指定 " + "、".join("--" + name for name in extra))
+        elif args.command in {"run", "slot-run"} and args.preview_id is not None:
+            legacy.require_frozen_preview_arguments(parser, args)
             plan = pipeline.preview(args.preview_id)
             require((plan.get("operation") == "export-only") == (args.command == "slot-run"),
                     "预览操作类型不匹配，请选择 run 或 slot-run")
@@ -284,8 +261,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                 result = pipeline.undo(args.task)
         elif args.command == "export":
             require(args.output, "需要 --output")
-            result = sessions.export(sessions.load(args.session))
-            durable_json(Path(args.output), result)
+            result = export_draft(sessions, args.session, args.output)
         elif args.command == "output-preview":
             result = pipeline.preview_output(args.task)
         elif args.command == "output-package":

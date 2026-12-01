@@ -18,6 +18,7 @@ import archive_stage
 import image_zip
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
+from launch_support import runtime_process_fields
 from pipeline_v32 import Pipeline
 from rename_files import durable_json
 from session_v32 import Sessions, VERSION
@@ -213,11 +214,7 @@ class Handler(legacy.Handler):
                     result.update(operation=plan["operation"], action="images" if plan.get("output_mode") == "images" else plan["action"], output_root=plan.get("output_root"))
                     if plan["operation"] == "rename-only":
                         result["rename_targets"] = [{"id": row["id"], "name": Path(row["new"]).name} for row in plan["summary"]]
-                directory = self.server.sessions.file(state["session_id"]).parent / "exports"
-                directory.mkdir(exist_ok=True)
-                name = Path(state["root"]).name + ("-确认清单-" if confirmed else "-草稿-") + secrets.token_hex(4) + ".json"
-                durable_json(directory / name, result)
-                self.send_data(result, filename=name)
+                self.send_order(result, state, "确认清单" if confirmed else "草稿")
                 return
             elif path == "/api/open-path":
                 require(not self.server.sessions.busy, "请等待文件操作完成")
@@ -270,7 +267,7 @@ def serve(workspace, *, port=0, runtime=None):
     if runtime:
         runtime = Path(runtime)
         runtime.parent.mkdir(parents=True, exist_ok=True)
-        durable_json(runtime, {"port": server.server_port, "token": server.token, "pid": os.getpid(),
+        durable_json(runtime, {"port": server.server_port, "token": server.token, **runtime_process_fields(),
                                "workspace": str(server.sessions.workspace), "version": VERSION})
     try:
         server.serve_forever(poll_interval=0.2)

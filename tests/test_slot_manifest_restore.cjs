@@ -5,9 +5,12 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../app/assets/addons-v33.js'), 'utf8');
+const baseSource = readFileSync(path.join(__dirname, '../app/assets/app-v32.js'), 'utf8');
+const importStart = baseSource.indexOf("$('import-button').onclick");
+const baseImport = baseSource.slice(importStart, baseSource.indexOf("$('recent').onclick", importStart));
 
 function slotFixture(action, {sharedRoot = 'C:/shared-default', pickedRoot = null} = {}) {
-  const elements = new Map(), calls = [];
+  const elements = new Map(), calls = [], jsonCalls = [];
   const $ = id => {
     if (!elements.has(id)) {
       const listeners = new Map();
@@ -30,8 +33,9 @@ function slotFixture(action, {sharedRoot = 'C:/shared-default', pickedRoot = nul
     entries: [{color: 'Red', slot: 'PT03', source: 'C:/synthetic/Red.png', target: 'B000000002.PT03.png'}],
   };
   const view = {
-    $, window: {}, S: {session: {session_id: 'different'}, files: [], output_root:'C:/cached-default'},
-    render() {}, renderResult() {}, setSession() {}, busy() {}, guarded: fn => fn,
+    $, window: {}, S: {session: {session_id: 'different', revision: 4}, files: [], output_root:'C:/cached-default'},
+    DRAFT_REVISION_CONFLICT: '页面数据已过期，请重新载入任务',
+    render() {}, renderResult() {}, setSession() {}, busy() {}, notice() {}, guarded: fn => fn,
     async flush() {}, scopeQueue: Promise.resolve(), esc: value => String(value ?? ''),
     async chooseOutput() {
       calls.push({route:'chooseOutput'});
@@ -41,21 +45,26 @@ function slotFixture(action, {sharedRoot = 'C:/shared-default', pickedRoot = nul
     },
     async installSession(state) { view.S.session = state; },
     async submitBatch(request, onAccepted) { const result = await request(); onAccepted(); return result; },
+    async apiJson(route, body) {
+      jsonCalls.push({route, body});
+      return view.api(route, JSON.parse(body));
+    },
     async api(route, body) {
       calls.push({route, body});
       if (route === '/api/settings') return {output_root:sharedRoot};
       if (route === '/api/slot-preview') return {...plan, delivery_root:sharedRoot + '/DEMO'};
       if (route === '/api/slot-from-order') return plan;
       if (route === '/api/session/imported') return {session_id:'imported'};
+      if (route === '/api/import') return {session_id:'different'};
       if (route === '/api/run') return {session_id:'imported'};
       assert.fail('unexpected request ' + route);
     },
   };
-  vm.runInContext(source, vm.createContext(view));
+  vm.runInContext(baseImport + source, vm.createContext(view));
   const order = {format_version:5, kind:'confirmed', task_id:'imported'};
   const input = {value: 'selection.json', files: [{text: async () => JSON.stringify(order)}]};
   return {
-    $, calls, view, input, order,
+    $, calls, jsonCalls, view, input, order,
     restore: () => $('import-file').onchange({target: input}),
     preview() {
       $('slot-dialog').showModal();
@@ -108,6 +117,68 @@ for (const action of ['images','package']) {
     assert.equal(h.$('slot-preview-dialog').open, false);
   });
 }
+
+test('Restore opens the picker from the home screen and a v5 manifest loads its own draft', async () => {
+  const h = slotFixture('package');
+  h.view.S.session = null;
+  let picked = false;
+  h.$('import-file').click = () => { picked = true; };
+  h.$('import-button').onclick();
+  assert.equal(picked, true);
+  await h.restore();
+  assert.equal(h.view.S.session.session_id, 'imported');
+  assert.equal(h.$('slot-preview-dialog').open, true);
+  assert.match(h.$('slot-preview-path').textContent, /approved\/Frozen/);
+  assert.deepEqual(h.calls.map(item => item.route), ['/api/slot-from-order','/api/session/imported']);
+});
+
+test('another manifest format still requires an open draft and resets the selected file', async () => {
+  const h = slotFixture('images');
+  h.view.S.session = null;
+  h.input.files = [{text: async () => JSON.stringify({format_version:4, kind:'confirmed'})}];
+  await assert.rejects(h.restore(), /请先选择原图片目录/);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.input.value, '');
+});
+
+for (const format of [3, 4, 5, 6]) {
+  test('format ' + format + ' sends Windows file identities without rounding', async () => {
+    const h = slotFixture('images');
+    const manifest = '{"format_version":'+format+',"files":[{"file_id":[1,202943458208441961]}]}';
+    h.input.files = [{text: async () => manifest}];
+    await h.restore();
+    const request = h.jsonCalls[0];
+    assert.equal(request.route, format === 5 ? '/api/slot-from-order' : '/api/import');
+    assert.ok(request.body.includes('"order":' + manifest));
+    assert.notEqual(JSON.stringify(JSON.parse(manifest)), manifest);
+    if (format !== 5) {
+      assert.equal(h.calls[0].body.session_id, 'different');
+      assert.equal(h.calls[0].body.revision, 4);
+    }
+  });
+}
+
+test('draft restore uses the revision returned by its own pending save', async () => {
+  const h = slotFixture('images');
+  h.input.files = [{text: async () => '{"format_version":4,"revision":1}'}];
+  h.view.flush = async () => { h.view.S.session.revision = 5; };
+  await h.restore();
+  assert.deepEqual(h.calls.map(({route}) => route), ['/api/import']);
+  assert.equal(h.calls[0].body.revision, 5);
+  assert.equal(h.calls[0].body.order.revision, 1);
+});
+
+test('draft restore aborts if another draft gets installed while reading the manifest', async () => {
+  const h = slotFixture('images');
+  let read;
+  h.input.files = [{text: () => new Promise(resolve => { read = resolve; })}];
+  const pending = h.restore();
+  h.view.S.session = {session_id: 'switched', revision: 7};
+  read('{"format_version":4}');
+  await assert.rejects(pending, /请重新载入任务/);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.input.value, '');
+});
 
 test('closing a restored preview cancels it without offering a rebuilt plan', async () => {
   const h = slotFixture('package');

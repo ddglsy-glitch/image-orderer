@@ -10,6 +10,7 @@ from pathlib import Path
 import catalog_data
 import image_zip
 import rename_files
+import scope_v32 as scope_rules
 from root_journal import transaction as source_transaction
 from image_zip import InputError, load_json, require, sha256, write_json
 from task_journal import compare_and_write, transaction as task_transaction, worker_active, worker_claim
@@ -53,7 +54,10 @@ def legacy_package_product(workspace, order, requested, catalog=None):
         require(requested, "请输入款号或 seller SKU")
     if catalog is None and bound and requested and bound != requested:
         try:
-            catalog, _, _ = pinned_catalog(workspace, order)
+            available, _, _ = pinned_catalog(workspace, order)
+            # An unrelated active report cannot redefine a confirmed spelling.
+            if order.get("catalog_version") or bound in available["products"] or bound in available["sku_lookup"]:
+                catalog = available
         except (OSError, ValueError, KeyError, TypeError):
             pass
     if catalog is not None:
@@ -81,34 +85,120 @@ def require_executable_order(workspace, path, order):
         require(saved != order, message)
 
 
-def v3_context(workspace, args):
-    from session_v3 import Sessions, path_key
-    from pipeline_v3 import Pipeline
-    sessions = Sessions(workspace)
+def retained_draft_mapping(sessions, state, mapping, requested, *, sheet=None, colors=None):
+    if not mapping and requested is None:
+        return None, None
+    workbook = mapping and Path(mapping).suffix.lower() == '.xlsx'
+    product, exact = state['product'], bool(state.get('exact_product_catalog_version'))
+    known_products = ()
+    if workbook or requested is not None:
+        require(product, '请先明确草稿款号，再生成图片或 ZIP')
+        if version := state['catalog_version']:
+            from session_v33 import Sessions as ProvenanceSessions
+
+            catalog = sessions.catalog(version)
+            known_products = catalog['products']
+            provenance = ProvenanceSessions(sessions.workspace)
+            product, exact = provenance.draft_mapping_product(state, catalog, requested)
+        elif requested is not None:
+            requested = requested.strip()
+            require(requested, '请输入款号或 seller SKU')
+            require(requested == product, '指定款号与当前草稿不同，请核对 --sku 或先确认草稿款号')
+    if not mapping:
+        return None, None
+    if workbook:
+        return image_zip.read_verified_input(mapping, image_zip.read_mapping, product, sheet=sheet,
+                                             exact_product=exact, colors=colors, known_products=known_products)
+    return image_zip.read_verified_input(mapping, image_zip.read_mapping)
+
+
+def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
+    from session_v3 import path_key
+
+    workbook = args.mapping and Path(args.mapping).suffix.lower() == '.xlsx'
+    require(args.sheet is None or args.sheet and workbook, '--sheet 仅用于指定临时 XLSX 映射的工作表')
+    if args.sheet is not None:
+        options['mapping_sheet'] = args.sheet
     order = load_json(args.order) if args.order else None
-    if order:
-        require_executable_order(workspace, args.order, order)
-        require(order.get("format_version") == 3 and order.get("kind") == "confirmed",
-                "执行入口需要已确认的第 3 版清单；草稿请先预览确认")
-        sid = order.get("task_id")
-        if sid and sessions.file(sid).is_file():
-            state = sessions.load(sid)
-            require(path_key(state["root"]) == path_key(order["source_root"]), "清单与任务目录不一致")
-            require(state["revision"] == order["revision"], "导出之后任务已有变化，请重新确认并导出")
-        else:
-            state = sessions.open_root(order["source_root"])
-        old_paths = {f["id"]: path_key(f["source_path"]) for f in order["files"]}
-        state = sessions.import_order(state["session_id"], order)
-        # Advanced targets reference export IDs; remap by the verified source path.
-        current_ids = {path_key(f["source_path"]): f["id"] for f in state["files"]}
-        targets = [{"id": current_ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])]
+    if order is not None:
+        require_executable_order(sessions.workspace, args.order, order)
+        require(order.get("format_version") in order_versions and order.get("kind") == "confirmed",
+                "需要此版本支持的确认清单，草稿须先预览确认")
+        lease = sessions.lock_root(order["source_root"])
     else:
-        require(args.session, "需要 --session 任务 ID 或 --order 第 3 版确认清单")
-        state = sessions.load(args.session)
+        require(args.session, "需要 --session 或 --order")
+        lease = sessions.lock_session(args.session)
+    with sessions.lock, lease:
         targets = None
-    action = "organize" if args.only_organize else (order or {}).get("action", "package")
-    operation = (order or {}).get("operation", "organize")
-    return sessions, Pipeline(sessions), state, action, operation, targets
+        if order is not None:
+            sid = order.get("task_id")
+            existing = sid and sessions.file(sid).is_file()
+            if existing:
+                require(not args.session or args.session == sid, '确认清单已有原任务，不能改用其他草稿')
+                state = sessions.load(sid)
+                require(state["revision"] == order["revision"], "导出之后任务已有变化，请重新确认")
+            else:
+                require(args.session, '找不到确认单的原草稿，请先打开原图目录，再用 --session 指定本地草稿')
+                state = sessions.load(args.session)
+            require(path_key(state["root"]) == path_key(order["source_root"]), "清单与任务目录不一致")
+            action = getattr(args, "action", None) or order.get("action", "package")
+            organize_only = args.only_organize or action == "organize"
+            if not existing and (order.get("product") or state["product"] or not organize_only):
+                from session_v33 import Sessions as ProvenanceSessions
+
+                provenance = ProvenanceSessions(sessions.workspace)
+                provenance.require_replacement_product(state, order.get("product"))
+                if not organize_only:
+                    provenance.check_product(state)
+            mapping_state = {
+                **state, "product": order.get("product") or state["product"],
+                "catalog_version": order.get("catalog_version") or state["catalog_version"],
+            }
+            if existing and state["product"] and (args.mapping or args.sku is not None):
+                require(mapping_state["product"] == state["product"]
+                        and mapping_state["catalog_version"] == state["catalog_version"],
+                        "确认清单的款号或商品报告与当前草稿不同，请重新核对")
+            old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
+            preserve_scope = 'scope' in options
+            if preserve_scope:
+                declared = scope_rules.normalize(order.get('scope'))
+                override = options['scope']
+                if override is None:
+                    options['scope'] = declared
+                else:
+                    require((order['format_version'] == 4) == (declared['mode'] == 'colors'),
+                            '清单格式与处理颜色范围不一致')
+                    require(declared['mode'] == 'all' or (override['mode'] == 'colors' and all(
+                        scope_rules.includes(declared, color) for color in override['colors'])),
+                        '确认清单使用原处理颜色，请重新预览以扩大颜色范围')
+                    if override['mode'] == 'colors':
+                        from session_v32 import retain_unselected_layout
+
+                        order = {**order, 'format_version': 4, 'scope': override,
+                                 'files': [dict(row) for row in order['files']]}
+                        retain_unselected_layout(order, state, override)
+            state = sessions.import_order(state["session_id"], order, preserve_scope=preserve_scope, save=False)
+            options['approved_state'] = state
+            ids = {path_key(row["source_path"]): row["id"] for row in state["files"]}
+            targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
+        else:
+            state = sessions.load(args.session)
+            mapping_state = state
+        operation = (order or {}).get("operation", "organize")
+        action = "organize" if args.only_organize else getattr(args, "action", None) or (order or {}).get("action", "package")
+        colors = None
+        if 'scope' in options and action != 'organize' and workbook:
+            scope = scope_rules.normalize(state['scope'] if options['scope'] is None else options['scope'],
+                                          state, nonempty=True)
+            colors = {row['color'] for row in state['files']
+                      if row['position'] is not None and scope_rules.includes(scope, row['color'])}
+        mapping, digest = retained_draft_mapping(sessions, mapping_state, args.mapping, args.sku,
+                                                sheet=args.sheet, colors=colors)
+        if hasattr(args, "output_root"):
+            options["output_root"] = args.output_root or (order or {}).get("output_root")
+        return pipeline.prepare(state["session_id"], action, operation=operation, targets=targets,
+                                mapping_override=mapping, mapping_path=args.mapping, expected_mapping_sha256=digest,
+                                **options)
 
 
 def undo_rename_record(path):
@@ -186,6 +276,37 @@ def refresh_legacy_task(path, task):
         return compare_and_write(path, task, refreshed, rename_files.durable_json)[1] if refreshed != task else task
 
 
+def uses_legacy_parser(argv):
+    """Recognize old commands after any leading global workspace option."""
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--workspace":
+            index += 2
+        elif arg.startswith("--workspace="):
+            index += 1
+        else:
+            if arg == "--":
+                arg = argv[index + 1] if index + 1 < len(argv) else None
+            return arg in {"catalog", "page", "check", "rename", "package"}
+    return False
+
+
+def require_frozen_preview_arguments(parser, args):
+    extras = ["--" + name.replace("_", "-") for name, value in vars(args).items()
+              if name not in {"command", "workspace", "preview_id"} and value != parser.get_default(name)]
+    require(not extras, "按预览编号执行不能同时指定 " + "、".join(extras))
+
+
+def start_retained_preview(parser, args, pipeline, versions):
+    require_frozen_preview_arguments(parser, args)
+    plan = pipeline.preview(args.preview_id)
+    require(isinstance(plan, dict) and plan.get("preview_id") == args.preview_id, "预览编号与记录不一致")
+    require(plan.get("tool_version") in versions, "预览版本与当前命令不匹配，请使用对应版本或重新预览")
+    require(plan.get("operation") in {"organize", "rename-only"}, "预览操作类型不匹配")
+    return pipeline.start(args.preview_id, background=False)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["catalog", "page", "check", "rename", "undo", "package", "status", "serve", "preview", "run", "retry", "export"])
@@ -218,10 +339,12 @@ def main(argv=None):
             serve(workspace, port=args.port, runtime=args.runtime)
             return 0
         elif args.command in {"preview", "run"}:
-            sessions, pipeline, state, action, operation, targets = v3_context(workspace, args)
-            mapping = image_zip.read_mapping(args.mapping, args.sku or state["product"]) if args.mapping else None
-            plan = pipeline.prepare(state["session_id"], action, operation=operation, targets=targets,
-                                    mapping_override=mapping, mapping_path=args.mapping)
+            from session_v3 import Sessions
+            from pipeline_v3 import Pipeline
+
+            sessions = Sessions(workspace)
+            pipeline = Pipeline(sessions)
+            plan = retained_prepare(sessions, pipeline, args, order_versions={3})
             result = pipeline.start(plan["preview_id"], background=False) if args.command == "run" else plan
             if args.command == "run" and result["status"].endswith("failed"):
                 print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -235,10 +358,11 @@ def main(argv=None):
                 print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 2
         elif args.command == "export":
+            from rename_files import export_draft
             from session_v3 import Sessions
             require(args.session and args.output, "export 需要 --session 任务 ID 和 --output 路径")
             sessions = Sessions(workspace)
-            write_json(args.output, sessions.export(sessions.load(args.session)))
+            export_draft(sessions, args.session, args.output)
             result = {"status": "passed", "order": str(Path(args.output).resolve())}
         elif args.command == "catalog":
             require(args.source, "catalog 需要 --source 商品报告路径")
@@ -254,7 +378,7 @@ def main(argv=None):
             data, _ = catalog_data.current_catalog(workspace)
             template = Path(__file__).resolve().parent.parent / "assets/image-orderer-v2.html"
             output = Path(args.output) if args.output else LOCAL_DIRECTORY / "legacy-page.html"
-            catalog_data.publish_page(template, output, data)
+            catalog_data.publish_page(template, output, data, workspace=workspace)
             result = {"status": "passed", "page": str(output.resolve()), "catalog_version": data["version"], "sha256": sha256(output)}
         elif args.command == "undo":
             if args.task or args.record and load_json(args.record).get("format_version") == 3:
@@ -301,19 +425,20 @@ def main(argv=None):
                               if isinstance(group, dict) and group.get('order')]
                     mapping_path = Path(args.mapping)
                     exact_product = False
+                    known_products = ()
                     if product and mapping_path.suffix.lower() == '.xlsx':
                         catalog, _, _ = pinned_catalog(workspace, order, optional=True)
                         if catalog is None:
                             exact_product = bool(order.get('catalog_version'))
                         else:
-                            variants = [name for name in catalog['products'] if name.casefold() == product.casefold()]
-                            if len(variants) == 1:
-                                product = variants[0]
-                            elif len(variants) > 1:
+                            known_products = catalog['products']
+                            variants = [name for name in known_products if name.casefold() == product.casefold()]
+                            if len(variants) > 1:
                                 require(product in variants, '该款号有多个大小写写法，请明确确认清单中的款号')
                                 exact_product = True
                     mapping, mapping_sha256 = image_zip.read_verified_input(
-                        mapping_path, image_zip.read_mapping, product, colors=colors, exact_product=exact_product)
+                        mapping_path, image_zip.read_mapping, product, colors=colors, exact_product=exact_product,
+                        known_products=known_products)
                 else:
                     data, mapping_path, mapping_sha256 = pinned_catalog(workspace, order)
                     product = legacy_package_product(workspace, order, args.sku, data)

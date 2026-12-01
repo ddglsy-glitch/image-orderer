@@ -24,7 +24,7 @@ renderResult=function(){
  const job=S.job;if(job?.operation!=='export-only')return renderResult32();
  const running=['queued','running'].includes(job.status),failed=job.status.endsWith('failed'),el=$('result');el.hidden=false;el.className='result'+(failed?' error':'');
  const message=running?'正在只读生成所选图片…':failed?'输出失败：'+job.error:job.status==='images-ready'?'ASIN 图片已生成':'ZIP 已生成';
- el.innerHTML=`<b>${esc(message)} · ${job.image_count} 张</b><p>颜色：${esc(job.colors.join('、'))}；位置：${esc(job.slots.join('、'))}。原图和排图未整理。</p>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.delivery_root)}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="/api/download/${job.task_id}/${i}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack">检查本批图片并生成 ZIP</button>':''}${job.status==='package-failed'?'<button data-job-action="retry">只重试输出</button>':''}</div>`;
+ el.innerHTML=`<b>${esc(message)} · ${job.image_count} 张</b><p>颜色：${esc(job.colors.join('、'))}；位置：${esc(job.slots.join('、'))}。原图和排图未整理。</p>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.delivery_root)}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack">检查本批图片并生成 ZIP</button>':''}${job.status==='package-failed'?'<button data-job-action="retry">只重试输出</button>':''}</div>`;
 };
 function invalidatePrep(){T33.prepEpoch=(T33.prepEpoch||0)+1;T33.prepPreview=null;$('prep-execute').disabled=true;}
 function prepMode(){const merge=$('prep-mode').value==='merge';$('prep-merge-fields').hidden=!merge;$('prep-suffix-fields').hidden=merge;invalidatePrep();}
@@ -242,19 +242,21 @@ $('slot-execute').onclick=guarded(async()=>{
 $('slot-export-order').onclick=guarded(async()=>{
  if(!T33.slotPreview)throw Error('请重新预览');
  const response=await fetch('/api/slot-manifest',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({preview_id:T33.slotPreview.preview_id})});
- if(!response.ok){const error=await response.json();throw Error(error.error||'导出失败');}
- const url=URL.createObjectURL(await response.blob()),a=document.createElement('a');a.href=url;a.download=S.session.root.split(/[\\/]/).pop()+'-按位置确认单-v5.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出第5版清单，旧工具会拒绝，避免误执行整套整理。');
+ await saveOrderDownload(response, '图序-按位置确认单-v5.json');
+ notice('已导出第5版清单，旧工具会拒绝，避免误执行整套整理。');
 });
 const import32=$('import-file').onchange;
 $('import-file').onchange=guarded(async e=>{
  const file=e.target.files[0];if(!file)return;
+ const session=S.session;
  busy(true,'正在读取清单…');
  try {
-  const data=JSON.parse(await file.text());
-  if(data.format_version!==5){await import32(e);return;}
+  const order=(await file.text()).trim();
+  const data=JSON.parse(order);
+  if(data.format_version!==5){await import32(e,order,session);return;}
   await scopeQueue.catch(()=>{});
   await flush();
-  const plan=await api('/api/slot-from-order',{order:data});
+  const plan=await apiJson('/api/slot-from-order','{"order":'+order+'}');
   if(S.session?.session_id!==plan.session_id)await installSession(await api('/api/session/'+plan.session_id));
   showSlotPreview(plan);
  }finally{e.target.value='';busy(false);}

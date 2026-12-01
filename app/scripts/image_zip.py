@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 VERSION = "2.0.0"
 SUPPORTED = {".jpg", ".jpeg", ".png", ".bmp"}
 PHOTO_EXT = SUPPORTED | {".webp", ".gif", ".tif", ".tiff", ".heic", ".heif", ".avif", ".svg", ".jfif", ".psd", ".ico", ".raw", ".dng"}
+REPORT_EXT = {".txt", ".tsv", ".csv", ".xlsx"}
 CHILD_ASIN_HEADERS = {"childasin", "子asin", "子体asin"}
 MAX_FILES = 1000
 MAX_BYTES = 900_000_000  # Strictly below 900 MB, including ZIP overhead.
@@ -163,6 +164,12 @@ SIZES = {"XS", "S", "M", "L", "XL", "XXL", "XXXL", "XXXXL", "XXXXXL", "XXS", "2X
 
 
 COLOR_PREFIXES = {"DK", "LT"}  # Dark and light are color modifiers, not style codes.
+STANDARD_SKU_PRODUCT = re.compile(r"^([A-Za-z]+\d[A-Za-z0-9_]*)-")
+
+
+def standard_sku_product(sku):
+    match = STANDARD_SKU_PRODUCT.match(sku)
+    return match[1] if match else None
 
 
 def _sku_color_parts(sku, spu):
@@ -175,7 +182,7 @@ def _sku_color_parts(sku, spu):
     segments = [s.strip() for s in remainder.lstrip("-_ #").split("-") if s.strip()]
     for i in range(len(segments) - 1, -1, -1):
         token = re.sub(r"[ _#]", "", segments[i]).upper()
-        if token in SIZES or re.fullmatch(r"(?:X{1,5}[SL]|\d{1,2}X?[SL]|\d{2,3})", token):
+        if token in SIZES or re.fullmatch(r"(?:X{1,5}[SL]|\d{1,2}(?:X[SL]?|[SL])|\d{2,3})", token):
             segments = segments[:i]
             break
     uncertain = []
@@ -232,6 +239,10 @@ def xlsx_workbook(path):
         raise InputError(f"无法读取 XLSX 文件「{Path(path).name}」。请确认文件完整，或在 Excel 中重新另存为 .xlsx。") from exc
 
 
+def report_header(rows):
+    return next((cells for _, cells in rows if any(str(cell).strip() for cell in cells if cell is not None)), [])
+
+
 def _mapping_object(pairs):
     result = {}
     for key, value in pairs:
@@ -240,7 +251,7 @@ def _mapping_object(pairs):
     return result
 
 
-def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None):
+def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None, known_products=()):
     path = Path(path)
     if path.suffix.lower() == ".json":
         with JSON_IO_LOCK:
@@ -250,32 +261,50 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
         return value
     require(path.suffix.lower() == ".xlsx", "映射只支持 JSON 或 .xlsx（旧 .xls 请另存为 .xlsx）")
     require(isinstance(spu, str) and spu.strip(), "Excel 映射必须明确提供 --spu，不能猜测款号")
+    spu = spu.strip()
+    product_key = spu.casefold()
+    known = {product.casefold() for product in known_products}
     with xlsx_workbook(path) as workbook:
         worksheets = workbook.worksheets
         require(worksheets, "Excel 没有可读取的工作表")
         if sheet:
             require(sheet in {worksheet.title for worksheet in worksheets}, f"工作表不存在：{sheet}")
         ws = workbook[sheet] if sheet else worksheets[0]
-        rows = ws.iter_rows(values_only=True)
-        headers = [str(x or "").strip().casefold() for x in next(rows, ())]
+        rows = enumerate(ws.iter_rows(values_only=True), 1)
+        headers = [str(x or "").strip().casefold() for x in report_header(rows)]
         for key in ("asin", "sku", "msku"):
             require(headers.count(key) <= 1, f"重复表头：{key}")
         child_headers = [header for header in headers if color_key(header) in CHILD_ASIN_HEADERS]
         require(len(child_headers) <= 1, "Excel 有多个子 ASIN 列，请保留需要使用的一列")
         asin_header = child_headers[0] if child_headers else "asin"
         require(asin_header in headers and ("sku" in headers or "msku" in headers), "Excel 需要子 ASIN 和 SKU/MSKU 表头")
-        matches, spellings = [], set()
-        for n, row in enumerate(rows, 2):
+        candidates = []
+        for n, row in rows:
             def cell(name):
                 return str(row[headers.index(name)] or "").strip() if name in headers else ""
             sku, msku = cell("sku"), cell("msku")
-            prefixes = {s[:len(spu)] for s in (sku, msku) if s and sku_color(s, spu) is not None}
-            if not prefixes:
-                continue
-            spellings.update(prefixes)
-            matches.append((n, sku, msku, cell(asin_header), prefixes))
+            possible = []
+            for value in dict.fromkeys((sku, msku)):
+                if not value or sku_color(value, spu) is None:
+                    continue
+                full_product = standard_sku_product(value)
+                if full_product and color_key(sku_color(value, full_product) or ""):
+                    known.add(full_product.casefold())
+                possible.append((value, full_product))
+            if possible:
+                candidates.append((n, sku, msku, cell(asin_header), possible))
+
+        matches, spellings = [], set()
+        for n, sku, msku, asin, possible in candidates:
+            # An underscore can separate a legacy color or be part of a full
+            # product code. Keep a recognized full product out of shorter SKUs.
+            members = tuple(value for value, full in possible
+                            if not full or full.casefold() == product_key or full.casefold() not in known)
+            if members:
+                spellings.update(value[:len(spu)] for value in members)
+                matches.append((n, sku, msku, asin, members))
         exact_product = exact_product or len(spellings) > 1
-        matches = [row for row in matches if not exact_product or spu in row[-1]]
+        matches = [row for row in matches if not exact_product or any(value[:len(spu)] == spu for value in row[-1])]
         ambiguous = ambiguous_color_variants((sku or msku, spu) for _, sku, msku, _, _ in matches)
         wanted = None if colors is None else {color_key(color) for color in colors}
         output, asin_by_sku, color_labels = {}, {}, {}
@@ -284,9 +313,9 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
             spelling = color_spelling(label)
             output.setdefault(color_labels.setdefault(spelling, label), []).append(asin)
 
-        for n, sku, msku, asin, _ in matches:
+        for n, sku, msku, asin, members in matches:
             if wanted is not None:
-                labels = dict.fromkeys(sku_color(value, spu) for value in (sku, msku) if value)
+                labels = dict.fromkeys(sku_color(value, spu) for value in members)
                 if not any(label and color_key(label) in wanted for label in labels):
                     # Keep other colors' ASINs available for cross-color conflict checks.
                     for label in labels:
@@ -358,8 +387,10 @@ def _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering):
     mapping = normalize_mapping(mapping, groups)
     require(mode in {"full", "aux"}, "无效图包模式")
     require(numbering in {"sequential", "source-minus-one"}, "无效编号模式")
-    embedded_slots = order.get("format_version") == 2 and all(isinstance(g.get("slots"), dict) for g in groups)
-    require(mode != "aux" or slots is not None or embedded_slots, "仅附图任务必须提供 --slots 明确指定 PT 槽位")
+    embedded = order.get("format_version") == 2
+    require(mode != "aux" or slots is not None or
+            (embedded and all(isinstance(group.get("slots"), dict) for group in groups if group["order"])),
+            "仅附图任务必须提供 --slots 明确指定 PT 槽位")
     if slots is not None:
         require(isinstance(slots, dict), "槽位映射应为颜色到“源文件路径: 槽位”的对象")
         require(set(slots) == {g["label"] for g in groups if g["order"]}, "槽位映射颜色必须与选中的颜色一致")
@@ -368,16 +399,18 @@ def _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering):
         label, ordered = group["label"], group["order"]
         if not ordered:
             continue
+        group_slots = None
         if slots is not None:
-            require(isinstance(slots[label], dict) and set(slots[label]) == set(ordered),
+            group_slots = slots[label]
+            require(isinstance(group_slots, dict) and set(group_slots) == set(ordered),
                     f"槽位映射必须逐图覆盖已选图片：{label}")
-        elif embedded_slots:
-            require(set(group["slots"]) == set(ordered), f"内嵌槽位必须逐图覆盖已选图片：{label}")
+        elif embedded and "slots" in group:
+            group_slots = group["slots"]
+            require(isinstance(group_slots, dict) and set(group_slots) == set(ordered),
+                    f"内嵌槽位必须逐图覆盖已选图片：{label}")
         for rank, relative in enumerate(ordered):
-            if slots is not None:
-                slot = slots[label][relative]
-            elif embedded_slots:
-                slot = group["slots"][relative]
+            if group_slots is not None:
+                slot = group_slots[relative]
             elif numbering == "source-minus-one":
                 n = files[relative].get("source_number")
                 require(type(n) is int and n >= 1, f"缺少原编号：{relative}")

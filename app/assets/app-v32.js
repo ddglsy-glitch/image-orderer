@@ -10,9 +10,27 @@ let saveTimer,noticeTimer,saveQueue=Promise.resolve(),dragId=null;
 const DRAFT_REVISION_CONFLICT='页面数据已过期，请重新载入任务';
 function notice(text,error=false){$('notice').textContent=text;$('notice').className='notice'+(error?' error':'');$('notice').hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$('notice').hidden=true,error?12000:4500);}
 function busy(value,text='正在处理…'){ $('busy').hidden=!value;$('busy-text').textContent=text; }
-async function api(path,data){const response=await fetch(path,{method:data===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:data===undefined?undefined:JSON.stringify(data),credentials:'same-origin'});const value=await response.json();if(!response.ok)throw Error(value.error||`请求失败 ${response.status}`);M.registerColorKeys(value?.color_keys??value?.session?.color_keys);return value;}
+async function apiJson(path, body, signal) {
+  const response = await fetch(path, {
+    method:body === undefined ? 'GET' : 'POST',
+    headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},
+    body, credentials:'same-origin', signal,
+  });
+  const value = await response.json();
+  if (!response.ok) throw Error(value.error || `请求失败 ${response.status}`);
+  M.registerColorKeys(value?.color_keys ?? value?.session?.color_keys);
+  return value;
+}
+async function api(path, data, signal) {
+  return apiJson(path, data === undefined ? undefined : JSON.stringify(data), signal);
+}
 function titleOf(f){return f.source_path.split(/[\\/]/).pop();}
 function outputVersion(job) { return job.zip_output?.split(/[\\/]/).pop(); }
+function zipDownloadUrl(job, index) {
+  const target = `/api/download/${encodeURIComponent(job.task_id)}/${index}`;
+  const version = outputVersion(job);
+  return version ? target + '?version=' + encodeURIComponent(version) : target;
+}
 function paint(color){let h=0;for(const c of color||'')h=(31*h+c.codePointAt(0))>>>0;return `hsl(${h%360} 43% 38%)`;}
 function productColors(){return Object.keys(S.catalog.products[S.session?.product]?.colors||{});}
 function distinctColorLabels(labels){
@@ -151,6 +169,8 @@ function applyRetryStatus(session, latest) {
 }
 function presentRetryStatus(session, latest) {
   session.retry_job = latest.retry_job;
+  session.undo_job = latest.undo_job ?? null;
+  if (Object.hasOwn(latest, 'pending_job')) session.pending_job = latest.pending_job;
   session.retry_status_unavailable = false;
   renderResult();
 }
@@ -261,7 +281,19 @@ function showCatalog(catalog) {
   S.catalog = catalog;
   $('products').innerHTML = Object.keys(catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');
 }
-async function syncCatalog(state){showCatalog(await catalogForVersion(state.catalog_version));}
+async function syncCatalog(state, refreshLatest = false) {
+  if (refreshLatest) {
+    const latest = await api('/api/catalog').catch(error => {
+      if (!state.catalog_version) throw error;
+      return null;
+    });
+    if (latest) {
+      S.latestCatalog = latest;
+      if (!state.catalog_version) return showCatalog(latest);
+    }
+  }
+  showCatalog(await catalogForVersion(state.catalog_version));
+}
 function setSession(state){
   if (S.session?.session_id !== state.session_id) {
     S.job = null;
@@ -286,7 +318,7 @@ async function installSession(state){
   if (job?.session_id !== state.session_id) job = null;
   const staleLayout = draftPredatesBatch(state, job);
   if (staleLayout) state.batch_sync_pending = true;
-  await syncCatalog(state);
+  await syncCatalog(state, true);
   setSession(state);
   S.job = job;
   renderResult();
@@ -396,7 +428,7 @@ function renderResult(){
  if(job.naming_undo_status==='undone')text+=' 本批命名已撤销，成品保留。';
  if(job.warning)text+=' '+job.warning;
  const jobScope=job.scope||{mode:'all',colors:[]};text+=jobScope.mode==='all'?' 本批处理全部颜色。':' 本批颜色：'+jobScope.colors.join('、')+'。';
- el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="/api/download/${job.task_id}/${i}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${['organized','packaged','images-ready','package-failed'].includes(job.status)&&job.naming_undo_status!=='undone'?'<button data-job-action="undo">撤销本批命名</button>':''}${job.status==='package-failed'&&!job.images_dir?'<button data-job-action="retry">只重试输出</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
+ el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${['organized','packaged','images-ready','package-failed'].includes(job.status)&&job.naming_undo_status!=='undone'?'<button data-job-action="undo">撤销本批命名</button>':''}${job.status==='package-failed'&&!job.images_dir?'<button data-job-action="retry">只重试输出</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
 }
 
 async function preview(action, advanced = false) {
@@ -470,7 +502,31 @@ async function execute(){
   const previewId=S.preview.preview_id;
   return submitBatch(() => api('/api/run',{preview_id:previewId}), () => $('preview-dialog').close());
 }
-async function downloadOrder(confirmed){await flush();const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({session_id:S.session.session_id,kind:confirmed?'confirmed':'draft',preview_id:confirmed?S.preview?.preview_id:undefined})});if(!response.ok){const value=await response.json();throw Error(value.error||'导出失败');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=S.session.root.split(/[\\/]/).pop()+(confirmed?'-确认清单.json':'-草稿.json');document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出，包含完整原图路径和任务 ID。');}
+async function saveOrderDownload(response, fallbackName) {
+  if (!response.ok) {
+    const value = await response.json();
+    throw Error(value.error || '导出失败');
+  }
+  const filename = /filename\*=UTF-8''([^;]+)/i.exec(response.headers.get('Content-Disposition') || '');
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename ? decodeURIComponent(filename[1]) : fallbackName;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+async function downloadOrder(confirmed) {
+  await flush();
+  const response = await fetch('/api/export', {
+    method:'POST', headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},
+    body:JSON.stringify({session_id:S.session.session_id, kind:confirmed ? 'confirmed' : 'draft',
+                         preview_id:confirmed ? S.preview?.preview_id : undefined}),
+  });
+  await saveOrderDownload(response, confirmed ? '图序-确认清单.json' : '图序-草稿.json');
+  notice('已导出，包含完整原图路径和任务 ID。');
+}
 function library(){const text=$('color-search').value.trim().toLowerCase(),names=[...new Set([...S.catalog.basic_colors.map(r=>r[0]),...S.catalog.all_colors])];$('color-library').innerHTML=names.filter(c=>c.toLowerCase().includes(text)||(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'').includes(text)).slice(0,150).map(c=>`<button data-color="${esc(c)}">${esc(c)} <small>${esc(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'')}</small></button>`).join('')||'<small>没有匹配项，可直接使用输入的新名称。</small>';}
 async function useColor(color){
   if(S.working)throw Error('请等待文件操作完成');
@@ -550,16 +606,23 @@ document.addEventListener('drop',e=>{if(!e.target.closest('#colors'))clearColorD
 $('boards').onchange=e=>{if(e.target.dataset.check){if(e.target.checked)S.checked.add(e.target.dataset.check);else S.checked.delete(e.target.dataset.check);render();}};$('boards').onclick=guarded(e=>{if(e.target.closest('input'))return;const zoom=e.target.closest('[data-zoom]');if(zoom){const f=S.files.find(f=>f.id===zoom.dataset.zoom);$('zoom-name').textContent=titleOf(f);$('zoom-image').src=`/api/image/${S.session.session_id}/${f.id}?v=${encodeURIComponent(f.sha256||f.id)}`;$('zoom-dialog').showModal();return;}const card=e.target.closest('[data-file]');if(card&&S.mode==='click')change(()=>M.toggle(S.files,card.dataset.file,S.active,S.scope));});
 $('batch-slot').innerHTML=Array.from({length:9},(_,i)=>`<option value="${i+1}">${M.slot(i+1)}</option>`).join('');$('check-all').onchange=e=>{S.checked=e.target.checked?new Set(S.files.filter(f=>M.allows(S.scope,f.color)).map(f=>f.id)):new Set();render();};$('uncheck').onclick=()=>{S.checked.clear();render();};$('apply-batch').onclick=guarded(()=>change(()=>M.batch(S.files,[...S.checked],Number($('batch-slot').value),$('batch-color').value==='active'?S.active:null,S.scope)));
 $('organize-only').onclick=guarded(()=>preview('organize'));$('organize-package').onclick=guarded(()=>preview('package'));$('replace-preview').onclick=guarded(()=>preview('organize',true));$('execute').onclick=guarded(execute);$('export-draft').onclick=guarded(()=>downloadOrder(false));$('export-confirmed').onclick=guarded(()=>downloadOrder(true));
-$('import-button').onclick=()=>{if(!S.session)return notice('请先选择原图片目录',true);$('import-file').click();};
-$('import-file').onchange=guarded(async e=>{
+$('import-button').onclick=()=>$('import-file').click();
+$('import-file').onchange=guarded(async (e, rawOrder = null, session = S.session)=>{
   const file = e.target.files[0];
   if (!file) return;
   busy(true,'正在恢复清单并核对图片…');
   try {
+    if (!session) throw Error('请先选择原图片目录');
     await scopeQueue.catch(()=>{});
+    if (S.session !== session) throw Error(DRAFT_REVISION_CONFLICT);
     await flush();
-    const order = JSON.parse(await file.text());
-    const state = await api('/api/import',{session_id:S.session.session_id,order});
+    if (S.session !== session) throw Error(DRAFT_REVISION_CONFLICT);
+    const context = JSON.stringify({session_id: session.session_id, revision: session.revision});
+    const order = rawOrder ?? (await file.text()).trim();
+    if (rawOrder === null) JSON.parse(order);
+    if (S.session !== session) throw Error(DRAFT_REVISION_CONFLICT);
+    // Keep all digits of the file IDs when forwarding the validated JSON.
+    const state = await apiJson('/api/import', context.slice(0,-1) + ',"order":' + order + '}');
     await installSession(state);
     notice('已恢复，原位置和空格均已保留。');
   } finally { e.target.value=''; busy(false); }
@@ -576,7 +639,8 @@ $('result').onclick=guarded(async e=>{
   }
   const opensOutput = action === 'open' || action === 'images';
   if (S.working && !(opensOutput && session.batch_sync_pending && !batchRunning(job))) return;
-  const jobId = action === 'retry-output' ? S.session.retry_job : job.task_id;
+  const undoNaming = action === 'undo-naming';
+  const jobId = action === 'retry-output' ? session.retry_job : undoNaming ? session.undo_job : job.task_id;
   if (!jobId) return;
   if (opensOutput) {
     await api('/api/open-output',{job_id:jobId,...(action === 'images' ? {which:'images'} : {version:outputVersion(job)})});
@@ -589,17 +653,23 @@ $('result').onclick=guarded(async e=>{
       if (S.session.retry_job !== jobId) throw Error('本批原图片、位置或映射已变化，请重新预览。');
       return api('/api/retry',{job_id:jobId});
     });
-  } else if (action === 'undo') {
-    busy(true,'正在恢复本批文件名…');
+  } else if (action === 'undo' || undoNaming) {
+    busy(true,'正在恢复文件名…');
     try {
       await scopeQueue.catch(()=>{});
       await flush();
+      if (S.session !== session) return;
+      if (undoNaming && (session.undo_job !== jobId || session.pending_job || session.retry_status_unavailable)) {
+        throw Error('可撤销的命名批次已变化，请刷新草稿。');
+      }
       const state = await api('/api/undo',{job_id:jobId});
       setSession(state);
-      const [task, latest] = await Promise.all([api('/api/task/'+jobId),api('/api/session/'+state.session_id)]);
+      const shownJob = undoNaming ? job.task_id : jobId;
+      const [task, latest] = await Promise.all([api('/api/task/'+shownJob),api('/api/session/'+state.session_id)]);
       if (S.session !== state) return;
       S.job = task;
       applyRetryStatus(state, latest);
+      if (undoNaming) notice('已撤销上一次命名。');
       await recent();
     } finally { busy(false); }
   }

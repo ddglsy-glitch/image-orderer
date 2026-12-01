@@ -10,9 +10,10 @@ from catalog_data import color_spelling
 from image_validation import require_image
 import image_zip
 from image_zip import require, sha256, color_key
+from output_mapping import RETAINED_OUTPUT_VERSIONS
 from rename_files import durable_json, valid_name
 from session_v3 import archive_directory, path_key, now, slot
-from pipeline_v3 import in_scope
+from pipeline_v3 import exact_sibling_rename, in_scope
 import scope_v32 as scopes
 
 
@@ -36,7 +37,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(all(approved_state[key] == state[key] for key in ('session_id', 'root', 'revision')),
                     '导出之后任务已有变化，请重新确认')
             draft_before, state = state, approved_state
-        sessions.require_recovered_sources(sessions.allowed(state))
+        original_scope = sessions.allowed(state)
+        sessions.require_recovered_sources(original_scope)
         sessions.verify(state)
         scope = scopes.normalize(scope if scope is not None else state['scope'],state,nonempty=True)
         rows = [r for r in state['files'] if scopes.includes(scope,r['color'])]
@@ -48,12 +50,13 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(chosen,'请先选择输出目录')
             output = Path(chosen).resolve()
             require(output.is_dir(),'输出目录不存在，请重新选择')
-            require(not any(output.is_relative_to(p.resolve()) for p in sessions.allowed(state)),'输出目录必须位于原图和备用目录之外')
+            require(not any(output.is_relative_to(p.resolve()) for p in original_scope),'输出目录必须位于原图和备用目录之外')
         require(len({tuple(f['file_id']) for f in state['files']})==len(state['files']),'多张图片指向同一文件，无法安全整理')
         job_id = 'v3-' + uuid.uuid4().hex[:24]
         archive = archive_directory(root) / job_id
-        allowed = [str(p) for p in sessions.allowed(state)] + [str(archive)]
+        allowed = [str(p) for p in original_scope] + [str(archive)]
         desired = {}
+        shared_rename_targets = {}
         selected = [r for r in rows if r['position'] is not None]
         if operation=='organize':
             for row in rows:
@@ -81,7 +84,11 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
                 seen.add(uid);valid_name(name)
                 current = Path(by_id[uid]['source_path'])
                 require(Path(name).suffix==current.suffix,'高级替换必须保留扩展名')
-                desired[uid] = str(current.with_name(name))
+                destination = current.with_name(name)
+                desired[uid] = str(destination)
+                if str(current) != str(destination) and exact_sibling_rename(current, destination, original_scope):
+                    shared_rename_targets[uid] = str(destination)
+                    allowed.append(str(destination))
         entries,summary,destinations = [],[],set()
         moving = {path_key(r['source_path']) for r in rows if r['id'] in desired}
         for row in rows:
@@ -101,8 +108,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         asin_by_color = {}
         if action!='organize':
             require(state['product'],'请输入款号或 seller SKU 后再输出')
-            if hasattr(sessions, 'check_product'):
-                sessions.check_product(state)
+            pipeline.product_provenance.check_product(state)
             for row in selected:
                 require_image(row['source_path'])
             colors=list(dict.fromkeys(r['color'] for r in selected))
@@ -144,6 +150,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
               'untouched_colors':list(dict.fromkeys(r['color'] for r in state['files'] if not scopes.includes(scope,r['color'])))}
         if draft_before is not None:
             plan['draft_before'] = draft_before
+        if shared_rename_targets:
+            plan['shared_rename_targets'] = shared_rename_targets
         if output:
             delivery=output/(state['product']+'_'+job_id);valid_name(delivery.name)
             require(not delivery.exists(),'本批输出目录已存在，请重新预览')
@@ -151,6 +159,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             if mapping_sheet is not None:
                 plan['mapping_sheet'] = mapping_sheet
             if hasattr(pipeline, 'output_preview_revision'):
+                if pipeline.version in RETAINED_OUTPUT_VERSIONS:
+                    pipeline.validate_previous_mapping(plan, before)
                 plan['output_preview_revision'] = pipeline.output_preview_revision
         durable_json(pipeline.previews/(plan['preview_id']+'.json'),plan)
         return plan

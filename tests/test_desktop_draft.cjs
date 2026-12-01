@@ -21,6 +21,32 @@ const core = [
 ].join('\n');
 const desktop = asset('addons-v34.js');
 
+test('retained ordinary and slot results link to the ZIP version displayed by each window', () => {
+  const slot = asset('addons-v33.js');
+  const start = slot.indexOf('renderResult=function()');
+  const slotResult = slot.slice(start, slot.indexOf('function invalidatePrep', start));
+  for (const operation of ['organize', 'export-only']) {
+    const h = fixture(async () => assert.fail('rendering a download should not make a request'));
+    vm.runInContext(section('function renderResult()', 'async function preview('), h.context);
+    if (operation === 'export-only') vm.runInContext(slotResult, h.context);
+    const displayed = {session_id:'draft', task_id:'old-job', status:'packaged',
+      operation, image_count:1, colors:['Red'], slots:['MAIN'],
+      zip_files:['C:/synthetic/old-name.zip']};
+    const render = version => {
+      h.S.job = {...displayed, zip_output:version};
+      h.context.renderResult();
+      const markup = h.$('result').innerHTML;
+      assert.match(markup, /old-name\.zip · 下载/);
+      return markup.match(/href="([^"]+)"/)[1];
+    };
+    const old = render('C:/synthetic/ZIP-0123456789ab');
+    assert.equal(old, '/api/download/old-job/0?version=ZIP-0123456789ab');
+    assert.equal(render('C:/synthetic/ZIP-abcdef012345'), '/api/download/old-job/0?version=ZIP-abcdef012345');
+    assert.equal(render('C:\\synthetic\\ZIP-恢复 &保留#1'), '/api/download/old-job/0?version=' + encodeURIComponent('ZIP-恢复 &保留#1'));
+    assert.equal(render(undefined), '/api/download/old-job/0');
+  }
+});
+
 function fixture(api) {
   const elements = new Map();
   const $ = id => {
@@ -72,7 +98,7 @@ function fixture(api) {
     static revokeObjectURL() {}
   }
   const context = vm.createContext({
-    $, api, Blob, esc: value => String(value ?? ''),
+    $, api, AbortController, Blob, esc: value => String(value ?? ''),
     M: {
       clone: rows => rows.map(row => ({...row})), allows: () => true,
       slot: n => n === 1 ? 'MAIN' : 'PT0' + (n - 1),
@@ -700,6 +726,45 @@ test('the recent draft list keeps healthy drafts and shows only the unreadable c
   assert.doesNotMatch(h.$('recent').innerHTML, /broken-private/);
 });
 
+test('reopening a draft reads the CLI latest report and keeps the pinned report for editing', async () => {
+  const pinned = {version:'original-report', products:{OLD:{}}};
+  const latest = {version:'cli-report', products:{NEW:{}}};
+  const original = {...draft(), catalog_version:pinned.version};
+  const routes = [];
+  const h = fixture(async route => {
+    routes.push(route);
+    if (route === '/api/session/draft') return original;
+    if (route === '/api/catalog') return latest;
+    if (route === '/api/catalog?version=original-report') return pinned;
+    assert.fail('Unexpected request ' + route);
+  });
+  vm.runInContext(section('async function catalogForVersion(', 'function setSession('), h.context);
+  h.S.latestCatalog = pinned;
+  h.context.setSession(original);
+  await h.clickRecent('draft');
+  assert.deepEqual(routes, ['/api/session/draft','/api/catalog','/api/catalog?version=original-report']);
+  assert.equal(h.S.latestCatalog.version, latest.version);
+  assert.equal(h.S.session.catalog_version, pinned.version);
+  assert.equal(h.S.catalog.version, pinned.version);
+  assert.match(h.$('products').innerHTML, /OLD/);
+  assert.doesNotMatch(h.$('products').innerHTML, /NEW/);
+});
+
+test('a failure to refresh the default report leaves the pinned draft usable', async () => {
+  const pinned = {version:'original-report', products:{OLD:{}}};
+  const original = {...draft(), catalog_version:pinned.version};
+  const h = fixture(async route => {
+    if (route === '/api/session/draft') return original;
+    assert.equal(route, '/api/catalog');
+    throw Error('synthetic report check failure');
+  });
+  vm.runInContext(section('async function catalogForVersion(', 'function setSession('), h.context);
+  h.S.latestCatalog = pinned;
+  await h.clickRecent('draft');
+  assert.equal(h.S.catalog, pinned);
+  assert.equal(h.S.session.catalog_version, pinned.version);
+});
+
 test('a ZIP link starts a native attachment and reports errors inside the original draft', async () => {
   const h = fixture(async route => {
     assert.equal(route, '/api/download-status/11111111111141118111111111111111');
@@ -715,10 +780,10 @@ test('a ZIP link starts a native attachment and reports errors inside the origin
   h.S.job = {session_id:'draft', task_id:'job', status:'packaged',
     zip_output:'C:/synthetic/version', zip_files:['C:/synthetic/version/ME42_ASIN_01.zip']};
   h.context.renderResult();
-  assert.match(h.$('result').innerHTML, /data-zip-download download href=/);
+  const href = h.$('result').innerHTML.match(/data-zip-download download href="([^"]+)"/)[1];
   let prevented = false;
   h.$('result').handlers.get('click')({
-    target: {closest: () => ({href: 'http://127.0.0.1/api/download/job/0?version=version'})},
+    target: {closest: () => ({href: new URL(href, 'http://127.0.0.1').href})},
     preventDefault() { prevented = true; },
   });
   assert.equal(prevented, true);
@@ -747,6 +812,101 @@ test('a server download-started status leaves the native tracking request in pla
   assert.deepEqual(messages, ['glassbox-zip-requested']);
 });
 
+test('a ZIP status error reports unavailable status without marking the download failed', async () => {
+  const messages = [];
+  const h = fixture(async route => {
+    assert.match(route, /^\/api\/download-status\//);
+    throw Error('synthetic status connection error');
+  });
+  h.context.window.chrome = {webview:{postMessage(message) { messages.push(message); }}};
+  await assert.rejects(h.context.downloadZip({href:'http://127.0.0.1/api/download/demo/0'}), {
+    message: /暂时无法确认 ZIP 下载状态，下载可能仍在进行。synthetic status connection error/,
+  });
+  assert.deepEqual(messages.map(message => message.kind), ['glassbox-zip-requested', 'glassbox-zip-status-unavailable']);
+  assert.equal(messages[0].request_id, messages[1].request_id);
+  assert.equal(h.downloads.length, 1);
+  assert.ok(h.timers.find(timer => timer.delay === 180000).canceled);
+});
+
+test('the ZIP deadline aborts a stalled status request without marking the download failed', async () => {
+  const messages = [];
+  let pollSignal;
+  const h = fixture((route, body, signal) => {
+    assert.match(route, /^\/api\/download-status\//);
+    assert.equal(body, undefined);
+    pollSignal = signal;
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), {once:true}));
+  });
+  h.context.window.chrome = {webview:{postMessage(message) { messages.push(message.kind); }}};
+  const pending = h.context.downloadZip({href:'http://127.0.0.1/api/download/demo/0'});
+  assert.ok(pollSignal);
+  assert.equal(pollSignal.aborted, false);
+  h.timers.find(timer => timer.delay === 180000).run();
+  await assert.rejects(pending, /暂时无法确认 ZIP 下载状态，下载可能仍在进行。等待 ZIP 校验超时/);
+  assert.equal(pollSignal.aborted, true);
+  assert.equal(h.downloads.length, 1);
+  assert.deepEqual(messages, ['glassbox-zip-requested', 'glassbox-zip-status-unavailable']);
+});
+
+test('a native click that throws reports that the ZIP download could not be started', async () => {
+  const messages = [];
+  const h = fixture(async route => assert.fail('Unexpected polling after a launch error: ' + route));
+  h.context.document.createElement = () => ({
+    click() { throw Error('synthetic native click error'); },
+    remove() {},
+  });
+  h.context.window.chrome = {webview:{postMessage(message) { messages.push(message.kind); }}};
+  h.$('result').handlers.get('click')({
+    target:{closest:() => ({href:'http://127.0.0.1/api/download/demo/0'})},
+    preventDefault() {},
+  });
+  await tick();
+  assert.equal(h.notes.at(-1), '无法发起 ZIP 下载：synthetic native click error');
+  assert.deepEqual(messages, ['glassbox-zip-requested', 'glassbox-zip-failed']);
+});
+
+test('desktop export uses the server download filename rather than the full source folder name', async () => {
+  const h = fixture(async route => assert.fail('Unexpected request ' + route));
+  h.context.setSession({...draft(), root:'C:/synthetic/' + 'x'.repeat(252)});
+  h.context.BOOT = {token:'synthetic'};
+  const filename = '合成-草稿.json';
+  h.context.fetch = async route => {
+    assert.equal(route, '/api/export');
+    return {ok:true, headers:new Map([['Content-Disposition', "attachment; filename*=UTF-8''" +
+                                                     encodeURIComponent(filename)]]), blob:async () => new Blob(['{}'])};
+  };
+  vm.runInContext(section('async function saveOrderDownload(', 'function library('), h.context);
+  await h.context.downloadOrder(false);
+  assert.equal(h.downloads[0].download, filename);
+});
+
+test('supplementing the same draft revision keeps undo while a newer layout retires it', async () => {
+  for (const baseRevision of [1, 2]) {
+    const h = fixture(async route => {
+      assert.equal(route, '/api/recent?details=1');
+      return [];
+    });
+    h.context.setSession(draft());
+    h.S.files[0].position = 2;
+    h.S.history.push({files:[{...h.S.files[0], position:1}]});
+    const snapshot = draft('draft', baseRevision + 1);
+    snapshot.files[0].position = baseRevision === 1 ? 2 : 3;
+    snapshot.files.push({...snapshot.files[0], id:'added', position:null});
+    h.context.snapshot = snapshot;
+    h.context.dropPlan = {kind:'append', base_revision:baseRevision, added_count:1};
+    await vm.runInContext('installDropSession(dropPlan, snapshot)', h.context);
+    assert.equal(h.S.session.revision, baseRevision + 1);
+    assert.equal(h.S.files[0].position, baseRevision === 1 ? 2 : 3);
+    if (baseRevision === 1) {
+      assert.equal(h.S.history.length, 1);
+      assert.equal(h.S.history[0].files[0].position, 1);
+      assert.equal(h.S.history[0].files[1].id, 'added');
+    } else {
+      assert.equal(h.S.history.length, 0);
+    }
+  }
+});
+
 for (const eligible of [true, false]) {
   test('appending pictures uses current batch eligibility with server retry ' + (eligible ? 'allowed' : 'denied'), async () => {
     const requests = [];
@@ -763,7 +923,7 @@ for (const eligible of [true, false]) {
     const augmented = draft('draft', 2);
     augmented.files.push({...augmented.files[0], id: 'two', position:null, source_path:'C:/synthetic/Red-2.png'});
     h.context.augmented = augmented;
-    await vm.runInContext("installDropSession({kind:'append'}, augmented)", h.context);
+    await vm.runInContext("installDropSession({kind:'append', base_revision:1, added_count:1}, augmented)", h.context);
     assert.equal(h.S.files.length, 2);
     assert.equal(h.S.session.retry_status_unavailable, true);
     assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="retry"/);
@@ -780,3 +940,41 @@ for (const eligible of [true, false]) {
     }
   });
 }
+
+test('the latest ZIP stays visible when the result panel undoes earlier naming', async () => {
+  const zipJob = {task_id:'latest', session_id:'draft', status:'packaged', operation:'export-only',
+    slots:['MAIN'], colors:['Red'], zip_files:['C:/synthetic/delivery/package.zip']};
+  const requests = [];
+  const h = fixture(async (route, body) => {
+    requests.push({route, body});
+    if (route === '/api/undo') return draft('draft', 2);
+    if (route === '/api/task/latest') return zipJob;
+    if (route === '/api/session/draft') return {...draft('draft', 2), retry_job:null, undo_job:null};
+    if (route === '/api/recent?details=1') return [];
+    assert.fail('Unexpected request ' + route);
+  });
+  h.context.setSession({...draft(), undo_job:'named'});
+  h.S.job = zipJob;
+  h.context.renderResult();
+  assert.match(h.$('result').innerHTML, /data-job-action="undo-naming"/);
+  assert.match(h.$('result').innerHTML, /\/api\/download\/latest\/0/);
+  await h.$('result').onclick({target:{closest:() => ({dataset:{jobAction:'undo-naming'}})}});
+  assert.equal(requests[0].route, '/api/undo');
+  assert.equal(requests[0].body.job_id, 'named');
+  assert.equal(h.S.job.task_id, 'latest');
+  assert.match(h.$('result').innerHTML, /\/api\/download\/latest\/0/);
+  assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo-naming"/);
+});
+
+test('reviewed ZIP failure keeps the same batch naming undo beside the packaging action', () => {
+  const h = fixture(async route => assert.fail('Unexpected request ' + route));
+  h.context.setSession({...draft(), undo_job:'named'});
+  h.S.job = {task_id:'named', session_id:'draft', status:'review-pack-failed', images_dir:'C:/synthetic/images'};
+  h.context.renderResult();
+  assert.match(h.$('result').innerHTML, /data-job-action="pack"/);
+  assert.match(h.$('result').innerHTML, /data-job-action="undo"/);
+  assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo-naming"/);
+  h.S.session.pending_job = 'recovering';
+  h.context.renderResult();
+  assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo"/);
+});

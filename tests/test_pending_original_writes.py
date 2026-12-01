@@ -163,6 +163,33 @@ class PendingOriginalWriteTests(unittest.TestCase):
         self.assertEqual(Path(current['files'][0]['source_path']).name, 'Red 20-ok.png')
         self.assertTrue((self.root / 'Red 20-ok.png').is_file())
 
+    def test_old_draft_rebinds_shared_rename_before_rechecking_legacy_jpeg(self):
+        root = self.home / 'Shared JPEGs'
+        root.mkdir()
+        photo = root / 'Red 79.jpg'
+        Image.new('RGB', (5, 4), 'red').save(photo)
+        original = photo.read_bytes()
+        old = self.sessions.open_root(root)
+        row, = old['files']
+        row.update(supported=False, preview_error=LEGACY_ERROR, position=3)
+        durable_json(self.sessions.file(old['session_id']), old)
+
+        other = self.sessions.open_root(root)
+        approved = self.pipeline.prepare(other['session_id'], 'organize')
+        result = self.pipeline.start(approved['preview_id'], background=False)
+        self.assertEqual(result['status'], 'organized', result.get('error'))
+        self.assertFalse(photo.exists())
+
+        reopened = Sessions(self.sessions.workspace).load(old['session_id'])
+        recovered, = reopened['files']
+        self.assertEqual(recovered['id'], row['id'])
+        self.assertEqual(recovered['position'], 3)
+        self.assertTrue(recovered['supported'])
+        self.assertIsNone(recovered['preview_error'])
+        self.assertEqual(Path(recovered['source_path']), root / 'Red-1.jpg')
+        self.assertEqual((root / 'Red-1.jpg').read_bytes(), original)
+        self.assertEqual(load_json(self.sessions.file(old['session_id']))['files'], reopened['files'])
+
     def test_legacy_image_recheck_waits_until_an_interrupted_original_is_restored(self):
         kept = self.root / 'Blue-1.png'
         Image.new('RGB', (5, 4), 'blue').save(kept)

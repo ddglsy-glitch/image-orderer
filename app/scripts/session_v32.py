@@ -39,15 +39,6 @@ class Sessions(BaseSessions):
     def version_for_update(self, state, payload):
         return payload.get('catalog_version', state['catalog_version'])
 
-    def update_product(self, state, payload, version):
-        product = payload.get('product', state['product'])
-        if product and product != state['product']:
-            product = catalog_data.resolve_product(self.catalog(version), product)
-        elif product and version != state['catalog_version']:
-            old = self.catalog(state['catalog_version']) if state['catalog_version'] else {}
-            product = catalog_data.product_for_catalog_switch(old, self.catalog(version), product)
-        return product
-
     def persist(self, state):
         path = self.file(state['session_id'])
         old = load_json(path) if path.exists() else None
@@ -120,7 +111,7 @@ class Sessions(BaseSessions):
         value['untouched_files'] = [r['id'] for r in state['files'] if not scope_rules.includes(scope,r['color'])]
         return value
 
-    def import_order(self, session_id, data, *, preserve_scope=False, save=True):
+    def import_order(self, session_id, data, *, preserve_scope=False, save=True, expected_revision=None):
         version = data.get('format_version')
         require(version in {1,2,3,4},'不支持的清单格式')
         scope = scope_rules.normalize(data.get('scope'))
@@ -137,5 +128,7 @@ class Sessions(BaseSessions):
                 with self.lock, self.lock_session(session_id):
                     if not self.file(source_id).is_file():
                         retain_unselected_layout(adapted, self.load(session_id), scope)
-                    return super().import_order(session_id,adapted,preserve_scope=preserve_scope,save=save)
-        return super().import_order(session_id,adapted,preserve_scope=preserve_scope,save=save)
+                    return super().import_order(session_id, adapted, preserve_scope=preserve_scope,
+                                                save=save, expected_revision=expected_revision)
+        return super().import_order(session_id, adapted, preserve_scope=preserve_scope,
+                                    save=save, expected_revision=expected_revision)

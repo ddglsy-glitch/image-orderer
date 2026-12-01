@@ -1,17 +1,20 @@
 """Selected-file sessions have their own namespace and explicit membership."""
+from collections import OrderedDict
 from itertools import chain
 from pathlib import Path
 import re
 
 from catalog_data import color_spelling
-from draft_moves import rebind_shared_paths
-from image_zip import load_json, require
+from draft_moves import rebind_shared_paths, shared_archive_files
+from image_zip import InputError, load_json, require
 from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
+from root_journal import require_no_registered_drops
 from session_v3 import DraftUnavailable, now, path_key, read_draft_record
 from session_v33 import Sessions as PreviousSessions
-from task_journal import planned_session, rename_roots_overlap
+from task_journal import planned_session
 
 VERSION = '3.4.9'
+IMAGE_DRAFT_CACHE_SIZE = 4
 
 
 def _groups(labels):
@@ -44,9 +47,18 @@ def _set_preferences(data, names):
         data['scope'] = {**scope, 'colors': [_label(c, names) for c in scope['colors']]}
 
 
+def _draft_stamp(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 class Sessions(PreviousSessions):
     version = VERSION
     selected_file_orders = True
+
+    def __init__(self, workspace):
+        super().__init__(workspace)
+        self._image_drafts = OrderedDict()
 
     def file(self, session_id):
         if isinstance(session_id, str) and re.fullmatch(r'sel-[0-9a-f]{32}', session_id):
@@ -70,7 +82,7 @@ class Sessions(PreviousSessions):
 
     def _merge_origin(self, root):
         if Path(root).resolve().parent == self.workspace / 'drop-imports-v34':
-            return [], []
+            return [], [], None
         return super()._merge_origin(root)
 
     def verify_recorded_files(self, state):
@@ -85,34 +97,50 @@ class Sessions(PreviousSessions):
             return
         super().verify(state)
 
+    def allowed(self, state):
+        allowed = super().allowed(state)
+        return allowed + shared_archive_files(self, state, allowed)
+
+    def open_root(self, root, **options):
+        root = Path(root).resolve()
+        with self.lock, self.lock_root(root):
+            from drops_v34 import recover_pending_for_roots
+            # A new imported-copy draft is the operation committing the
+            # registered supplement. An unrelated fresh draft must wait.
+            completing_import = options.get('initial_rows') is not None and bool(options.get('receipt'))
+            if not completing_import:
+                recover_pending_for_roots(self, [root], orphans_only=True)
+            require_no_registered_drops(self.workspace, [root], allow_own=completing_import)
+            return super().open_root(root, **options)
+
     def require_recovered_sources(self, roots, *, excluding=None):
-        from drops_v34 import recover_pending
+        from drops_v34 import recover_pending_for_roots
         roots = {Path(root).resolve() for root in roots}
-        super().require_recovered_sources(roots, excluding=excluding)
-        for path in self.session_paths():
-            if not path.with_name('drop-pending.json').exists():
-                continue
-            saved = read_draft_record(path)
-            root = Path(saved['root']).resolve()
-            if rename_roots_overlap(roots, [root]):
-                with self.lock_root(root):
-                    recover_pending(self, read_draft_record(path))
+        super().require_recovered_sources(roots, excluding=excluding, allow_own_drops=True)
+        recover_pending_for_roots(self, roots)
+        require_no_registered_drops(self.workspace, roots)
 
     def load(self, session_id, *, reconcile_paths=True):
         with self.lock:
-            state = super().load(session_id)
+            state = self._read_saved_draft(session_id)
             with self.lock_root(state['root'], required=False) as owned:
                 if not owned:
                     return state  # Status readers can still read during a file transaction.
-                state = super().load(session_id)
+                state = self._read_saved_draft(session_id)
                 from drops_v34 import recover_pending
                 drop_warning = recover_pending(self, state, reopen_draft=True)
+                if not drop_warning and reconcile_paths:
+                    try:
+                        require_no_registered_drops(self.workspace, [Path(state['root'])])
+                    except InputError as exc:
+                        drop_warning = str(exc)
                 if drop_warning:
                     state['drop_recovery_warning'] = drop_warning
                     return state
                 if reconcile_paths and rebind_shared_paths(self, state):
                     state['revision'] += 1
                     super().persist(state)
+                self._repair_legacy_previews(state)
                 names = self._mixed_color_names(state)
                 if names and self._can_normalize(session_id):
                     changed_layout = any(_label(row['color'], names) != row['color'] for row in state['files'])
@@ -123,8 +151,27 @@ class Sessions(PreviousSessions):
                     super().persist(state)
                 return state
 
-    def load_for_image(self, session_id):
-        return self.load(session_id, reconcile_paths=False)
+    def image_source(self, session_id, image_id):
+        path = self.file(session_id)
+        with self.lock:
+            key = _draft_stamp(path)
+            cached = self._image_drafts.pop(session_id, None)
+            cacheable = True
+            if cached is None or cached[0] != key:
+                state = self._read_saved_draft(session_id)
+                rows = {row['id']: row for row in state['files']}
+                state = {'session_id': session_id, 'root': state['root'], 'archive_roots': state.get('archive_roots', [])}
+                cached = key, state, rows
+                # An independent CLI can replace the record while it is read.
+                cacheable = _draft_stamp(path) == key
+            _, state, rows = cached
+            if cacheable:
+                self._image_drafts[session_id] = cached
+                if len(self._image_drafts) > IMAGE_DRAFT_CACHE_SIZE:
+                    self._image_drafts.popitem(last=False)
+            row = rows.get(image_id)
+            require(row is not None, '图片不属于该任务')
+            return row, self.allowed({**state, 'files': [row]})
 
     def has_unfinished_batch(self, session_id, *, undo_only=False):
         # Keep an unfinished batch's recorded layout usable for recovery.
@@ -236,14 +283,22 @@ class Sessions(PreviousSessions):
             value.update(format_version=6, input_mode='selected-files')
         return value
 
-    def import_order(self, session_id, data, *, preserve_scope=False, save=True):
+    def import_order(self, session_id, data, *, preserve_scope=False, save=True, expected_revision=None):
         if data.get('format_version') == 6:
             sid = data.get('task_id')
             require(isinstance(sid, str) and sid.startswith('sel-') and self.file(sid).is_file()
                     and data.get('input_mode') == 'selected-files', '需要本机已登记的选图任务')
-            selected = self.load(sid)
-            require(selected.get('input_mode') == 'selected-files' and
-                    path_key(selected['root']) == path_key(self.load(session_id)['root']), '选图任务或目录不匹配')
             data = dict(data, format_version=4 if data.get('scope', {}).get('mode') == 'colors' else 3)
-            return super().import_order(sid, data, preserve_scope=preserve_scope, save=save)
-        return super().import_order(session_id, data, preserve_scope=preserve_scope, save=save)
+            with self.lock, self.lock_session(session_id):
+                current = self.load(session_id)
+                selected = current if sid == session_id else read_draft_record(self.file(sid))
+                require(selected.get('input_mode') == 'selected-files' and
+                        path_key(selected['root']) == path_key(current['root']), '选图任务或目录不匹配')
+                if expected_revision is not None and sid != session_id:
+                    self.check_restore_revision(current, expected_revision)
+                    expected_revision = data.get('revision')
+                    self.check_restore_revision(self.load(sid), expected_revision, redirected=True)
+                return super().import_order(sid, data, preserve_scope=preserve_scope, save=save,
+                                            expected_revision=expected_revision)
+        return super().import_order(session_id, data, preserve_scope=preserve_scope, save=save,
+                                    expected_revision=expected_revision)

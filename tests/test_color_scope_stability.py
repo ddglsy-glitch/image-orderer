@@ -17,6 +17,7 @@ SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).re
 sys.path.insert(0, str(SCRIPTS))
 
 from catalog_v31 import Reports
+from drops_v34 import Drops
 from image_zip import InputError, load_json, sha256
 from pipeline_v3 import transition
 from pipeline_v34 import Pipeline
@@ -52,13 +53,13 @@ class ColorScopeStabilityTests(unittest.TestCase):
             Image.new('RGB', (5, 4), (i, 100, 200)).save(self.root / filename)
         return self.sessions.open_root(self.root)
 
-    def command(self, command, *args):
+    def command(self, command, *args, expect=0):
         result = subprocess.run(
             [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
              command, '--workspace', str(self.workspace), *map(str, args)],
             capture_output=True, text=True, encoding='utf8', check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
     def change_scope(self, state, scope):
@@ -131,6 +132,159 @@ class ColorScopeStabilityTests(unittest.TestCase):
         with ZipFile(result['zip_files'][0]) as archive:
             self.assertEqual(archive.namelist(), ['B000000002.MAIN.png'])
             self.assertEqual(archive.read('B000000002.MAIN.png'), main.read_bytes())
+
+    def test_cli_open_recovers_verified_suffix_color_for_only_the_exact_photo(self):
+        state = self.draft(['Red', 'Blue'], ['Red-1.png'])
+        sid = state['session_id']
+        original = self.root / 'Red-1.png'
+        content = original.read_bytes()
+        self.sessions.update(sid, {'revision': state['revision'],
+                                   'layout': [{**state['files'][0], 'color': 'Blue'}]})
+        suffix = self.command('suffix-preview', '--root', self.root, '--suffix=-', '--session', sid)
+        self.assertEqual(self.command('suffix-run', '--preview-id', suffix['preview_id'])['status'], 'renamed')
+        renamed = self.root / 'Red-1-.png'
+        self.assertEqual(Path(suffix['rows'][0]['destination']), renamed)
+        self.sessions.file(sid).unlink()  # The completed suffix has its own evidence.
+
+        rebuilt = self.command('open', '--root', self.root)
+        row, = rebuilt['files']
+        self.assertEqual((row['color'], row['position']), ('Blue', 1))
+        job = self.command('slot-run', '--session', rebuilt['session_id'], '--output-root', self.output)
+        with ZipFile(job['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000002.MAIN.png'])
+            self.assertEqual(archive.read(archive.namelist()[0]), content)
+
+        unrelated = self.base / 'ME1 other'
+        unrelated.mkdir()
+        copyfile(renamed, unrelated / renamed.name)
+        self.assertEqual(self.command('open', '--root', unrelated)['files'][0]['color'], 'Red')
+        # The same path and bytes with a new file identity also lack the proven Blue history.
+        held = renamed.rename(renamed.with_suffix('.held'))
+        copyfile(held, renamed)
+        self.assertEqual(sha256(held), sha256(renamed))
+        self.assertEqual(self.command('open', '--root', self.root)['files'][0]['color'], 'Red')
+
+        # When the filename gives no color at all, an unrelated suffix hint is only a suggestion.
+        held.replace(renamed)
+        custom = self.command('suffix-preview', '--root', self.root, '--suffix=-custom',
+                              '--session', rebuilt['session_id'])
+        self.assertEqual(self.command('suffix-run', '--preview-id', custom['preview_id'])['status'], 'renamed')
+        renamed = Path(custom['rows'][0]['destination'])
+        (unrelated / 'Red-1-.png').unlink()
+        copyfile(renamed, unrelated / renamed.name)
+        unopened = self.command('open', '--root', unrelated)
+        row, = unopened['files']
+        self.assertEqual((row['color'], row['position'], row['color_candidates']), (None, None, ['Blue']))
+        self.assertEqual(unopened['color_hint_warnings'], [renamed.name])
+
+    def test_merge_and_drop_restore_suffix_color_only_from_the_exact_source(self):
+        state = self.draft(['Red', 'Blue'], ['Red-1.png'])
+        sid = state['session_id']
+        self.sessions.update(sid, {'revision': state['revision'],
+                                   'layout': [{**state['files'][0], 'color': 'Blue'}]})
+        suffix = self.command('suffix-preview', '--root', self.root, '--suffix=-custom', '--session', sid)
+        self.assertEqual(self.command('suffix-run', '--preview-id', suffix['preview_id'])['status'], 'renamed')
+        exact = Path(suffix['rows'][0]['destination'])
+        outside = self.base / 'ME1 other'
+        outside.mkdir()
+        foreign = outside / exact.name
+        copyfile(exact, foreign)
+        self.sessions.file(sid).unlink()  # Require the exact suffix record rather than the source draft.
+
+        merge = self.command('merge-preview', '--folder', self.root, '--folder', outside, '--output-root', self.output)
+        by_source = {row['source']: row for row in merge['rows']}
+        self.assertEqual(by_source[str(exact)]['color'], 'Blue')
+        self.assertIsNone(by_source[str(foreign)]['color'])
+        self.assertEqual(by_source[str(foreign)]['color_candidates'], ['Blue'])
+        joined = self.command('merge-run', '--preview-id', merge['preview_id'])
+        joined_state = self.sessions.load(joined['session_id'])
+        self.assertEqual({row['color'] for row in joined_state['files']}, {'Blue', None})
+        merged_output = self.command('slot-run', '--session', joined['session_id'],
+                                     '--color', 'Blue', '--output-root', self.output)
+        with ZipFile(merged_output['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000002.MAIN.png'])
+            self.assertEqual(archive.read(archive.namelist()[0]), exact.read_bytes())
+
+        target = self.base / 'ME1 target'
+        target.mkdir()
+        Image.new('RGB', (5, 4), 'red').save(target / 'Red-1.png')
+        target_state = self.command('open', '--root', target)
+        drops = Drops(self.sessions)
+        supplement = drops.preview([str(exact), str(foreign)], target_state['session_id'])
+        confirmed = drops.apply(supplement['preview_id'])['session']
+        originals = {row['drop_origin']['source_path']: row for row in confirmed['files'] if row.get('drop_origin')}
+        self.assertEqual(originals[str(exact)]['color'], 'Blue')
+        self.assertIsNone(originals[str(foreign)]['color'])
+        self.assertEqual(originals[str(foreign)]['color_candidates'], ['Blue'])
+        layout = [{**row, 'position': 1} if row is originals[str(exact)] else row for row in confirmed['files']]
+        target_id = confirmed['session_id']
+        self.sessions.update(target_id, {'revision': confirmed['revision'], 'layout': layout})
+        drop_output = self.command('slot-run', '--session', target_id, '--color', 'Blue', '--output-root', self.output)
+        with ZipFile(drop_output['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000002.MAIN.png'])
+            self.assertEqual(archive.read(archive.namelist()[0]), exact.read_bytes())
+
+    def test_cli_open_recovers_suffix_color_after_exit_before_terminal_task_write(self):
+        state = self.draft(['Red', 'Blue'], ['Red-1.png'])
+        sid = state['session_id']
+        self.sessions.update(sid, {'revision': state['revision'],
+                                   'layout': [{**state['files'][0], 'color': 'Blue'}]})
+        suffix = self.command('suffix-preview', '--root', self.root, '--suffix=-', '--session', sid)
+        code = '''
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import preparation_v33
+from workflow_v34 import main
+write = preparation_v33.durable_json
+def stop_before_terminal_task(path, value):
+    if path.name == 'task.json' and value.get('status') == 'renamed':
+        os._exit(91)
+    write(path, value)
+preparation_v33.durable_json = stop_before_terminal_task
+sys.argv = ['workflow_v34.py', 'suffix-run', '--workspace', sys.argv[2], '--preview-id', sys.argv[3]]
+raise SystemExit(main())
+'''
+        interrupted = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', code,
+                                      str(SCRIPTS), str(self.workspace), suffix['preview_id']],
+                                     capture_output=True, text=True, encoding='utf8', timeout=20)
+        self.assertEqual(interrupted.returncode, 91, interrupted.stdout + interrupted.stderr)
+        job_dir = self.workspace / 'prep-tasks-v33' / suffix['task_id']
+        self.assertEqual(load_json(job_dir / 'task.json')['status'], 'running')
+        self.assertEqual(load_json(job_dir / 'rename-record.json')['status'], 'applied')
+
+        rebuilt = self.command('open', '--root', self.root)
+        self.assertEqual(rebuilt['files'][0]['color'], 'Blue')
+        result = self.command('slot-run', '--session', rebuilt['session_id'], '--output-root', self.output)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000002.MAIN.png'])
+            self.assertEqual(archive.read(archive.namelist()[0]), Path(suffix['rows'][0]['destination']).read_bytes())
+
+    def test_reopen_with_conflicting_verified_suffixes_requires_color_confirmation(self):
+        state = self.draft(['Red', 'Blue'], ['Red-1.png'])
+        sid = state['session_id']
+        blue = self.sessions.update(sid, {'revision': state['revision'],
+                                        'layout': [{**state['files'][0], 'color': 'Blue'}]})
+        suffix = self.command('suffix-preview', '--root', self.root, '--suffix=-', '--session', sid)
+        self.assertEqual(self.command('suffix-run', '--preview-id', suffix['preview_id'])['status'], 'renamed')
+        rename = self.pipeline.prepare(sid, 'organize', operation='rename-only',
+                                       targets=[{'id': blue['files'][0]['id'], 'name': 'Red-1.png'}])
+        self.assertEqual(self.pipeline.start(rename['preview_id'], background=False)['status'], 'organized')
+        current = self.sessions.load(sid)
+        self.sessions.update(sid, {'revision': current['revision'],
+                                   'layout': [{**current['files'][0], 'color': 'Red'}]})
+        suffix = self.command('suffix-preview', '--root', self.root, '--suffix=-', '--session', sid)
+        self.assertEqual(self.command('suffix-run', '--preview-id', suffix['preview_id'])['status'], 'renamed')
+
+        rebuilt = self.command('open', '--root', self.root)
+        row, = rebuilt['files']
+        self.assertIsNone(row['color'])
+        self.assertIsNone(row['position'])
+        self.assertEqual(set(row['color_candidates']), {'Blue', 'Red'})
+        self.assertEqual(rebuilt['color_hint_warnings'], ['Red-1-.png'])
+        rejected = self.command('run', '--session', rebuilt['session_id'],
+                                '--output-root', self.output, expect=2)
+        self.assertIn('确认图片颜色：Red-1-.png', rejected['error'])
+        self.assertFalse(list(self.output.iterdir()))
 
     def test_reopen_uses_reliable_name_and_later_manual_color_instead_of_old_suffix_hint(self):
         state = self.draft(['Red', 'Blue'], ['Red-1.png', 'Red-2.png'])

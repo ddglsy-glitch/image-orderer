@@ -105,6 +105,28 @@ with patch.object(Path, 'rename', stop_before_second_final_name):
 raise AssertionError('output worker did not reach the second package name')
 """
 
+STOP_BEFORE_REPLACING_LEGACY_REPORT = r"""
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+scripts, workspace, token = sys.argv[1:]
+sys.path.insert(0, scripts)
+from pipeline_v3 import Pipeline
+from session_v34 import Sessions
+
+replace = Path.replace
+def stop_before_new_report(path, target):
+    if path.name == 'package-report-pending.json' and Path(target).name == 'report.json':
+        os._exit(73)
+    return replace(path, target)
+
+with patch.object(Path, 'replace', stop_before_new_report):
+    Pipeline(Sessions(workspace)).start(token, background=False)
+raise AssertionError('output worker did not reach the renamed package receipt')
+"""
+
 
 class OrganizeSnapshotRecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -188,6 +210,73 @@ class OrganizeSnapshotRecoveryTests(unittest.TestCase):
         self.assertEqual(result['zip_files'], [])
         self.assertEqual((self.photos / 'Red-second.png').read_bytes(), self.content)
 
+    def test_v32_confirmed_layout_updates_only_the_effective_color_scope(self):
+        from session_v32 import Sessions as ScopedSessions
+
+        report = self.base / 'two-colors.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tSYNTH00001\nME42-Blue-M\tSYNTH00002\n', encoding='utf8')
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+        sessions = ScopedSessions(self.workspace)
+        command = 'workflow_v32.py'
+        red_scope = {'mode': 'colors', 'colors': ['Red']}
+        for version, override in ((3, ('--color', 'Red')), (4, ())):
+            with self.subTest(version=version):
+                root = self.base / f'v{version}' / 'ME42'
+                root.mkdir(parents=True)
+                red, blue = root / 'Red 20.png', root / 'Blue 20.png'
+                Image.new('RGB', (8, 6), 'red').save(red)
+                Image.new('RGB', (8, 6), 'blue').save(blue)
+                sid = self.sessions.open_root(root)['session_id']
+                draft = self.sessions.confirm_product(sid, 'ME42')
+                approved = sessions.update(sid, {'revision': draft['revision'], 'layout': [
+                    {**row, 'position': 3} if row['color'] == 'Red' else row for row in draft['files']
+                ]}, save=False)
+                approved['session_id'] = 'f' * 32  # The original confirmation's draft is gone.
+                if version == 4:
+                    approved['scope'] = red_scope
+                order = sessions.export(approved, confirmed=True)
+                self.assertEqual(order['format_version'], version)
+                manifest = root.parent / 'approved.json'
+                durable_json(manifest, order)
+
+                live = sessions.update(sid, {'revision': draft['revision'], 'layout': [
+                    {**row, 'position': 3} if row['color'] == 'Blue' else row for row in draft['files']
+                ]})
+                saved = sessions.file(sid).read_bytes()
+                blue_before = next(row.copy() for row in live['files'] if row['color'] == 'Blue')
+                source_blue = blue.read_bytes(), blue.stat().st_ino
+                args = ('--order', manifest, '--session', sid, '--only-organize')
+                if version == 4:
+                    for invalid in (('--all-colors',), ('--color', 'Blue')):
+                        denied = self.command(command, 'run', *args, *invalid, expect=2)
+                        self.assertIn('原处理颜色', denied['error'])
+                else:
+                    cross_color = {**order, 'files': [
+                        {**row, 'color': 'Red'} if row['color'] == 'Blue' else row for row in order['files']
+                    ]}
+                    crossing = root.parent / 'cross-color.json'
+                    durable_json(crossing, cross_color)
+                    denied = self.command(command, 'preview', '--order', crossing, '--session', sid,
+                                          '--only-organize', *override, expect=2)
+                    self.assertIn('未选颜色只读', denied['error'])
+                self.assertEqual(sessions.file(sid).read_bytes(), saved)
+                self.assertTrue(red.is_file())
+                self.assertEqual((blue.read_bytes(), blue.stat().st_ino), source_blue)
+
+                completed = self.command(command, 'run', *args, *override)
+                self.assertEqual((completed['status'], completed['handled_colors']), ('organized', ['Red']))
+                self.assertTrue((root / 'Red-3.png').is_file())
+                latest = sessions.load(sid)
+                self.assertEqual(next(row for row in latest['files'] if row['color'] == 'Blue'), blue_before)
+                self.assertEqual((blue.read_bytes(), blue.stat().st_ino), source_blue)
+
+                sessions.update(sid, {'revision': latest['revision'], 'layout': latest['files'], 'scope': red_scope})
+                all_colors = self.command(command, 'run', '--session', sid, '--all-colors', '--only-organize')
+                self.assertEqual(set(all_colors['handled_colors']), {'Red', 'Blue'})
+                renamed_blue = root / 'Blue-3.png'
+                self.assertEqual((renamed_blue.read_bytes(), renamed_blue.stat().st_ino), source_blue)
+
     def test_v30_retry_after_a_display_change_still_uses_the_frozen_layout(self):
         legacy = LegacyV30(self.sessions)
         plan = legacy.prepare(self.sid, 'package')
@@ -251,6 +340,28 @@ class OrganizeSnapshotRecoveryTests(unittest.TestCase):
         self.assertTrue(result['ordinary_output_recovered'])
         self.assertEqual(self.pipeline.task(plan['job_id']), result)
         self.assertEqual(load_json(folder / 'report.json'), receipt)
+
+    def test_v30_keeps_the_passed_receipt_until_atomically_replacing_it(self):
+        legacy = LegacyV30(self.sessions)
+        plan = legacy.prepare(self.sid, 'package')
+        process = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', STOP_BEFORE_REPLACING_LEGACY_REPORT, str(SCRIPTS),
+             str(self.workspace), plan['preview_id']],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(process.returncode, 73, process.stdout + process.stderr)
+        job = legacy.task_path(plan['job_id'])
+        folder, = (job / 'packages').glob('image-zip-*')
+        archive = folder / 'ME42_ASIN_01.zip'
+        self.assertTrue(archive.is_file())
+        report = folder / 'report.json'
+        original = report.read_bytes()
+        self.assertEqual(load_json(report)['packages'][0]['name'], 'images-001.zip')
+        self.assertEqual(load_json(job / 'package-report-pending.json')['packages'][0]['name'], archive.name)
+        self.photo.rename(self.base / 'temporarily moved original.png')
+        result = self.command('workflow_v34.py', 'retry', '--task', plan['job_id'])
+        self.assertEqual((result['status'], result['zip_files']), ('packaged', [str(archive)]))
+        self.assertEqual(report.read_bytes(), original)
 
     def test_open_sorts_decimal_names_and_allows_a_non_decimal_digit_directory(self):
         square = self.photos / '²'

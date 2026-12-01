@@ -3,28 +3,88 @@ from __future__ import annotations
 
 import argparse
 import copy
-from contextlib import contextmanager
-from hashlib import file_digest
+from contextlib import contextmanager, nullcontext
+from functools import cache
+from hashlib import sha256
 import hmac
 import json
 import mimetypes
 import os
 import re
 import secrets
+from stat import S_ISREG
 import subprocess
 import sys
 import threading
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from urllib.parse import parse_qs, quote, urlsplit
 
 from image_zip import InputError, load_json, require
+from launch_support import runtime_process_fields
 from pipeline_v3 import Pipeline
 from rename_files import durable_json
-from session_v3 import Sessions, VERSION
+from session_v3 import Sessions, VERSION, generated_component
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
+SNAPSHOT_MEMORY_BYTES = 8 * 1024 * 1024
+
+
+@cache
+def windows_image_io():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    return create, close
+
+
+def open_image_source(path):
+    if os.name != 'nt':
+        return path.open('rb')
+    import ctypes
+    import msvcrt
+
+    name = str(path)
+    if not name.startswith(('\\\\?\\', '\\\\.\\')):
+        name = '\\\\?\\UNC\\' + name[2:] if name.startswith('\\\\') else '\\\\?\\' + name
+    create, close = windows_image_io()
+    generic_read, open_existing, sequential = 0x80000000, 3, 0x08000000
+    share_read, share_write, share_delete = 1, 2, 4
+    # The handle continues to refer to this original after a concurrent rename.
+    handle = create(name, generic_read, share_read | share_write | share_delete, None, open_existing, sequential, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        return os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def copy_verified_snapshot(source, snapshot, size, expected_sha256, error):
+    digest = sha256()
+    remaining = size
+    while remaining and (chunk := source.read(min(remaining, 1024 * 1024))):
+        remaining -= len(chunk)
+        digest.update(chunk)
+        snapshot.write(chunk)
+    require(not remaining and not source.read(1) and digest.hexdigest() == expected_sha256, error)
+    snapshot.seek(0)
 
 
 def native_picker():
@@ -41,6 +101,7 @@ class LocalServer(ThreadingHTTPServer):
     stopping = False
     active_requests = 0
     desktop_windows = None
+    desktop_exit_guard = None
 
     def __init__(self, workspace, *, port=0, picker=None, token=None):
         self.sessions = Sessions(workspace)
@@ -119,29 +180,55 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(value)
 
+    def send_order(self, value, state, label):
+        directory = self.server.sessions.file(state["session_id"]).parent / "exports"
+        directory.mkdir(exist_ok=True)
+        stem = Path(state["root"]).name
+        archive_name = generated_component(stem, f"-{label}-{secrets.token_hex(4)}.json")
+        durable_json(directory / archive_name, value)
+        self.send_data(value, filename=generated_component(stem, f"-{label}.json"))
+
     def send_file(self, path, *, download=False, expected=None, on_started=None):
         path = Path(path)
         require(path.is_file(), "文件找不到")
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        with path.open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            if expected is not None:
-                require(size == expected['bytes'] and file_digest(stream, 'sha256').hexdigest() == expected['sha256'],
-                        'ZIP 已变化，请核对本批成果或重新打包')
-                stream.seek(0)
-            self.send_response(200)
-            self.send_header("Content-Type", mime)
-            self.send_header("Content-Length", str(size))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            if download:
-                self.send_header("Content-Disposition", "attachment; filename=images.zip; filename*=UTF-8''" + quote(path.name))
-            self.end_headers()
-            if on_started is not None:
-                on_started()
-            while chunk := stream.read(1024 * 1024):
-                self.wfile.write(chunk)
+        filename = path.name if download else None
+        if expected is None:
+            with path.open("rb") as stream:
+                self.send_stream(stream, os.fstat(stream.fileno()).st_size, mime, filename=filename, on_started=on_started)
+            return
+
+        error = 'ZIP 已变化，请核对本批成果或重新打包'
+        with SpooledTemporaryFile(max_size=SNAPSHOT_MEMORY_BYTES) as snapshot:
+            with path.open("rb") as source:
+                stat = os.fstat(source.fileno())
+                require(S_ISREG(stat.st_mode) and stat.st_size == expected['bytes'], error)
+                copy_verified_snapshot(source, snapshot, stat.st_size, expected['sha256'], error)
+            self.send_stream(snapshot, stat.st_size, mime, filename=filename, on_started=on_started)
+
+    def send_stream(self, stream, size, content_type, *, filename=None, on_started=None):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if filename:
+            self.send_header("Content-Disposition", "attachment; filename=images.zip; filename*=UTF-8''" + quote(filename))
+        self.end_headers()
+        if on_started is not None:
+            on_started()
+        while chunk := stream.read(1024 * 1024):
+            self.wfile.write(chunk)
+
+    @staticmethod
+    def read_image_snapshot(path, row, snapshot):
+        with open_image_source(path) as source:
+            stat = os.fstat(source.fileno())
+            require(S_ISREG(stat.st_mode) and [stat.st_dev, stat.st_ino] == row["file_id"], "图片缺失或被替换")
+            error = "图片内容已变化，请重新核对"
+            require(stat.st_size == row["size"], error)
+            copy_verified_snapshot(source, snapshot, row["size"], row["sha256"], error)
 
     def authenticate(self, *, write=False):
         require(self.headers.get("Host") == self.server.origin.removeprefix("http://"), "请求主机不合法")
@@ -178,6 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                     result["retry_status_unavailable"] = True
                 else:
                     result["retry_job"] = links["retry_job"]
+                    result["undo_job"] = links["undo_job"]
             except (OSError, ValueError, KeyError, TypeError):
                 # Draft persistence has succeeded even if a batch record cannot be read.
                 result["retry_status_unavailable"] = True
@@ -214,18 +302,24 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path.startswith("/api/task/"):
                 self.send_data(self.server.pipeline.task(url.path.split("/")[-1]))
             elif url.path.startswith("/api/image/"):
-                with self.server.sessions.lock:
+                with SpooledTemporaryFile(max_size=SNAPSHOT_MEMORY_BYTES) as snapshot:
                     parts = url.path.split("/")
                     require(len(parts) == 5, "图片标识无效")
-                    load = getattr(self.server.sessions, "load_for_image", self.server.sessions.load)
-                    state = load(parts[3])
-                    row = next((f for f in state["files"] if f["id"] == parts[4]), None)
-                    require(row is not None, "图片不属于该任务")
-                    from session_v3 import identity
+                    sessions = self.server.sessions
+                    if lookup := getattr(sessions, "image_source", None):
+                        row, allowed = lookup(parts[3], parts[4])
+                    else:
+                        with sessions.lock:
+                            state = sessions.load(parts[3])
+                            row = next((f for f in state["files"] if f["id"] == parts[4]), None)
+                            require(row is not None, "图片不属于该任务")
+                            allowed = sessions.allowed(state)
                     path = Path(row["source_path"])
-                    require(any(path.resolve().is_relative_to(p) for p in self.server.sessions.allowed(state)), "图片超出任务范围")
-                    require(path.is_file() and identity(path) == row["file_id"], "图片缺失或被替换")
-                    self.send_file(path)
+                    resolved = path.resolve()
+                    require(any(resolved.is_relative_to(base) for base in allowed), "图片超出任务范围")
+                    self.read_image_snapshot(resolved, row, snapshot)
+                    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                    self.send_stream(snapshot, row["size"], mime)
             elif url.path.startswith("/api/download/"):
                 with self.server.shutdown_protected_request():
                     parts = url.path.split("/")
@@ -262,7 +356,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/save":
                 return self.send_persistent(self.save_draft, data)
             elif path == "/api/import":
-                return self.send_persistent(self.server.sessions.import_order, data["session_id"], data["order"])
+                return self.send_persistent(self.server.sessions.restore_order, data["session_id"], data["order"],
+                                            data.get("revision"))
             elif path == "/api/preview":
                 plan = self.server.pipeline.prepare(data["session_id"], data.get("action", "package"),
                                                     operation=data.get("operation", "organize"), targets=data.get("targets"))
@@ -278,11 +373,7 @@ class Handler(BaseHTTPRequestHandler):
                     result.update(operation=plan["operation"], action=plan["action"])
                     if plan["operation"] == "rename-only":
                         result["rename_targets"] = [{"id": r["id"], "name": Path(r["new"]).name} for r in plan["summary"]]
-                directory = self.server.sessions.file(state["session_id"]).parent / "exports"
-                directory.mkdir(exist_ok=True)
-                name = f"{Path(state['root']).name}-{'确认清单' if confirmed else '草稿'}-{secrets.token_hex(4)}.json"
-                durable_json(directory / name, result)
-                self.send_data(result, filename=name)
+                self.send_order(result, state, "确认清单" if confirmed else "草稿")
                 return
             elif path == "/api/run":
                 result = self.server.accept_operation(self.server.pipeline.start, data["preview_id"])
@@ -304,12 +395,13 @@ class Handler(BaseHTTPRequestHandler):
                 busy_message = '任务正在运行，结束后再退出'
                 require(guard.acquire(blocking=False), busy_message)
                 try:
-                    require(not self.server.other_desktop_window_open(data.get("window_id")),
-                            "还有其他图序窗口在使用后台。可从标题栏关闭当前窗口，或关闭其他窗口后再退出后台。")
-                    require(not self.server.active_requests and not self.server.sessions.busy and not self.server.pipeline.reviewed_pack_jobs,
-                            busy_message)
-                    self.send_data({"status": "stopping"})
-                    self.server.stopping = True
+                    with self.server.desktop_exit_guard or nullcontext():
+                        require(not self.server.other_desktop_window_open(data.get("window_id")),
+                                "还有其他图序窗口在使用后台。可从标题栏关闭当前窗口，或关闭其他窗口后再退出后台。")
+                        require(not self.server.active_requests and not self.server.sessions.busy and not self.server.pipeline.reviewed_pack_jobs,
+                                busy_message)
+                        self.send_data({"status": "stopping"})
+                        self.server.stopping = True
                 finally:
                     guard.release()
                 # This handler runs on its own HTTP request thread.
@@ -328,7 +420,7 @@ def serve(workspace, *, port=0, runtime=None):
     if runtime:
         runtime = Path(runtime)
         runtime.parent.mkdir(parents=True, exist_ok=True)
-        durable_json(runtime, {"port": server.server_port, "token": server.token, "pid": os.getpid(),
+        durable_json(runtime, {"port": server.server_port, "token": server.token, **runtime_process_fields(),
                                "workspace": str(server.sessions.workspace), "version": VERSION})
     try:
         server.serve_forever(poll_interval=0.2)

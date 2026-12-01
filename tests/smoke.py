@@ -179,11 +179,15 @@ def native_probe(project, work, origin, token, scenarios):
                     *("/reference:" + name for name in references), str(project / "tests/NativeDropProbe.cs")],
                    check=True, cwd=bin_dir, creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
     output = work / "probe.txt"
+    windows = work / "window-registration"
+    while len(str(windows / ("a" * 32 + ".lock"))) <= 260:
+        windows /= "nested-registration"
     result = run_isolated([str(executable), f"http://{origin}/?key={token}", str(work / "profile"),
-                           str(scenario), "ole", str(output)], bin_dir)
+                           str(scenario), "ole", str(output), str(windows)], bin_dir)
     log = output.read_text(encoding="utf-8-sig") if output.exists() else ""
     print(log.rstrip(), flush=True)
     check(result == 0 and log.count(" PASS") == len(scenarios), "Native Shell probe did not finish all scenarios")
+    check(windows.is_dir() and not any(windows.glob("*.lock")), "The deep-path window registration was not released")
 
 
 def verify_zip(task, expected, output):

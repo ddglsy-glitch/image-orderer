@@ -10,8 +10,27 @@ import subprocess
 import sys
 
 from image_zip import require
-from launch_support import OutdatedService, desktop_window_directory, ensure_service, read_runtime, startup_lock
+from launch_support import (OutdatedService, WindowAdmissionError, desktop_window_directory, ensure_service,
+                            read_runtime, reserve_desktop_window, startup_lock, verify_window_admission,
+                            wait_for_backend_exit)
 from project_paths import DEFAULT_RUNTIME, DEFAULT_WORKSPACE, PROJECT_ROOT
+
+
+def open_native_window(host, workspace, runtime_directory, info, *, reopen_old):
+    url = "http://127.0.0.1:{port}/?key={token}".format(**info)
+    profile = Path(runtime_directory).resolve() / "webview-profile"
+    windows = desktop_window_directory(runtime_directory, info["token"])
+    command = [str(host), url, str(profile), str(windows)]
+    if os.name != "nt":
+        subprocess.Popen(command, cwd=host.parent)
+        return
+    with reserve_desktop_window(windows) as (window_id, handle):
+        if not verify_window_admission(info, allow_legacy=reopen_old):
+            active = read_runtime(Path(runtime_directory) / "server.json", workspace)
+            require(active and active[0] == info, "旧后台已经退出，请重新双击启动图序。")
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+        subprocess.Popen([*command, window_id, str(handle)], cwd=host.parent,
+                         startupinfo=startup, close_fds=True)
 
 
 def launch(workspace, runtime_directory, *, open_browser=True, replace_outdated=None, reopen_outdated=None):
@@ -32,10 +51,14 @@ def launch(workspace, runtime_directory, *, open_browser=True, replace_outdated=
                     "旧后台已退出或身份发生变化。请重新双击启动图序。")
             info = active[0]
         if host:
-            url = "http://127.0.0.1:{port}/?key={token}".format(**info)
-            profile = Path(runtime_directory).resolve() / "webview-profile"
-            windows = desktop_window_directory(runtime_directory, info["token"])
-            subprocess.Popen([str(host), url, str(profile), str(windows)], cwd=host.parent)
+            try:
+                open_native_window(host, workspace, runtime_directory, info, reopen_old=reopen_outdated is not None)
+            except WindowAdmissionError as exc:
+                runtime = Path(runtime_directory) / "server.json"
+                if reopen_outdated is not None or not wait_for_backend_exit(runtime, info, stopping=exc.stopping):
+                    raise
+                info = ensure_service(workspace, runtime_directory, VERSION)
+                open_native_window(host, workspace, runtime_directory, info, reopen_old=False)
         return info
 
 

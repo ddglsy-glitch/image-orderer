@@ -231,6 +231,7 @@ renderResult = function() {
   const imageCount = job.image_count ?? 0, zips = job.zip_files || [];
   const reviewed = status === 'review-pack-failed', retry = status === 'package-failed';
   const retryKnown = !S.session?.retry_status_unavailable && !S.session?.batch_sync_pending && S.saved === S.dirty;
+  const undoJob = retryKnown && !S.session?.pending_job && S.session?.undo_job;
   const scope = job.operation === 'export-only'
     ? `仅生成 ${job.slots.join('、')} · ${job.colors.join('、')}`
     : job.scope?.mode === 'colors' ? '处理颜色 ' + job.scope.colors.join('、') : '本批处理全部颜色';
@@ -264,12 +265,13 @@ renderResult = function() {
     primary.push(button('undo',job.naming_undo_status === 'needs-recovery' ? '继续撤销本批命名' : '恢复中断操作'));
   if (retryKnown && !running && job.recovery_status !== 'needs-recovery' && S.session?.retry_job && S.session.retry_job !== job.task_id)
     primary.push(button('retry-output','重试上一次失败输出'));
+  if (undoJob && !running && job.recovery_status !== 'needs-recovery' && undoJob !== job.task_id)
+    primary.push(button('undo-naming','撤销上一次命名'));
   const version = outputVersion(job);
   const query = version ? '?version=' + encodeURIComponent(version) : '';
   const links = zips.map((p,i) => `<a data-zip-download download href="/api/download/${esc(job.task_id)}/${i}${esc(query)}">${esc(fileName(p))}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
-  if (job.operation !== 'export-only' && ['organized','packaged','images-ready','package-failed'].includes(status)
-      && job.naming_undo_status !== 'undone' && job.recovery_status !== 'needs-recovery') links.push(button('undo','撤销本批命名'));
+  if (undoJob === job.task_id) links.push(button('undo','撤销本批命名'));
   const isOpen = el.dataset.task === job.task_id && el.querySelector('.result-info')?.open;
   el.dataset.task = job.task_id;
   el.hidden = false;
@@ -281,40 +283,52 @@ renderResult = function() {
 };
 
 async function downloadZip(link) {
-  const request = crypto.randomUUID().replaceAll('-', '');
-  const url = new URL(link.href);
-  url.searchParams.set('request', request);
-  const nativeLink = document.createElement('a');
-  nativeLink.href = url.href;
-  nativeLink.download = '';
-  document.body.append(nativeLink);
   const bridge = window.chrome?.webview;
-  const report = kind => bridge?.postMessage({kind, request_id:request});
+  const statusRequest = new AbortController();
+  let request, deadline, phase = 'launch';
+  const report = kind => { if (request) bridge?.postMessage({kind, request_id:request}); };
   try {
-    report('glassbox-zip-requested');
-    nativeLink.click();
-  } catch (error) {
-    report('glassbox-zip-failed');
-    throw error;
-  }
-  finally { nativeLink.remove(); }
-  const deadline = Date.now() + 180000;
-  while (Date.now() < deadline) {
-    const result = await api('/api/download-status/' + request);
-    if (result.status === 'started') return;
-    if (result.status === 'failed') {
-      report('glassbox-zip-failed');
-      throw Error(result.error || 'ZIP 无法下载');
+    request = crypto.randomUUID().replaceAll('-', '');
+    const url = new URL(link.href);
+    url.searchParams.set('request', request);
+    const nativeLink = document.createElement('a');
+    nativeLink.href = url.href;
+    nativeLink.download = '';
+    document.body.append(nativeLink);
+    try {
+      report('glassbox-zip-requested');
+      nativeLink.click();
+    } finally { nativeLink.remove(); }
+    phase = 'status';
+    deadline = setTimeout(() => statusRequest.abort(Error('等待 ZIP 校验超时，请检查本机服务或从输出目录打开。')), 180000);
+    while (!statusRequest.signal.aborted) {
+      const result = await api('/api/download-status/' + request, undefined, statusRequest.signal);
+      if (result.status === 'started') {
+        phase = 'started';
+        return;
+      }
+      if (result.status === 'failed') {
+        phase = 'failed';
+        throw Error(result.error || 'ZIP 无法下载');
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
     }
-    await new Promise(resolve => setTimeout(resolve, 500));
+    throw statusRequest.signal.reason;
+  } catch (error) {
+    const detail = (statusRequest.signal.aborted ? statusRequest.signal.reason : error).message;
+    if (phase === 'status') throw Error('暂时无法确认 ZIP 下载状态，下载可能仍在进行。' + detail);
+    if (phase === 'failed') throw Error('下载 ZIP 失败：' + detail);
+    throw Error('无法发起 ZIP 下载：' + detail);
+  } finally {
+    clearTimeout(deadline);
+    if (phase !== 'started') report(phase === 'status' ? 'glassbox-zip-status-unavailable' : 'glassbox-zip-failed');
   }
-  throw Error('等待 ZIP 校验超时，请检查本机服务或从输出目录打开。');
 }
 $('result').addEventListener('click', event => {
   const link = event.target.closest('[data-zip-download]');
   if (!link) return;
   event.preventDefault();
-  downloadZip(link).catch(error => notice('下载 ZIP 失败：' + error.message, true));
+  downloadZip(link).catch(error => notice(error.message, true));
 });
 
 function hideDropHint() {
@@ -371,15 +385,23 @@ document.addEventListener('drop', event => {
 
 async function installDropSession(plan, state) {
   if (plan.kind === 'append' && S.session?.session_id === state.session_id) {
-    const previous = new Set(S.files.map(f=>f.id)), history = S.history;
-    const checked = new Set(S.checked), failed = new Set(S.failed);
-    const added = state.files.filter(f=>!previous.has(f.id));
-    setSession(state);
-    // Undoing an earlier layout change must keep newly registered files.
-    S.history = history.map(h => ({...h, files:[...h.files,...M.clone(added)]}));
-    S.checked = checked;
-    S.failed = failed;
-    render();
+    const base = plan.base_revision;
+    const retainHistory = Number.isInteger(base) && S.session.revision === base &&
+      state.revision === base + (plan.added_count > 0 ? 1 : 0);
+    if (state.catalog_version !== S.session.catalog_version) await syncCatalog(state);
+    if (retainHistory) {
+      const previous = new Set(S.files.map(f=>f.id)), history = S.history;
+      const checked = new Set(S.checked), failed = new Set(S.failed);
+      const added = state.files.filter(f=>!previous.has(f.id));
+      setSession(state);
+      // Undoing an earlier layout change must keep newly registered files.
+      S.history = history.map(h => ({...h, files:[...h.files,...M.clone(added)]}));
+      S.checked = checked;
+      S.failed = failed;
+      render();
+    } else {
+      setSession(state);
+    }
     refreshRetryStatus(state, true);
   } else {
     await installSession(state);

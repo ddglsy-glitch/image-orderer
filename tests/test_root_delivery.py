@@ -355,6 +355,96 @@ raise SystemExit(main())
             self.assertEqual(zipped.namelist(), ['SYNTH00001.PT01.png'])
             self.assertEqual(zipped.read('SYNTH00001.PT01.png'), expected)
 
+    def test_legacy_save_and_report_switch_hold_the_root_across_revision_check_and_write(self):
+        from session_v3 import Sessions as OriginalSessions
+        from session_v31 import Sessions as RetainedSessions
+
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'draft-save-locks')))
+        changed_report = self.base / 'updated.tsv'
+        changed_report.write_text('SKU\tASIN\nS100-Red-S\tSYNTH00002\n', encoding='utf8')
+        reports = Reports(self.sessions)
+        report = reports.preview(changed_report)
+        reports.apply(report['preview_id'])
+        sid = self.state['session_id']
+        draft_path = self.sessions.file(sid)
+        worker = '''
+from importlib import import_module
+from pathlib import Path
+import json
+import sys
+import time
+sys.path.insert(0, sys.argv[1])
+module, mode, workspace, sid, revision, version, ready, resume = sys.argv[2:]
+
+def barrier():
+    Path(ready).touch()
+    deadline = time.monotonic() + 12
+    while not Path(resume).exists() and time.monotonic() < deadline:
+        time.sleep(.02)
+    if not Path(resume).exists():
+        raise RuntimeError('synthetic save barrier timed out')
+
+class PausedSessions(import_module(module).Sessions):
+    def persist(self, state):
+        if mode == 'save':
+            barrier()
+        return super().persist(state)
+
+    def switch_preview(self, session_id, version=None):
+        result = super().switch_preview(session_id, version)
+        barrier()
+        return result
+
+sessions = PausedSessions(workspace)
+if mode == 'switch':
+    saved = sessions.switch_catalog(sid, version, int(revision))
+else:
+    state = sessions.load(sid)
+    layout = [{**state['files'][0], 'position': 2}]
+    saved = sessions.update(sid, {'revision': int(revision), 'layout': layout})
+print(json.dumps(saved, ensure_ascii=False))
+'''
+        for module, mode in (('session_v3', 'save'), ('session_v31', 'save'), ('session_v31', 'switch')):
+            with self.subTest(module=module, mode=mode):
+                state = self.sessions.load(sid)
+                before = draft_path.read_bytes()
+                payload = {'revision': state['revision'], 'layout': [{**state['files'][0], 'position': 3}]}
+                ready = self.base / f'{module}-{mode}-ready'
+                resume = self.base / f'{module}-{mode}-resume'
+                args = [str(SCRIPTS), module, mode, str(self.sessions.workspace), sid, str(state['revision']),
+                        report['version'], str(ready), str(resume)]
+                with subprocess.Popen([sys.executable, '-B', '-X', 'utf8', '-c', worker, *args],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf8') as process:
+                    try:
+                        deadline = time.monotonic() + 8
+                        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        self.assertTrue(ready.exists(), 'legacy worker did not reach the save barrier')
+                        with self.assertRaisesRegex(ValueError, '另一个进程处理'):
+                            self.sessions.update(sid, payload)
+                        self.assertEqual(draft_path.read_bytes(), before)
+                    finally:
+                        resume.touch()
+                    stdout, stderr = process.communicate(timeout=12)
+                    self.assertEqual(process.returncode, 0, stdout + stderr)
+                committed = json.loads(draft_path.read_text(encoding='utf8'))
+                self.assertEqual(committed['revision'], state['revision'] + 1)
+                self.assertEqual(committed['files'][0]['position'], 2 if mode == 'save' else state['files'][0]['position'])
+                if mode == 'switch':
+                    self.assertEqual(committed['catalog_version'], report['version'])
+                with self.assertRaisesRegex(ValueError, '页面数据已过期'):
+                    self.sessions.update(sid, payload)
+
+        before = draft_path.read_bytes()
+        current = self.sessions.load(sid)
+        for engine in (OriginalSessions, RetainedSessions):
+            preview = engine(self.sessions.workspace).update(sid, {
+                'revision': current['revision'], 'layout': [{**current['files'][0], 'position': 4}],
+            }, save=False)
+            self.assertEqual(preview['files'][0]['position'], 4)
+            self.assertEqual(preview['revision'], current['revision'])
+            self.assertEqual(draft_path.read_bytes(), before)
+
     def test_legacy_preview_migration_cannot_overwrite_a_concurrent_save(self):
         from rename_files import durable_json
         from session_v33 import LEGACY_ERROR
@@ -402,8 +492,8 @@ Sessions(sys.argv[2]).load(sys.argv[3])
         self.assertEqual(self.sessions.load(sid)['files'][0]['position'], 2)
 
     @contextmanager
-    def service(self):
-        server = LocalServer(self.sessions.workspace)
+    def service(self, server_type=LocalServer):
+        server = server_type(self.sessions.workspace)
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .02})
         thread.start()
         try:
@@ -513,6 +603,57 @@ Sessions(sys.argv[2]).load(sys.argv[3])
                 self.request(server, uri + '?version=ZIP-000000000000')
             self.assertEqual(error.exception.code, 400)
             error.exception.close()
+
+    def test_retained_services_serve_the_displayed_zip_after_another_review(self):
+        from local_app_v32 import LocalServer as ServerV32
+        from local_app_v33 import LocalServer as ServerV33
+
+        for server_type in (ServerV32, ServerV33):
+            with self.subTest(version=server_type.__module__), self.service(server_type) as server:
+                root = self.base / server_type.__module__ / 'S100'
+                root.mkdir(parents=True)
+                (root / 'Red-1.png').write_bytes(self.bytes)
+                sid = server.sessions.open_root(root)['session_id']
+                pipeline = server.pipeline
+                if server_type is ServerV32:
+                    plan = pipeline.prepare(sid, 'images', output_root=self.output)
+                else:
+                    plan = pipeline.exports.prepare(sid, 'images', colors=['Red'], slots=['MAIN'], output_root=self.output)
+                images = pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(images['status'], 'images-ready', images)
+                job = images['task_id']
+
+                review = pipeline.preview_output(job)
+                first = pipeline.pack_output(review['preview_id'], background=False)
+                self.assertEqual(first['status'], 'packaged', first)
+                download = f'/api/download/{job}/0'
+                first_url = download + '?' + urlencode({'version': Path(first['zip_output']).name})
+                first_bytes = self.request(server, first_url)
+                self.assertEqual(first_bytes, Path(first['zip_files'][0]).read_bytes())
+
+                files = Path(images['images_dir'])
+                shutil.copyfile(files / 'SYNTH00001.MAIN.png', files / 'SYNTH00001.PT01.png')
+                review = json.loads(self.request(server, '/api/output/preview', {'job_id': job}))
+                second = pipeline.pack_output(review['preview_id'], background=False)
+                self.assertEqual(second['status'], 'packaged', second)
+                self.assertNotEqual(first['zip_output'], second['zip_output'])
+                second_url = download + '?' + urlencode({'version': Path(second['zip_output']).name})
+                second_bytes = self.request(server, second_url)
+                self.assertEqual(second_bytes, Path(second['zip_files'][0]).read_bytes())
+                self.assertNotEqual(first_bytes, second_bytes)
+                self.assertEqual(self.request(server, first_url), first_bytes)
+                self.assertEqual(self.request(server, download), second_bytes)
+                with ZipFile(io.BytesIO(first_bytes)) as zipped:
+                    self.assertEqual(zipped.namelist(), ['SYNTH00001.MAIN.png'])
+                with ZipFile(io.BytesIO(second_bytes)) as zipped:
+                    self.assertEqual(zipped.namelist(), ['SYNTH00001.MAIN.png', 'SYNTH00001.PT01.png'])
+
+                old_path = pipeline.task_path(job) / 'S100_ASIN_01.zip'
+                old_path.write_bytes(first_bytes)
+                old_task = {'task_id': job, 'zip_files': [str(old_path)],
+                            'packages': [{**first['packages'][0], 'name': 'images-001.zip'}]}
+                with patch.object(pipeline, 'task', return_value=old_task):
+                    self.assertEqual(self.request(server, download), first_bytes)
 
 
 if __name__ == '__main__':

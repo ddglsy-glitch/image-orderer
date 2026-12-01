@@ -6,17 +6,18 @@ import hashlib
 import json
 import re
 import unicodedata
+from codecs import getincrementaldecoder
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from image_zip import (CHILD_ASIN_HEADERS, InputError, ambiguous_color_variants, color_key, color_spelling, load_json,
-                       require, sha256, sku_color, xlsx_workbook)
-from rename_files import durable_json
+                       report_header, require, sha256, sku_color, standard_sku_product, xlsx_workbook)
+from rename_files import atomic_text_writer, durable_json, protect_output
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
-CLEANER_SCHEMA = 6
+CLEANER_SCHEMA = 7
 CHILD_ASIN_SCHEMA = 5
 INCREMENTAL_SCHEMA = 2
 NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
@@ -65,6 +66,26 @@ def text_report_delimiter(stream):
     return "\t" if meaningful and has_tab else ","
 
 
+def _report_text_encoding(source):
+    with source.open('rb') as stream:
+        prefix = stream.read(4)
+        if prefix.startswith((b'\xff\xfe', b'\xfe\xff')):
+            return 'utf-16'
+        if prefix.startswith(b'\xef\xbb\xbf'):
+            return 'utf-8-sig'
+        # Choose the encoding before yielding rows, including when the first
+        # non-ASCII character appears far beyond an ASCII header.
+        decoder = getincrementaldecoder('utf-8')()
+        try:
+            decoder.decode(prefix)
+            while chunk := stream.read(64 * 1024):
+                decoder.decode(chunk)
+            decoder.decode(b'', final=True)
+        except UnicodeDecodeError:
+            return 'gb18030'  # Includes the CP936 CSV emitted by Chinese Excel.
+    return 'utf-8'
+
+
 def numbered_report_rows(source):
     source = Path(source)
     suffix = source.suffix.lower()
@@ -73,28 +94,27 @@ def numbered_report_rows(source):
             require(book.worksheets, "报告没有可读取的工作表")
             yield from sheet_rows(book.worksheets[0])
         return
-    with source.open("rb") as probe:
-        prefix = probe.read(4)
-    encoding = "utf-16" if prefix.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-    with source.open(encoding=encoding, newline="") as stream:
-        delimiter = {".csv": ",", ".tsv": "\t"}.get(suffix)
-        if delimiter is None:
-            delimiter = text_report_delimiter(stream)
-            stream.seek(0)
-        reader = csv.reader(stream, delimiter=delimiter)
-        number = 1
-        for cells in reader:
-            yield number, cells
-            number = reader.line_num + 1
+    encoding = _report_text_encoding(source)
+    try:
+        with source.open(encoding=encoding, newline="") as stream:
+            delimiter = {".csv": ",", ".tsv": "\t"}.get(suffix)
+            if delimiter is None:
+                delimiter = text_report_delimiter(stream)
+                stream.seek(0)
+            reader = csv.reader(stream, delimiter=delimiter)
+            number = 1
+            for cells in reader:
+                yield number, cells
+                number = reader.line_num + 1
+    except UnicodeDecodeError as exc:
+        raise InputError('无法识别报告的文本编码。请另存为 CSV UTF-8 或 XLSX。') from exc
+    except csv.Error as exc:
+        raise InputError(f'无法读取报告「{source.name}」的文本字段。请检查超长字段或分隔符后重新导入。') from exc
 
 
 def report_rows(source):
     for _, cells in numbered_report_rows(source):
         yield cells
-
-
-def report_header(rows):
-    return next((cells for _, cells in rows if any(cell.strip() for cell in cells)), [])
 
 
 def report_rows_with_sheets(source, sheet=None):
@@ -172,9 +192,7 @@ def clean_rows(headers, rows):
             reasons.append("conflicting_columns")
         if not sku or not re.fullmatch(r"[A-Z0-9]{10}", asin):
             reasons.append("missing_or_invalid_sku_asin")
-        match = re.match(r"^([A-Za-z]+\d[A-Za-z0-9_]*)-", sku)
-        if match:
-            spu = match[1]
+        if spu := standard_sku_product(sku):
             color = sku_color(sku, spu)
             if color and color_key(color):
                 entry.update(spu=spu, color=color, color_key=color_key(color))
@@ -401,10 +419,13 @@ def resolve_product(catalog, sku):
     return candidates.pop()
 
 
+def distinct_product_spellings(catalog, product):
+    return sum(name.casefold() == product.casefold() for name in catalog.get("products", {})) > 1
+
+
 def product_for_catalog_switch(previous, current, product):
     if product not in current["products"]:
-        siblings = {name for name in previous.get("products", {}) if name.casefold() == product.casefold()}
-        require(len(siblings) <= 1,
+        require(not distinct_product_spellings(previous, product),
                 f"新报告缺少已确认的精确款号 {product}，旧报告中的大小写同名款不同，请核对商品报告")
     return resolve_product(current, product)
 
@@ -445,12 +466,13 @@ def require_output_catalog(catalog, product, *, colors=None):
         return  # An index built from already-checked records has no provenance of its own.
     all_rows = [row for row in catalog["records"] if row["spu"] == product]
     wanted = {color_key(color) for color in colors} if colors is not None else None
-    relevant = [row for row in all_rows if wanted is None or color_key(row["color"]) in wanted]
+    parsed = {row["seller_sku"]: sku_color(row["seller_sku"], product) or "" for row in all_rows}
+    relevant = [row for row in all_rows if wanted is None or any(color_key(color) in wanted
+                for color in (row["color"], parsed[row["seller_sku"]]))]
     rows = [row for row in relevant if row["usable"]]
     ambiguous = ambiguous_color_variants((row["seller_sku"], product) for row in all_rows)
     require(not any(row["seller_sku"] in ambiguous for row in relevant)
-            and not any(color_spelling(sku_color(row["seller_sku"], product) or "") != color_spelling(row["color"])
-                        for row in rows),
+            and not any(color_spelling(parsed[row["seller_sku"]]) != color_spelling(row["color"]) for row in rows),
             "SKU 的短前缀与颜色有歧义或旧颜色已变化，请重新导入商品报告或使用明确颜色的 JSON 映射")
 
     active_source = catalog.get("source", {})
@@ -480,7 +502,16 @@ def mapping_for(catalog, sku):
     return product["colors"]
 
 
-def publish_page(template, output, catalog):
+def _is_generated_page(path):
+    try:
+        with path.open('rb') as stream:
+            header = stream.read(32 * 1024)
+        return header.startswith(b'<!doctype html>') and b'<script type="application/json" id="catalog-data">' in header
+    except OSError:
+        return False
+
+
+def publish_page(template, output, catalog, *, workspace):
     """Embed only the compact lookup in a private local HTML; no file:// fetch needed."""
     compact = {k: catalog[k] for k in ("version", "source", "products", "sku_lookup", "all_colors")}
     blocked = _blocked_seller_skus(catalog)
@@ -497,5 +528,13 @@ def publish_page(template, output, catalog):
     html = html.replace(marker, f'<script type="application/json" id="catalog-data">{payload}</script>')
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(html, encoding="utf-8")
-    return output
+    with protect_output(output, "生成页面", workspace=workspace, is_own_output=_is_generated_page) as (target, replacing):
+        resolved = target.resolve()
+        require(resolved != Path(template).resolve(), "不能将生成的页面写回应用模板")
+        reports = {row.get("source_path") for row in catalog.get("records", ())}
+        reports.add(catalog["source"].get("path"))
+        require(all(resolved != Path(report).resolve() for report in reports if report),
+                f"生成页面不能覆盖已有商品报告：{target}")
+        with atomic_text_writer(resolved, prefix='.page-', replacing=replacing) as stream:
+            stream.write(html)
+    return target

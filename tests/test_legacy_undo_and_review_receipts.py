@@ -16,7 +16,7 @@ SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', Path(__file__).resol
 sys.path.insert(0, str(SCRIPTS))
 
 from catalog_v31 import Reports
-from image_zip import load_json, sha256
+from image_zip import InputError, load_json, sha256
 from local_app_v31 import LocalServer as LegacyServer
 from pipeline_v31 import Pipeline as LegacyPipeline
 import pipeline_v32
@@ -118,6 +118,35 @@ def stop_old_copy(self, plan, state, task):
 with patch.object(Pipeline, '_package', stop_old_copy):
     Pipeline(Sessions(workspace)).start(token, background=False)
 raise AssertionError('legacy worker did not interrupt its external ZIP copy')
+'''
+
+
+STOP_V31_AFTER_ZIP_DELIVERY = r'''
+import os
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import pipeline_v31
+from archive_stage import ArchiveStage
+from session_v34 import Sessions
+
+save = pipeline_v31.durable_json
+def stop_after_publish(path, value):
+    if path.name == 'task.json' and value.get('status') == 'packaged':
+        os._exit(73)
+    return save(path, value)
+
+def stop_before_publish(stage, folder):
+    os._exit(73)
+
+pipeline = pipeline_v31.Pipeline(Sessions(sys.argv[2]))
+if len(sys.argv) > 4 and sys.argv[4] == 'before':
+    with patch.object(ArchiveStage, 'publish', stop_before_publish):
+        pipeline.start(sys.argv[3], background=False)
+else:
+    with patch.object(pipeline_v31, 'durable_json', stop_after_publish):
+        pipeline.start(sys.argv[3], background=False)
+raise AssertionError('ZIP worker did not reach publication')
 '''
 
 
@@ -289,6 +318,125 @@ class LegacyUndoAndReviewReceiptsTests(unittest.TestCase):
                 self.assertEqual(legacy.task(job_id), packaged)
                 self.assertEqual(self.pipeline.task(job_id), packaged)
                 self.assertFalse(list(self.output.glob('.building-zip-' + job_id + '*')))
+
+    @unittest.skipUnless(os.name == 'nt', 'Exercises a Windows sharing lock on an already published ZIP')
+    def test_legacy_transient_zip_lock_keeps_the_original_delivery_receipt(self):
+        import ctypes
+        from ctypes import wintypes
+
+        legacy = LegacyPipeline(self.sessions)
+        plan = legacy.prepare(self.sid, 'package', output_root=self.output)
+        child = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', STOP_V31_AFTER_ZIP_DELIVERY, str(SCRIPTS),
+             str(self.workspace), plan['preview_id']],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+        job_id = plan['job_id']
+        delivery = Path(plan['delivery_root'])
+        original, = delivery.glob('*.zip')
+        receipt = legacy.task_path(job_id) / 'ordinary-zip-receipt.json'
+        before = receipt.read_bytes()
+        zip_digest = sha256(original)
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        open_file = kernel.CreateFileW
+        open_file.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                              wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        open_file.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        handle = open_file(str(original), 0x80000000, 0, None, 3, 0x80, None)
+        self.assertNotIn(handle, (None, ctypes.c_void_p(-1).value))
+        try:
+            with self.assertRaises(PermissionError):
+                original.read_bytes()
+            failed = self.pipeline.retry_package(job_id, background=False)
+            self.assertEqual(failed['status'], 'package-failed', failed)
+            self.assertEqual(receipt.read_bytes(), before)
+            self.assertEqual(list(delivery.iterdir()), [original])
+        finally:
+            close(handle)
+        with patch('archive_stage.verified_delivery', side_effect=InputError('temporary incomplete ZIP read')):
+            failed = self.pipeline.retry_package(job_id, background=False)
+        self.assertEqual(failed['status'], 'package-failed', failed)
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual(list(delivery.iterdir()), [original])
+        recovered = self.pipeline.task(job_id)
+        self.assertEqual((recovered['status'], recovered['zip_files']), ('packaged', [str(original)]))
+        self.assertEqual(sha256(original), zip_digest)
+        self.assertEqual(receipt.read_bytes(), before)
+
+    def test_legacy_image_failure_preserves_unregistered_stage_files_and_mapping(self):
+        from pipeline_v31 import copy_verified
+
+        legacy = LegacyPipeline(self.sessions)
+        mapping = {'Red': ['SYNTH00001']}
+        mapping_path = self.base / 'temporary-mapping.json'
+        durable_json(mapping_path, mapping)
+        frozen_mapping = mapping_path.read_bytes()
+        plan = legacy.prepare(self.sid, 'images', output_root=self.output,
+                              mapping_override=mapping, mapping_path=mapping_path)
+        parked = self.output / 'independent-notes.txt'
+        sidecar_data = b'created by another local application'
+        notes = []
+
+        def fail_after_copy(source, destination, expected):
+            copy_verified(source, destination, expected)
+            note = Path(destination).with_name(parked.name)
+            note.write_bytes(sidecar_data)
+            notes.append(note)
+            raise OSError('synthetic error writing intermediate output')
+
+        with patch('pipeline_v31.copy_verified', side_effect=fail_after_copy):
+            failed = legacy.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed', failed)
+        self.assertIn('暂存', failed['error'])
+        note, = notes
+        self.assertEqual(note.read_bytes(), sidecar_data)
+        blocked = legacy.retry_package(plan['job_id'], background=False)
+        self.assertEqual(blocked['status'], 'package-failed', blocked)
+        self.assertEqual(note.read_bytes(), sidecar_data)
+        note.rename(parked)
+        durable_json(mapping_path, {'Red': ['SYNTH00002']})
+        blocked = legacy.retry_package(plan['job_id'], background=False)
+        self.assertEqual(blocked['status'], 'package-failed', blocked)
+        self.assertIn('映射数据发生变化', blocked['error'])
+        mapping_path.write_bytes(frozen_mapping)
+        recovered = legacy.retry_package(plan['job_id'], background=False)
+        self.assertEqual(recovered['status'], 'images-ready', recovered)
+        self.assertEqual(Path(recovered['images_dir']), Path(plan['delivery_root']) / 'ASIN图片')
+        self.assertEqual(sha256(Path(recovered['images_dir']) / 'SYNTH00001.MAIN.png'), self.original_hash)
+        self.assertEqual(parked.read_bytes(), sidecar_data)
+        self.assertFalse(list(self.output.glob('.building-images-' + plan['job_id'] + '*')))
+
+    def test_legacy_zip_retry_publishes_the_exact_stage_from_the_saved_receipt(self):
+        legacy = LegacyPipeline(self.sessions)
+        plan = legacy.prepare(self.sid, 'package', output_root=self.output)
+        child = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-c', STOP_V31_AFTER_ZIP_DELIVERY, str(SCRIPTS),
+             str(self.workspace), plan['preview_id'], 'before'],
+            capture_output=True, text=True, encoding='utf8', check=False, timeout=30,
+        )
+        self.assertEqual(child.returncode, 73, child.stdout + child.stderr)
+        job_id = plan['job_id']
+        delivery = Path(plan['delivery_root'])
+        receipt = legacy.task_path(job_id) / 'ordinary-zip-receipt.json'
+        before = receipt.read_bytes()
+        staged = self.output / ('.building-zip-' + job_id) / 'payload'
+        self.assertFalse(delivery.exists())
+        stage_id = staged.stat().st_ino
+        parked = staged.with_name('original-payload')
+        staged.rename(parked)
+        refused = legacy.retry_package(job_id, background=False)
+        self.assertEqual(refused['status'], 'package-failed', refused)
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertFalse(delivery.exists())
+        parked.rename(staged)
+        recovered = legacy.retry_package(job_id, background=False)
+        self.assertEqual(recovered['status'], 'packaged', recovered)
+        self.assertEqual(delivery.stat().st_ino, stage_id)
+        self.assertEqual(receipt.read_bytes(), before)
 
     def test_current_and_legacy_can_replay_a_pre_upgrade_receipt(self):
         legacy = LegacyPipeline(self.sessions)

@@ -8,15 +8,23 @@ import re
 import threading
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
+from functools import cached_property
 from pathlib import Path
 
 import archive_stage
 import catalog_data
 import image_zip
+import scope_v32
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
+from output_mapping import validate_previous_mapping
 from rename_files import durable_json, valid_name
 from session_v3 import Sessions, archive_directory, check_file, identity, now, path_key, slot
 import task_journal
+
+
+def require_legacy_full_scope(state):
+    require(scope_v32.normalize(state.get('scope'))['mode'] == 'all',
+            '此旧版不支持局部颜色处理。请用当前图序CLI或桌面预览所选颜色。')
 
 
 def process_alive(pid):
@@ -97,13 +105,29 @@ def in_scope(path, allowed):
     require(any(Path(path).resolve().is_relative_to(Path(root).resolve()) for root in allowed), f"文件超出本任务范围：{path}")
 
 
+def exact_sibling_rename(source, destination, allowed):
+    """Confine a rename of an individually registered file to its named sibling."""
+    return (source in allowed and not any(source.parent.is_relative_to(root) for root in allowed)
+            and source.parent == destination.parent and source.suffix == destination.suffix
+            and source.resolve() == source and destination.resolve() == destination)
+
+
 def transition(record, record_path, destination, *, fault_after=None):
     entries, allowed = record["entries"], record["allowed_roots"]
+    explicit_paths = set(map(Path, allowed))
     locations = [locate(entry) for entry in entries]
     moving = {path_key(p) for p in locations}
     for entry, current in zip(entries, locations):
         desired = Path(entry[destination])
-        in_scope(current, allowed)
+        # A shared archive permits an exact file. Once staged, only the
+        # journaled temporary sibling of that exact original can stand in for it.
+        staged_shared = (entry.get('temporary') == str(current)
+                         and re.fullmatch(r'\.__glassbox_v3_[0-9a-f]{32}_\d+\.tmp', current.name)
+                         and current.resolve() == current
+                         and any(current.parent == Path(entry[key]).parent and Path(entry[key]) in explicit_paths
+                                 for key in ('old', 'new')))
+        if not staged_shared:
+            in_scope(current, allowed)
         in_scope(desired, allowed)
         require(not desired.exists() or path_key(desired) in moving, f"目标名称已被其他文件占用：{desired}")
     count = 0
@@ -125,7 +149,8 @@ def transition(record, record_path, destination, *, fault_after=None):
     for entry in entries:
         current, desired = locate(entry), Path(entry[destination])
         if str(current) != str(desired):
-            in_scope(desired.parent, allowed)
+            if desired not in explicit_paths:
+                in_scope(desired.parent, allowed)
             desired.parent.mkdir(parents=True, exist_ok=True)
             require(not desired.exists(), f"目标文件已存在：{desired}")
             current.rename(desired)
@@ -135,7 +160,7 @@ def transition(record, record_path, destination, *, fault_after=None):
 
 
 class Pipeline:
-    retry_mapping_guard = None
+    retry_mapping_guard = validate_previous_mapping
 
     def __init__(self, sessions):
         self.sessions: Sessions = sessions
@@ -148,6 +173,14 @@ class Pipeline:
         self.running_roots = set()
         self.reviewed_pack_jobs = set()
         self.organize_startup = task_journal.WorkerStartup()
+
+    @cached_property
+    def product_provenance(self):
+        if hasattr(self.sessions, 'check_product'):
+            return self.sessions
+        from session_v33 import Sessions as ProvenanceSessions
+
+        return ProvenanceSessions(self.workspace)
 
     def task_path(self, job_id):
         require(isinstance(job_id, str) and re.fullmatch(r"v3-[0-9a-f]{24}", job_id), "无效批次标识")
@@ -386,12 +419,13 @@ class Pipeline:
         return created_at if isinstance(created_at, str) else ''
 
     def session_batch_links(self, session_id):
-        """Prefer active recovery, otherwise show the latest executed batch."""
+        """Expose recovery, output and naming actions independently."""
         pending = None
         newest = None
         newest_start = ""
         latest_output = None
         latest_start = ""
+        naming_batches = {}
         unreadable = []
         for task in self.session_batches(session_id, unreadable=unreadable):
             if pending is None and batch_blocks_edits(task):
@@ -400,22 +434,96 @@ class Pipeline:
             if newest is None or started > newest_start:
                 newest = task["task_id"]
                 newest_start = started
+            if (task.get("operation") != "export-only" and task.get("naming_undo_status") != "undone"
+                    and task["status"] in {"organized", "packaged", "images-ready", "package-failed", "review-pack-failed"}):
+                naming_batches[task["task_id"]] = task
             if task["status"] in {"packaged", "images-ready", "package-failed", "review-pack-failed"}:
                 if latest_output is None or started > latest_start:
                     latest_output = task
                     latest_start = started
         retry = latest_output["task_id"] if latest_output and latest_output["status"] == "package-failed" else None
-        links = {"pending_job": pending, "retry_job": retry, "visible_job": pending or newest}
+        undo = self._session_naming_undo(session_id, naming_batches) if naming_batches and pending is None else None
+        links = {"pending_job": pending, "retry_job": retry, "undo_job": undo, "visible_job": pending or newest}
         if unreadable:
             links['batch_status_warnings'] = unreadable
         return links
 
-    def prepare(self, session_id, action="package", *, operation="organize", targets=None, mapping_override=None, mapping_path=None):
+    def _latest_naming_batch(self, state):
+        """Find the first committed file operation after any empty organize batches."""
+        for job_id in reversed(state['history']):
+            try:
+                job = self.task_path(job_id)
+                record = load_json(job / 'organize-record.json')
+                require(record['format'] == 'glassbox-organize-record' and record['format_version'] == 3
+                        and record['status'] == 'applied' and record['session_id'] == state['session_id']
+                        and path_key(record['root']) == path_key(state['root'])
+                        and isinstance(record['entries'], list), '整理记录与草稿不一致')
+                if record['entries']:
+                    return job_id, record
+                task = load_json(job / 'task.json')
+                require(task['task_id'] == job_id and task['session_id'] == state['session_id']
+                        and path_key(task['root']) == path_key(state['root'])
+                        and task.get('operation') != 'export-only'
+                        and task['status'] in {'organized', 'images-ready', 'packaged', 'package-failed', 'review-pack-failed'}
+                        and not batch_blocks_edits(task), '整理批次尚未完成')
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise InputError(f'请先核对或恢复命名批次 {job_id}：{exc}') from exc
+        return None, None
+
+    def _undo_is_in_order(self, state, job_id):
+        return state['last_job'] == job_id or self._latest_naming_batch(state)[0] == job_id
+
+    def _session_naming_undo(self, session_id, candidates):
+        from pipeline_v31 import naming_undo_entries, validate_naming_undo
+
+        try:
+            with self.sessions.lock, self.sessions.lock_session(session_id, required=False) as owned:
+                if not owned or session_id in self.sessions.busy:
+                    return None
+                state = self.sessions.load(session_id)
+                if path_key(state["root"]) in self.running_roots or state.get("drop_recovery_warning"):
+                    return None
+                job_id, record = self._latest_naming_batch(state)
+                if job_id not in candidates:
+                    return None
+                if candidates[job_id].get("version") == "3.0.0":
+                    paths = {row["id"]: row["source_path"] for row in state["files"]}
+                    if (not any(Path(row["old"]).name != Path(row["new"]).name for row in record["entries"])
+                            or any(paths.get(row["id"]) != row["new"] for row in record["entries"])):
+                        return None
+                    self.sessions.require_recovered_sources(record["allowed_roots"], excluding=job_id)
+                    entries = [{**row, "old": row["new"], "new": row["old"]} for row in record["entries"]]
+                else:
+                    entries = naming_undo_entries(state, record)
+                    if not entries:
+                        return None
+                    undo_record = {"entries": entries, "allowed_roots": list(self.sessions.allowed(state))}
+                    validate_naming_undo(self, candidates[job_id], state, record, undo_record)
+                sources = {path_key(row["old"]) for row in entries}
+                for row in entries:
+                    source, target = Path(row["old"]), Path(row["new"])
+                    info = source.stat()
+                    if ([info.st_dev, info.st_ino] != row["file_id"] or info.st_size != row["size"]
+                            or (target.exists() and path_key(target) not in sources)):
+                        return None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return job_id
+
+    def prepare(self, session_id, action="package", *, operation="organize", targets=None, mapping_override=None,
+                mapping_path=None, expected_mapping_sha256=None, approved_state=None):
         require(action in {"organize", "package"} and operation in {"organize", "rename-only"}, "未知执行方式")
         require(operation != "rename-only" or action == "organize", "高级替换仅负责改名，请另行确认图片位置后生成 ZIP")
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, "任务正在执行")
             state = self.sessions.load(session_id)
+            require_legacy_full_scope(state)
+            draft_before = None
+            if approved_state is not None:
+                require(all(approved_state[key] == state[key] for key in ('session_id', 'root', 'revision')),
+                        '导出之后任务已有变化，请重新确认')
+                require_legacy_full_scope(approved_state)
+                draft_before, state = state, approved_state
             self.sessions.require_recovered_sources(self.sessions.allowed(state))
             self.sessions.verify(state)
             root = Path(state["root"])
@@ -480,6 +588,7 @@ class Pipeline:
             mapping, catalog_file, output_count, asin_count = None, None, 0, 0
             if action == "package":
                 require(state["product"], "请输入款号或 seller SKU 后再生成 ZIP；也可先仅整理")
+                self.product_provenance.check_product(state)
                 if mapping_override is None:
                     catalog = self.sessions.catalog(state["catalog_version"])
                     mapping = catalog_data.mapping_for(catalog, state["product"])
@@ -497,13 +606,18 @@ class Pipeline:
                 image_zip.split_entries(estimates)  # Single-image and archive limits before any file mutation.
                 output_count = len(estimates)
                 catalog_file = str(Path(mapping_path).resolve()) if mapping_path else str(self.workspace / "catalogs" / state["catalog_version"] / "catalog.json")
+            mapping_sha256 = sha256(catalog_file) if catalog_file else None
+            if expected_mapping_sha256 and catalog_file:
+                require(mapping_sha256 == expected_mapping_sha256, "读取期间临时映射已变化，请重新预览")
             plan = {"preview_id": uuid.uuid4().hex, "job_id": job_id, "session_id": session_id, "revision": state["revision"],
                     "action": action, "operation": operation, "root": state["root"], "archive_root": str(archive),
                     "allowed_roots": allowed, "created_at": now(), "entries": entries, "desired": desired, "summary": summary,
                     "mapping": mapping, "catalog_file": catalog_file, "output_count": output_count,
-                    "mapping_sha256": sha256(catalog_file) if catalog_file else None,
+                    "mapping_sha256": mapping_sha256,
                     "asin_count": asin_count,
                     "before": state}
+            if draft_before is not None:
+                plan['draft_before'] = draft_before
             durable_json(self.previews / (plan["preview_id"] + ".json"), plan)
             return plan
 
@@ -521,6 +635,13 @@ class Pipeline:
                 return self.task(plan["job_id"])  # Idempotent repeated clicks.
             state = self.sessions.load(plan["session_id"])
             require(state["revision"] == plan["revision"], "预览之后布局已变更，请重新预览")
+            require_legacy_full_scope(state)
+            require_legacy_full_scope(plan['before'])
+            approved = plan['before'] if 'draft_before' in plan else state
+            if plan['action'] == 'package':
+                self.product_provenance.check_product(approved)
+                if Path(plan['catalog_file']).suffix.lower() == '.xlsx':
+                    validate_previous_mapping(self, plan, approved)
             require(plan["session_id"] not in self.sessions.busy and path_key(plan["root"]) not in self.running_roots, "这个图片目录已有任务正在执行")
             self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
             self.sessions.verify(state)
@@ -529,10 +650,10 @@ class Pipeline:
             job.mkdir(exist_ok=True)
             task = {"task_id": plan["job_id"], "version": "3.0.0", "session_id": plan["session_id"], "root": plan["root"],
                     "created_at": now(), "status": "queued", "stage": "organizing", "action": plan["action"],
-                    "product": state["product"], "catalog_version": state["catalog_version"], "output": str(job),
+                    "product": approved["product"], "catalog_version": approved["catalog_version"], "output": str(job),
                     "record": str(job / "organize-record.json"), "zip_files": []}
             task["worker_pid"] = os.getpid()
-            confirmed = self.sessions.export(state, confirmed=True)
+            confirmed = self._export_confirmed_order(approved, plan)
             return self._queue_ordinary_batch(plan, task, confirmed, background=background)
 
     def _queue_ordinary_batch(self, plan, task, confirmed, *, background):
@@ -633,8 +754,7 @@ class Pipeline:
 
     def _execute(self, plan, queued=None, *, fault_after=None):
         try:
-            # Image streaming uses this same lock, so our own previews cannot hold
-            # Windows file handles open while the transaction renames a picture.
+            # Keep the in-process draft state consistent with its file transaction.
             with self.sessions.lock:
                 return self._execute_transaction(plan, queued=queued, fault_after=fault_after)
         finally:
@@ -683,6 +803,29 @@ class Pipeline:
             state = {**state, 'scope': plan['scope']}
         return self.sessions.export(state, confirmed=True)
 
+    def _shared_rename_targets(self, plan):
+        approved = plan.get('shared_rename_targets', {})
+        if not approved:
+            return {}
+        require(plan['operation'] == 'rename-only' and plan['action'] == 'organize',
+                '仅高级替换可以登记归档改名目标')
+        before = {row['id']: row for row in plan['before']['files']}
+        entries = {entry['id']: entry for entry in plan['entries']}
+        shared = {}
+        allowed = set(self.sessions.allowed(plan['before']))
+        for uid, path in approved.items():
+            row, entry = before[uid], entries[uid]
+            source, destination = Path(row['source_path']), Path(path)
+            valid_name(destination.name)
+            require(entry['old'] == str(source) and entry['new'] == plan['desired'][uid] == path
+                    and exact_sibling_rename(source, destination, allowed)
+                    and all(row[key] == entry[key] for key in ('sha256', 'size', 'file_id')),
+                    '归档改名目标与本批确认记录不一致')
+            shared[uid] = destination
+        authorized = allowed | set(shared.values()) | {Path(plan['archive_root'])}
+        require(set(map(Path, plan['allowed_roots'])) == authorized, '归档改名记录包含任务范围外的路径')
+        return shared
+
     def _execute_locked(self, plan, *, task, fault_after=None):
         job = self.task_path(plan["job_id"])
         record_path = job / "organize-record.json"
@@ -694,9 +837,9 @@ class Pipeline:
         try:
             durable_json(record_path, record)
             self.sessions.verify(plan['before'])
-            check_product = getattr(self.sessions, 'check_product', None)
-            if check_product and plan['action'] == 'package':
-                check_product(plan['before'])
+            shared_targets = self._shared_rename_targets(plan)
+            if plan['action'] == 'package':
+                self.product_provenance.check_product(plan['before'])
             transitioned = False
             try:
                 transition(record, record_path, "new", fault_after=fault_after)
@@ -708,7 +851,17 @@ class Pipeline:
                     state["archive_roots"] = list(dict.fromkeys(state["archive_roots"] + [plan["archive_root"]]))
                 state["history"].append(plan["job_id"])
                 state.update(revision=state["revision"] + 1, last_job=plan["job_id"])
-                self.sessions.verify(state)
+                if shared_targets:
+                    ordinary = []
+                    for row in state['files']:
+                        path = shared_targets.get(row['id'])
+                        if path is None:
+                            ordinary.append(row)
+                        else:
+                            check_file(row, [path])
+                    self.sessions.verify({**state, 'files': ordinary})
+                else:
+                    self.sessions.verify(state)
                 snapshot = self._export_confirmed_order(state, plan)
                 snapshot['batch_snapshot'] = plan['job_id']
                 durable_json(job / "order-after-organize-v3.json", snapshot)
@@ -776,7 +929,11 @@ class Pipeline:
             require(not new.exists(), "ZIP 交付名称已存在")
             old.rename(new)
             item.update(name=name, path=str(new))
-        write_json(output / "report.json", report)
+        # Keep the original passed receipt and the exact ZIP directory intact
+        # until the renamed receipt can replace it on the same volume.
+        updated_report = job / "package-report-pending.json"
+        durable_json(updated_report, report)
+        updated_report.replace(output / "report.json")
         task.update(status="packaged", stage="done", zip_output=str(output), packages=report["packages"],
                     zip_files=[r["path"] for r in report["packages"]], image_count=report["image_count"])
         durable_json(job / "task.json", task)
@@ -818,10 +975,9 @@ class Pipeline:
             return self._start_retry_worker(plan, task, observed, run, background=background)
 
     def _check_retry_product(self, state, plan, task):
-        check = getattr(self.sessions, 'check_retry_product', None)
-        if check:
-            selected = {row['id'] for row in plan['summary'] if row.get('slot')} if 'summary' in plan else None
-            check(state, plan.get('created_at') or task.get('created_at'), selected_ids=selected)
+        selected = {row['id'] for row in plan['summary'] if row.get('slot')} if 'summary' in plan else None
+        self.product_provenance.check_retry_product(
+            state, plan.get('created_at') or task.get('created_at'), selected_ids=selected)
         if self.retry_mapping_guard:
             self.retry_mapping_guard(plan, state)
 
@@ -877,11 +1033,11 @@ class Pipeline:
                 return replacement
 
     @contextmanager
-    def _claim_undo_work(self, task, state):
+    def _claim_undo_work(self, task, state, *, draft_already_restored=False):
         journal = self.task_path(task['task_id']) / 'task.json'
         with task_journal.worker_claim(journal, 'undo') as claimed:
             require(claimed and not undo_work_running(task), '本批正在恢复命名')
-            replacement = undo_claim(task, state, 'organize')
+            replacement = undo_claim(task, state, 'organize', committed=draft_already_restored)
             replacement['undo_worker_pid'] = os.getpid()
             task_journal.claim_transition(journal, task, replacement, durable_json)
             yield journal
@@ -911,7 +1067,8 @@ class Pipeline:
             for root in record['allowed_roots']:
                 leases.enter_context(self.sessions.lock_root(root))
             require(record["status"] in {"applied", "moving", "needs-recovery"}, "该批次尚未执行或已经撤销")
-            require(state["last_job"] == job_id or record["status"] in {"moving", "needs-recovery"}, "请先撤销较新的整理批次")
+            if record["status"] == "applied" or job_id in state["history"]:
+                require(self._undo_is_in_order(state, job_id), "请先撤销较新的整理批次")
             if record["status"] == "applied":
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
                 self.sessions.verify(state)
@@ -919,19 +1076,35 @@ class Pipeline:
                 for item in record['entries']:
                     require(Path(by_id[item['id']]['source_path']).name == Path(item['new']).name,
                             '本批整理后图片名称已有变化，请先撤销较新的改名')
-            with self._claim_undo_work(task, state) as journal:
+            plan = load_json(self.task_path(job_id) / 'plan-v3.json')
+            original_draft = None if record['status'] == 'applied' else plan.get('draft_before')
+            draft_unchanged = original_draft is not None and job_id not in state['history']
+            restored = state if draft_unchanged else original_draft or plan['before']
+            history = set(state['history'])
+            previous = set(plan['before']['history'])
+            later = history - previous - {job_id}
+            earlier_undone = previous - history
+            if later or (not record['entries'] and earlier_undone):
+                # Keep subsequent commits and never resurrect an older batch from an empty snapshot.
+                restored = copy.deepcopy(state)
+                old_paths = {entry['id']: entry['old'] for entry in record['entries']}
+                for row in restored['files']:
+                    row['source_path'] = old_paths.get(row['id'], row['source_path'])
+                restored['history'] = [uid for uid in restored['history'] if uid != job_id]
+                draft_unchanged = restored == state
+            with self._claim_undo_work(task, state, draft_already_restored=draft_unchanged) as journal:
                 changes = {}
                 try:
                     transition(record, record_path, "old")
-                    before = load_json(self.task_path(job_id) / "plan-v3.json")["before"]
-                    before["revision"] = state["revision"] + 1
-                    before["last_job"] = before["history"][-1] if before["history"] else None
-                    self.sessions.verify_recorded_files(before)
-                    self.sessions.persist(before)
+                    self.sessions.verify_recorded_files(restored)
+                    if not draft_unchanged:
+                        restored['revision'] = state['revision'] + 1
+                        restored['last_job'] = restored['history'][-1] if restored['history'] else None
+                        self.sessions.persist(restored)
                     record.update(status="undone", undone_at=now())
                     durable_json(record_path, record)
                     changes.update(status='undone', stage='undone', recovery_status='undone')
-                    return before
+                    return restored
                 except Exception as exc:
                     record["undo_error"] = str(exc)
                     if record["status"] == "moving":

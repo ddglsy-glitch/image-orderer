@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -15,7 +18,7 @@ namespace GlassBox.ImageOrderer
         private readonly string profile;
         private readonly string windowId;
         private readonly string windowRegistrationPath;
-        private readonly FileStream windowRegistration;
+        private readonly SafeFileHandle windowRegistration;
         private readonly WebView2 view = new WebView2();
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
         private const int CloseReplyTimeout = 10000;
@@ -24,14 +27,20 @@ namespace GlassBox.ImageOrderer
         private readonly Timer closeWatchdog = new Timer();
         private readonly HashSet<CoreWebView2DownloadOperation> zipDownloads =
             new HashSet<CoreWebView2DownloadOperation>();
-        private readonly HashSet<string> requestedZipDownloads = new HashSet<string>();
+        private sealed class ZipRequest
+        {
+            public readonly DateTime ExpiresAt = DateTime.UtcNow.AddMinutes(5);
+            public bool BrowserRequested;
+        }
+        private readonly Dictionary<string, ZipRequest> requestedZipDownloads = new Dictionary<string, ZipRequest>();
         private CoreWebView2 mainCore;
         private string closeRequest;
         private ClosePhase closePhase;
         private bool closePromptOpen;
         private bool closeApproved;
 
-        public OrderWindow(Uri entryPoint, string profileDirectory, string windowsDirectory = null)
+        public OrderWindow(Uri entryPoint, string profileDirectory, string windowsDirectory = null,
+                           string reservedWindowId = null, IntPtr inheritedRegistration = default(IntPtr))
         {
             if (entryPoint.Scheme != "http" || entryPoint.Host != "127.0.0.1" ||
                 entryPoint.UserInfo.Length != 0 || entryPoint.AbsolutePath != "/")
@@ -52,9 +61,7 @@ namespace GlassBox.ImageOrderer
                 if (windowRegistration != null)
                 {
                     windowRegistration.Dispose();
-                    try { File.Delete(windowRegistrationPath); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
+                    DeleteFileW(windowRegistrationPath);
                 }
             };
             closeWatchdog.Tick += (sender, args) => {
@@ -63,11 +70,73 @@ namespace GlassBox.ImageOrderer
             };
             if (windowsDirectory != null)
             {
-                var directory = Directory.CreateDirectory(Path.GetFullPath(windowsDirectory));
-                windowId = Guid.NewGuid().ToString("N");
-                windowRegistrationPath = Path.Combine(directory.FullName, windowId + ".lock");
-                windowRegistration = new FileStream(windowRegistrationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                var directory = WindowsDevicePath(windowsDirectory);
+                Guid reserved;
+                if (reservedWindowId != null)
+                {
+                    if (inheritedRegistration == IntPtr.Zero || inheritedRegistration == new IntPtr(-1) ||
+                        !Guid.TryParseExact(reservedWindowId, "N", out reserved))
+                        throw new ArgumentException("图序窗口启动登记无效。");
+                    windowId = reserved.ToString("N");
+                    windowRegistration = new SafeFileHandle(inheritedRegistration, true);
+                    if (!SetHandleInformation(windowRegistration, 1, 0)) // HANDLE_FLAG_INHERIT
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        windowRegistration.Dispose();
+                        throw new Win32Exception(error, "无法接管图序窗口登记。");
+                    }
+                }
+                else
+                {
+                    EnsureRegistrationDirectory(directory);
+                    windowId = Guid.NewGuid().ToString("N");
+                }
+                windowRegistrationPath = directory + @"\" + windowId + ".lock";
+                if (windowRegistration == null)
+                {
+                    const uint GenericWrite = 0x40000000, CreateNew = 1, NormalFile = 0x80;
+                    windowRegistration = CreateFileW(windowRegistrationPath, GenericWrite, 0, IntPtr.Zero, CreateNew, NormalFile, IntPtr.Zero);
+                    if (windowRegistration.IsInvalid)
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "无法登记图序窗口。");
+                }
             }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
+                                                        uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool CreateDirectoryW(string path, IntPtr security);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern bool DeleteFileW(string path);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(SafeFileHandle handle, uint mask, uint flags);
+
+        private static string WindowsDevicePath(string path)
+        {
+            path = path.Replace('/', '\\').TrimEnd('\\');
+            if (path.StartsWith(@"\\?\", StringComparison.Ordinal)) return path;
+            if (path.StartsWith(@"\\", StringComparison.Ordinal)) return @"\\?\UNC\" + path.Substring(2);
+            return @"\\?\" + path;
+        }
+
+        private static void EnsureRegistrationDirectory(string directory)
+        {
+            if (CreateDirectoryW(directory, IntPtr.Zero))
+                return;
+            int error = Marshal.GetLastWin32Error();
+            int separator = directory.LastIndexOf('\\');
+            if (error == 3 && separator > 6) // ERROR_PATH_NOT_FOUND
+            {
+                EnsureRegistrationDirectory(directory.Substring(0, separator));
+                if (CreateDirectoryW(directory, IntPtr.Zero)) return;
+                error = Marshal.GetLastWin32Error();
+            }
+            if (error != 183) // ERROR_ALREADY_EXISTS
+                throw new Win32Exception(error, "无法建立图序窗口登记目录。");
         }
 
         private bool IsLocal(string url)
@@ -206,12 +275,11 @@ namespace GlassBox.ImageOrderer
         private void TrackZipDownload(object sender, CoreWebView2DownloadStartingEventArgs args)
         {
             var download = args.DownloadOperation;
-            if (!IsLocal(download.Uri) || !new Uri(download.Uri).AbsolutePath.StartsWith("/api/download/", StringComparison.Ordinal))
-                return;
+            var uri = LocalZipUri(download.Uri);
+            if (uri == null) return;
             zipDownloads.Add(download);
-            foreach (var parameter in new Uri(download.Uri).Query.TrimStart('?').Split('&'))
-                if (parameter.StartsWith("request=", StringComparison.Ordinal))
-                    requestedZipDownloads.Remove(parameter.Substring("request=".Length));
+            string id = ZipRequestId(uri);
+            if (id != null) requestedZipDownloads.Remove(id);
             EventHandler<object> update = null;
             update = (operation, eventArgs) => {
                 if (download.State == CoreWebView2DownloadState.InProgress ||
@@ -224,8 +292,51 @@ namespace GlassBox.ImageOrderer
             update(download, null);
         }
 
+        private Uri LocalZipUri(string address)
+        {
+            if (!IsLocal(address)) return null;
+            var uri = new Uri(address);
+            return uri.AbsolutePath.StartsWith("/api/download/", StringComparison.Ordinal) ? uri : null;
+        }
+
+        private static string ZipRequestId(Uri uri)
+        {
+            if (uri == null) return null;
+            foreach (var parameter in uri.Query.TrimStart('?').Split('&'))
+            {
+                Guid id;
+                if (parameter.StartsWith("request=", StringComparison.Ordinal) &&
+                    Guid.TryParseExact(parameter.Substring("request=".Length), "N", out id))
+                    return id.ToString("N");
+            }
+            return null;
+        }
+
+        private void ForgetExpiredZipRequests()
+        {
+            var now = DateTime.UtcNow;
+            var expired = new List<string>();
+            foreach (var entry in requestedZipDownloads)
+                if (entry.Value.ExpiresAt <= now)
+                    expired.Add(entry.Key);
+            foreach (var id in expired) requestedZipDownloads.Remove(id);
+        }
+
+        private void RememberZipRequest(string id, bool browserRequested)
+        {
+            ForgetExpiredZipRequests();
+            ZipRequest request;
+            if (!requestedZipDownloads.TryGetValue(id, out request))
+            {
+                request = new ZipRequest();
+                requestedZipDownloads.Add(id, request);
+            }
+            request.BrowserRequested |= browserRequested;
+        }
+
         private bool HasOutstandingZipDownload()
         {
+            ForgetExpiredZipRequests();
             if (requestedZipDownloads.Count > 0)
                 return true;
             foreach (var download in zipDownloads)
@@ -263,6 +374,14 @@ namespace GlassBox.ImageOrderer
                     if ((e.Request.Uri.StartsWith("http:", StringComparison.OrdinalIgnoreCase) ||
                          e.Request.Uri.StartsWith("https:", StringComparison.OrdinalIgnoreCase)) && !IsLocal(e.Request.Uri))
                         e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+                    string id = ZipRequestId(LocalZipUri(e.Request.Uri));
+                    if (id != null) RememberZipRequest(id, true);
+                };
+                core.WebResourceResponseReceived += (s, e) => {
+                    string id = ZipRequestId(LocalZipUri(e.Request.Uri));
+                    if (id != null && e.Response != null &&
+                        (e.Response.StatusCode >= 400 || e.Response.StatusCode == 204 || e.Response.StatusCode == 205))
+                        requestedZipDownloads.Remove(id);
                 };
                 AttachDropBridge(core);
                 if (windowId != null)
@@ -292,15 +411,20 @@ namespace GlassBox.ImageOrderer
                 object kind;
                 if (message == null || !message.TryGetValue("kind", out kind))
                     return;
-                if (Object.Equals(kind, "glassbox-zip-requested") || Object.Equals(kind, "glassbox-zip-failed"))
+                if (Object.Equals(kind, "glassbox-zip-requested") || Object.Equals(kind, "glassbox-zip-failed") ||
+                    Object.Equals(kind, "glassbox-zip-status-unavailable"))
                 {
                     object value;
                     Guid id;
                     if (ReferenceEquals(core, mainCore) && message.TryGetValue("request_id", out value) &&
                         Guid.TryParseExact(value as string, "N", out id))
                     {
-                        if (Object.Equals(kind, "glassbox-zip-requested")) requestedZipDownloads.Add(id.ToString("N"));
-                        else requestedZipDownloads.Remove(id.ToString("N"));
+                        string requestId = id.ToString("N");
+                        ZipRequest request;
+                        if (Object.Equals(kind, "glassbox-zip-requested")) RememberZipRequest(requestId, false);
+                        else if (Object.Equals(kind, "glassbox-zip-failed") ||
+                                 (requestedZipDownloads.TryGetValue(requestId, out request) && !request.BrowserRequested))
+                            requestedZipDownloads.Remove(requestId);
                     }
                     return;
                 }
@@ -345,11 +469,14 @@ namespace GlassBox.ImageOrderer
         {
             try
             {
-                if (args.Length != 2 && args.Length != 3) throw new ArgumentException("请通过“启动图序”打开专用窗口");
+                if (args.Length != 2 && args.Length != 3 && args.Length != 5)
+                    throw new ArgumentException("请通过“启动图序”打开专用窗口");
                 SetProcessDpiAwarenessContext(new IntPtr(-4));
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                using (var form = new OrderWindow(new Uri(args[0]), args[1], args.Length == 3 ? args[2] : null))
+                var inherited = args.Length == 5 ? new IntPtr(Int64.Parse(args[4])) : IntPtr.Zero;
+                using (var form = new OrderWindow(new Uri(args[0]), args[1], args.Length >= 3 ? args[2] : null,
+                                                  args.Length == 5 ? args[3] : null, inherited))
                     Application.Run(form);
                 return 0;
             }

@@ -10,8 +10,35 @@ from pathlib import Path
 
 import catalog_data as base
 import task_journal
-from image_zip import InputError, load_json, require, sha256
+from image_zip import REPORT_EXT, InputError, load_json, require, sha256
 from rename_files import durable_json
+
+
+def _require_workbook_sheet(source, sheet):
+    require(sheet is None or source.suffix.lower() == '.xlsx',
+            '文本报告不支持指定工作表。请取消工作表选择，再重新预览。')
+
+
+def _verify_legacy_preview(saved, source):
+    public = saved['public']
+    try:
+        base.require_child_asin_header(public['headers'], public['asin_column'])
+    except InputError as exc:
+        raise InputError('旧报告预览的子 ASIN 列无法核验，请重新预览并选择对应列') from exc
+    try:
+        rows, _ = base.report_rows_with_sheets(source, public.get('sheet'))
+        rows = iter(rows)
+        headers = base.report_header(rows)
+        records, issues = base.clean_selected_rows(headers, rows, public['sku_column'], public['asin_column'])
+    except InputError as exc:
+        raise InputError('旧报告预览无法用当前解析规则核验，请重新预览') from exc
+
+    fields = ('seller_sku', 'asin', 'spu', 'color', 'color_key', 'source_row', 'usable')
+    data = saved['data']
+    previous = [{key: row.get(key) for key in fields} for row in data['records']]
+    require(records == previous and issues == data['issues']
+            and all(data[key] == value for key, value in base.build_index(records).items()),
+            '旧报告预览的 SKU、尺码或颜色解析已变化，请重新预览并确认实际映射')
 
 
 class Reports:
@@ -22,7 +49,8 @@ class Reports:
 
     def preview(self, source, *, sheet=None, sku_column=None, asin_column=None):
         source = Path(str(source).strip().strip('"')).resolve()
-        require(source.is_file() and source.suffix.lower() in {".txt", ".tsv", ".csv", ".xlsx"}, "请选择 TXT、TSV、CSV 或 XLSX 商品报告")
+        require(source.is_file() and source.suffix.lower() in REPORT_EXT, "请选择 TXT、TSV、CSV 或 XLSX 商品报告")
+        _require_workbook_sheet(source, sheet)
         source_hash = sha256(source)
         rows, sheets = base.report_rows_with_sheets(source, sheet)
         rows = iter(rows)
@@ -82,16 +110,18 @@ class Reports:
             require(not self.sessions.busy, "请等待当前文件操作完成后更新报告")
             saved = load_json(self.staging / (preview_id + ".json"))
             data = saved["data"]
-            if data.get("cleaner_schema", 0) < base.CLEANER_SCHEMA:
-                try:
-                    base.require_child_asin_header(saved["public"]["headers"], saved["public"]["asin_column"])
-                except InputError as exc:
-                    raise InputError("旧报告预览的子 ASIN 列无法核验，请重新预览并选择对应列") from exc
             usable_mappings = base.usable_mapping_count(data["records"], data["products"])
             require(usable_mappings, base.NO_USABLE_MAPPINGS)
-            require(sha256(data["source"]["path"]) == data["source"]["sha256"], "报告在预览后发生变化，请重新预览")
+            source = Path(data['source']['path'])
+            source_hash = data['source']['sha256']
+            require(sha256(source) == source_hash, "报告在预览后发生变化，请重新预览")
             current = self.sessions.catalog()
             require(current["version"] in {saved["previous_version"], data["version"]}, "已有其他报告更新，请重新查看差异")
+            if current['version'] != data['version']:
+                _require_workbook_sheet(source, saved['public'].get('sheet'))
+                if data.get('cleaner_schema', 0) < base.CLEANER_SCHEMA:
+                    _verify_legacy_preview(saved, source)
+                    require(sha256(source) == source_hash, '报告在复核期间发生变化，请重新预览')
             directory = self.workspace / "catalogs" / data["version"]
             directory.mkdir(parents=True, exist_ok=True)
             documents = {"catalog.json": data, "changes.json": saved["changes"], "issues.json": data["issues"],

@@ -1,7 +1,9 @@
 """Exercise SKU provenance with synthetic images and real ZIP output."""
+import json
 import os
 from pathlib import Path
 from shutil import copyfile
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,7 +13,8 @@ from zipfile import ZipFile
 from PIL import Image
 
 DEFAULT_SCRIPTS = Path(__file__).resolve().parents[1] / 'app/scripts'
-sys.path.insert(0, str(Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()))
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).resolve()
+sys.path.insert(0, str(SCRIPTS))
 
 import catalog_data
 import archive_stage
@@ -145,6 +148,207 @@ class MergeProvenanceTests(unittest.TestCase):
         task = self.preparation.start(preview['preview_id'], background=False)
         self.assertEqual(task['status'], 'merge-ready', task)
         return self.sessions.load(task['session_id'])
+
+    def case_variant_sources(self, *, independent, confirm_upper=True):
+        def activate(name, products):
+            path = self.root / f'{name}.tsv'
+            path.write_text('SKU\tASIN\n' + ''.join(f'{sku}-Red-S\t{asin}\n' for sku, asin in products), encoding='utf8')
+            return catalog_data.update_catalog(path, self.sessions.workspace)[0]['version']
+
+        upper, lower = ('A1', 'B012345671'), ('a1', 'B012345672')
+        witnessed = activate('source-cases', [upper, lower] if independent else [upper])
+        first = self.write_image(self.root / 'A1 confirmed' / 'Red-1.png', 15)
+        upper_state = self.sessions.open_root(first.parent)
+        if confirm_upper:
+            upper_state = self.sessions.confirm_product(upper_state['session_id'], upper[0])
+        if independent:
+            reduced = activate('upper-only', [upper])
+            upper_state = self.sessions.switch_catalog(upper_state['session_id'], reduced, upper_state['revision'])
+            self.assertEqual(upper_state['exact_product_catalog_version'], witnessed)
+        activate('lower-only', [lower])
+        second = self.write_image(self.root / 'a1 other' / 'Red-2.png', 72)
+        lower_state = self.sessions.open_root(second.parent)
+        lower_state = self.sessions.confirm_product(lower_state['session_id'], lower[0])
+        self.assertNotIn('exact_product_catalog_version', lower_state)
+        activate('final-upper', [upper])
+        return (first, upper_state), (second, lower_state)
+
+    def test_drop_respects_split_case_evidence_on_either_side(self):
+        (first, upper), (second, lower) = self.case_variant_sources(independent=True)
+        for (target, own), (source, other) in (((upper, first), (second, 'a1')), ((lower, second), (first, 'A1'))):
+            with self.subTest(target=target['product'], source=other):
+                original = self.start(self.slot_plan(target))
+                asin = 'B012345671' if target is upper else 'B012345672'
+                self.assert_zip(original, {asin + '.MAIN.png': own})
+                preview = self.drops.preview([str(source)], target['session_id'])
+                self.assertEqual(preview['product_conflicts'], [{'source': str(source.parent), 'product': other}])
+                applied = self.drops.apply(preview['preview_id'])['session']
+                self.assertEqual(applied['product'], '')
+                self.assertIn(other, applied['product_warning'])
+                with self.assertRaisesRegex(InputError, '补图来源款号与当前款号不同'):
+                    self.slot_plan(applied)
+                self.assertEqual(self.pipeline.task(original['task_id'])['zip_files'], original['zip_files'])
+
+    def test_existing_supplement_rechecks_earlier_source_claim_against_target_evidence(self):
+        (first, upper), (second, _) = self.case_variant_sources(independent=True, confirm_upper=False)
+
+        def source_only(state, candidate, version=None):
+            if not candidate:
+                return False
+            return self.sessions.resolve_source_product(self.sessions.catalog(state['catalog_version']),
+                                                        candidate, version) == state['product']
+
+        with patch.object(self.sessions, 'same_product', side_effect=source_only):
+            preview = self.drops.preview([str(second)], upper['session_id'])
+            self.assertEqual(preview['product_conflicts'], [])
+            applied = self.drops.apply(preview['preview_id'])['session']
+            self.assertEqual(applied['product'], 'A1')
+        refreshed = self.sessions.present_product(self.sessions.load(upper['session_id']))
+        self.assertEqual(refreshed['product'], '')
+        self.assertIn('补图来源已经确认', refreshed['product_warning'])
+        with self.assertRaisesRegex(InputError, '补图来源已经确认.*a1'):
+            self.slot_plan(refreshed)
+        self.assertTrue(first.is_file() and second.is_file())
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_merge_combines_case_evidence_before_canonicalizing_individual_sources(self):
+        (first, _), (second, _) = self.case_variant_sources(independent=True)
+        for sources in ((first.parent, second.parent), (second.parent, first.parent)):
+            with self.subTest(sources=sources):
+                preview = self.merge_plan(*sources)
+                self.assertEqual(preview['merge_product_candidates'], ['A1', 'a1'])
+                self.assertEqual(preview['merge_unresolved_sources'], [str(second.parent)])
+                self.assertEqual(preview['merge_product'], '')
+                copied = self.preparation.start(preview['preview_id'], background=False)
+                self.assertEqual(copied['status'], 'merge-ready', copied)
+                state = self.sessions.load(copied['session_id'])
+                self.assertEqual(state['product'], '')
+                with self.assertRaisesRegex(InputError, '明确款号'):
+                    self.slot_plan(state)
+
+    def test_case_aliases_without_split_evidence_still_merge_and_supplement(self):
+        (first, _), (second, _) = self.case_variant_sources(independent=False)
+        preview = self.merge_plan(first.parent, second.parent)
+        self.assertEqual(preview['merge_product_candidates'], ['A1'])
+        self.assertEqual(preview['merge_unresolved_sources'], [])
+        self.assertEqual(preview['merge_product'], 'A1')
+        copied = self.preparation.start(preview['preview_id'], background=False)
+        self.assertEqual(copied['status'], 'merge-ready', copied)
+        merged = self.sessions.load(copied['session_id'])
+        self.assert_zip(self.start(self.slot_plan(merged)), {'B012345671.MAIN.png': first})
+        self.assert_zip(self.start(self.slot_plan(merged, 'PT01')), {'B012345671.PT01.png': second})
+        target = self.write_image(self.root / 'A1 new target' / 'Red-1.png', 40)
+        inferred = self.sessions.open_root(target.parent)
+        preview = self.drops.preview([str(second)], inferred['session_id'])
+        self.assertEqual(preview['product_conflicts'], [])
+        dropped = self.drops.apply(preview['preview_id'])['session']
+        self.assertEqual(dropped['product'], 'A1')
+        layout = [{**row, 'position': 2} if row.get('drop_origin') else row for row in dropped['files']]
+        dropped = self.sessions.update(dropped['session_id'], {'revision': dropped['revision'], 'layout': layout})
+        self.assert_zip(self.start(self.slot_plan(dropped, 'PT01')), {'B012345671.PT01.png': second})
+
+    def test_source_catalog_keeps_distinct_case_siblings_out_of_reopen_merge_and_drop(self):
+        report = self.root / 'two-siblings.tsv'
+        report.write_text('SKU\tASIN\nA1-Red-S\tB012345671\na1-Red-S\tB012345672\n', encoding='utf8')
+        old, _ = catalog_data.update_catalog(report, self.sessions.workspace)
+        main = self.write_image(self.root / 'A1 first source' / 'Red-1.png', 21)
+        other = self.write_image(self.root / 'A1 second source' / 'Red-2.png', 31)
+        for source in (main, other):
+            original = self.sessions.open_root(source.parent)
+            confirmed = self.sessions.confirm_product(original['session_id'], 'A1')
+            self.assertEqual(confirmed['catalog_version'], old['version'])
+        historical = self.start_merge(main.parent, other.parent)
+        self.assertEqual(historical['product'], 'A1')
+        published = self.start(self.slot_plan(historical))
+        self.assert_zip(published, {'B012345671.MAIN.png': main})
+
+        report = self.root / 'only-other-sibling.tsv'
+        report.write_text('SKU\tASIN\na1-Red-S\tB012345672\n', encoding='utf8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+
+        # An older merge could have incorrectly resolved the initial A1
+        # evidence against the then-current a1 report before publishing copies.
+        with patch.object(self.sessions, 'resolve_source_product',
+                          side_effect=lambda catalog, product, version: catalog_data.resolve_product(catalog, product)):
+            wrongly_inherited = self.start_merge(main.parent, other.parent)
+        self.assertEqual(wrongly_inherited['product'], 'a1')
+        self.assertIn('A1', self.sessions.present_product(wrongly_inherited)['product_warning'])
+        with self.assertRaisesRegex(InputError, 'A1'):
+            self.slot_plan(wrongly_inherited)
+
+        for folder in (main.parent, Path(historical['root']), Path(wrongly_inherited['root'])):
+            with self.subTest(reopened=folder):
+                preview = self.drops.preview([str(folder)])
+                reopened = self.drops.apply(preview['preview_id'], 'new')['session']
+                self.assertEqual(reopened['product'], '')
+                with self.assertRaisesRegex(InputError, '(?:明确|重新确认)款号'):
+                    self.slot_plan(reopened)
+        self.assert_zip(self.pipeline.task(published['task_id']), {'B012345671.MAIN.png': main})
+
+        planned = self.merge_plan(main.parent, other.parent)
+        self.assertEqual(planned['merge_product'], '')
+        self.assertEqual(set(planned['merge_unresolved_sources']), {str(main.parent), str(other.parent)})
+        copied = self.preparation.start(planned['preview_id'], background=False)
+        self.assertEqual(copied['status'], 'merge-ready')
+        with self.assertRaisesRegex(InputError, '明确款号'):
+            self.slot_plan(self.sessions.load(copied['session_id']))
+
+        destination = self.write_image(self.root / 'a1 target' / 'Red-8.png', 81)
+        target = self.sessions.open_root(destination.parent)
+        self.assertEqual(target['product'], 'a1')
+        before = self.drops.preview([str(main)], target['session_id'])
+        self.assertEqual(before['product_conflicts'], [{'source': str(main.parent), 'product': 'A1'}])
+        received = self.drops.apply(before['preview_id'])['session']
+        self.assertIn('A1', received['product_warning'])
+        with self.assertRaisesRegex(InputError, 'A1'):
+            self.slot_plan(received)
+
+    def test_inherited_and_merged_drafts_retain_their_sources_exact_case_across_switches(self):
+        report = self.root / 'independent-products.tsv'
+        report.write_text('SKU\tASIN\nA1-Red-S\tB012345671\na1-Red-S\tB012345672\n', encoding='utf8')
+        original, _ = catalog_data.update_catalog(report, self.sessions.workspace)
+        main = self.write_image(self.root / 'A1 main source' / 'Red-1.png', 35)
+        alternate = self.write_image(self.root / 'A1 alternate source' / 'Red-2.png', 55)
+        for path in (main, alternate):
+            draft = self.sessions.open_root(path.parent)
+            self.sessions.confirm_product(draft['session_id'], 'A1')
+
+        only_a1 = self.root / 'a1-exact-only.tsv'
+        only_a1.write_text('SKU\tASIN\nA1-Red-S\tB012345673\n', encoding='utf8')
+        intermediate, _ = catalog_data.update_catalog(only_a1, self.sessions.workspace)
+        inherited = self.sessions.open_root(main.parent)
+        plan = self.merge_plan(main.parent, alternate.parent)
+        self.assertEqual(plan['merge_exact_catalog_version'], original['version'])
+        job = self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(job['status'], 'merge-ready', job)
+        merged = self.sessions.load(job['session_id'])
+        reopened = self.sessions.open_root(merged['root'])
+        for draft in (inherited, merged, reopened):
+            self.assertEqual(draft['product'], 'A1')
+            self.assertEqual(draft['catalog_version'], intermediate['version'])
+
+        only_other = self.root / 'other-only.tsv'
+        only_other.write_text('SKU\tASIN\na1-Red-S\tB012345672\n', encoding='utf8')
+        target, _ = catalog_data.update_catalog(only_other, self.sessions.workspace)
+        for draft in (inherited, merged, reopened):
+            with self.subTest(proof=draft['product_proof']['kind'], sid=draft['session_id']):
+                sid = draft['session_id']
+                with self.assertRaisesRegex(InputError, '精确款号 A1'):
+                    self.sessions.switch_preview(sid, target['version'])
+                with self.assertRaisesRegex(InputError, '精确款号 A1'):
+                    self.sessions.switch_catalog(sid, target['version'], draft['revision'])
+                self.assert_zip(self.start(self.slot_plan(draft)), {'B012345673.MAIN.png': main})
+
+    def test_source_catalog_allows_an_unambiguous_product_spelling_change(self):
+        source = self.write_image(self.root / 'A1 source' / 'Red-1.png', 22)
+        old = self.sessions.open_root(source.parent)
+        self.sessions.confirm_product(old['session_id'], 'A1')
+        report = self.root / 'new-spelling.tsv'
+        report.write_text('SKU\tASIN\na1-Red-S\tB012345679\n', encoding='utf8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+        state = self.sessions.open_root(source.parent)
+        self.assertEqual(state['product'], 'a1')
+        self.assert_zip(self.start(self.slot_plan(state)), {'B012345679.MAIN.png': source})
 
     def test_resume_cannot_reauthorize_inherited_sku_after_adding_a_photo(self):
         state, _ = self.merged()
@@ -617,6 +821,101 @@ class MergeProvenanceTests(unittest.TestCase):
         rows = [{**row, 'position': 2 if row.get('drop_origin') else 1} for row in state['files']]
         state = self.sessions.update(state['session_id'], {'revision': state['revision'], 'layout': rows})
         return state, source, main, supplemental
+
+    def retained_cli(self, entry, command, *args, expect=0):
+        result = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / entry),
+                                 command, '--workspace', str(self.sessions.workspace), *map(str, args)],
+                                capture_output=True, text=True, encoding='utf8', timeout=20)
+        self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def retained_session_options(self, entry, sid):
+        options = ('--session', sid)
+        return options if entry == 'workflow.py' else (*options, '--output-root', self.output)
+
+    def test_retained_output_refuses_known_wrong_product_supplements_and_allows_organize(self):
+        main = self.write_image(self.root / 'A1 target' / 'Red-1.png', 15)
+        supplemental = self.write_image(self.root / 'B2 source' / 'Red-2.png', 70)
+        source = self.sessions.open_root(supplemental.parent)
+        self.sessions.confirm_product(source['session_id'], 'B2')
+        target = self.sessions.open_root(main.parent)
+        sid = target['session_id']
+        drop = self.drops.preview([str(supplemental)], sid)
+        self.assertTrue(drop['product_conflicts'])
+        state = self.drops.apply(drop['preview_id'])['session']
+        rows = [{**row, 'position': 2 if row.get('drop_origin') else 1} for row in state['files']]
+        confirmed = self.sessions.update(sid, {'revision': state['revision'], 'layout': rows})
+        before = self.sessions.file(sid).read_bytes()
+        photos = {Path(row['source_path']): Path(row['source_path']).read_bytes() for row in confirmed['files']}
+        for entry in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py'):
+            with self.subTest(entry=entry):
+                options = self.retained_session_options(entry, sid)
+                for command in ('preview', 'run'):
+                    rejected = self.retained_cli(entry, command, *options, expect=2)
+                    self.assertIn('补图来源款号与当前款号不同（B2）', rejected['error'])
+                allowed = self.retained_cli(entry, 'preview', *options, '--only-organize')
+                self.assertEqual(allowed['action'], 'organize')
+        self.assertEqual(self.sessions.file(sid).read_bytes(), before)
+        self.assertEqual({path: path.read_bytes() for path in photos}, photos)
+        self.assertFalse(list(self.sessions.workspace.rglob('*.zip')))
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_retained_frozen_outputs_recheck_a_later_source_confirmation_before_rename(self):
+        target, source, _, supplemental = self.supplement_without_source_product()
+        sid = target['session_id']
+        entries = ('workflow.py', 'workflow_v31.py', 'workflow_v32.py')
+        plans = {entry: self.retained_cli(entry, 'preview', *self.retained_session_options(entry, sid)) for entry in entries}
+        self.sessions.confirm_product(source['session_id'], 'B2')
+        draft = self.sessions.file(sid)
+        before = draft.read_bytes()
+        photos = {Path(row['source_path']): Path(row['source_path']).read_bytes() for row in target['files']}
+        for entry in entries[1:]:
+            with self.subTest(entry=entry):
+                rejected = self.retained_cli(entry, 'run', '--preview-id', plans[entry]['preview_id'], expect=2)
+                self.assertIn('补图来源已经确认其他款号（B2）', rejected['error'])
+        code = '''
+import sys
+sys.path.insert(0, sys.argv[1])
+from pipeline_v3 import Pipeline
+from session_v3 import Sessions
+from image_zip import InputError
+try:
+    Pipeline(Sessions(sys.argv[2])).start(sys.argv[3], background=False)
+except InputError as exc:
+    print(str(exc))
+    raise SystemExit(2)
+'''
+        result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', code, str(SCRIPTS),
+                                 str(self.sessions.workspace), plans['workflow.py']['preview_id']],
+                                capture_output=True, text=True, encoding='utf8', timeout=20)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('补图来源已经确认其他款号（B2）', result.stdout)
+        for entry in entries:
+            with self.subTest(entry=entry):
+                rejected = self.retained_cli(entry, 'run', *self.retained_session_options(entry, sid), expect=2)
+                self.assertIn('补图来源已经确认其他款号（B2）', rejected['error'])
+                self.assertFalse((self.pipeline.task_path(plans[entry]['job_id']) / 'task.json').exists())
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertEqual({path: path.read_bytes() for path in photos}, photos)
+        self.assertFalse(list(self.output.iterdir()))
+
+        self.sessions.confirm_product(sid, 'A1')
+        result = self.retained_cli('workflow_v32.py', 'run', '--session', sid, '--output-root', self.output)
+        with ZipFile(result['zip_files'][0]) as archive:
+            self.assertEqual(archive.read('B012345671.PT01.png'), supplemental.read_bytes())
+
+    def test_retained_output_preserves_a_plain_inferred_product(self):
+        for entry in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py'):
+            with self.subTest(entry=entry):
+                source = self.write_image(self.root / Path(entry).stem / 'A1 source' / 'Red.png', 65)
+                content = source.read_bytes()
+                state = self.sessions.open_root(source.parent)
+                self.assertNotIn('product_proof', state)
+                result = self.retained_cli(entry, 'run', *self.retained_session_options(entry, state['session_id']))
+                self.assertEqual(result['status'], 'packaged', result)
+                with ZipFile(result['zip_files'][0]) as archive:
+                    self.assertEqual(archive.namelist(), ['B012345671.MAIN.png'])
+                    self.assertEqual(archive.read(archive.namelist()[0]), content)
 
     def test_later_verified_supplement_source_stops_open_and_new_previews(self):
         target, source, main, supplemental = self.supplement_without_source_product()

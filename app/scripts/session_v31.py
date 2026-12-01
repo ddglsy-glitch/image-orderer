@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import catalog_data
-from image_zip import color_key, load_json, require
+from image_zip import InputError, color_key, load_json, require
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions, slot
 
@@ -38,8 +38,8 @@ class Sessions(LegacySessions):
         state.setdefault("drag_behavior", "insert")
         super().persist(state)
 
-    def update(self, session_id, payload):
-        with self.lock:
+    def update(self, session_id, payload, *, save=True):
+        with self.lock, self.lock_session(session_id):
             require(session_id not in self.busy, "该任务正在执行，请稍候")
             state = self.load(session_id)
             require(payload.get("revision") == state["revision"], "页面数据已过期，请重新载入任务")
@@ -62,19 +62,19 @@ class Sessions(LegacySessions):
             version = payload.get("catalog_version", state["catalog_version"])
             if version:
                 self.catalog(version)
-            product = payload.get("product", state["product"])
-            if product and (product != state["product"] or version != state["catalog_version"]):
-                product = catalog_data.resolve_product(self.catalog(version), product)
+            product = self.update_product(state, payload, version)
             extra = payload.get("extra_colors", state["extra_colors"])
             require(isinstance(extra, list) and all(isinstance(c, str) and color_key(c) for c in extra), "新增颜色无效")
             behavior = payload.get("drag_behavior", state["drag_behavior"])
             require(behavior in {"insert", "swap"}, "未知拖动方式")
             state.update(product=product, catalog_version=version, extra_colors=list(dict.fromkeys(extra)),
-                         revision=state["revision"] + 1, drag_behavior=behavior,
+                         drag_behavior=behavior,
                          mode="click" if payload.get("mode") == "click" else "drag",
                          display="slots" if payload.get("display") == "slots" else "numbers",
                          active_color=payload.get("active_color", state.get("active_color")))
-            self.persist(state)
+            if save:
+                state["revision"] += 1
+                self.persist(state)
             return state
 
     def export(self, state, *, confirmed=False):
@@ -96,13 +96,84 @@ class Sessions(LegacySessions):
             durable_json(self.workspace / "preferences-v31.json", data)
             return data
 
+    @staticmethod
+    def product_evidence(draft, product):
+        if product and product == draft['product'] and draft.get('exact_product_catalog_version'):
+            return product, draft['exact_product_catalog_version']
+        proof = draft.get('product_proof') or {}
+        if product and proof.get('product') == product:
+            return proof.get('confirmed_product', product), proof.get('confirmed_catalog_version', draft['catalog_version'])
+        return product, draft['catalog_version']
+
+    def _exact_product_catalog_version(self, state, catalog):
+        product = state['product']
+        if not product:
+            return None
+        if witness := state.get('exact_product_catalog_version'):
+            return witness
+        if catalog_data.distinct_product_spellings(catalog, product):
+            return catalog.get('version')
+        source_product, source_version = self.product_evidence(state, product)
+        if source_product == product and source_version != catalog.get('version') and self._distinct_source_spelling(product, source_version):
+            return source_version
+        return None
+
+    def product_for_report_switch(self, state, current, old):
+        if self._exact_product_catalog_version(state, old):
+            product = state['product']
+            require(product in current['products'],
+                    f'新报告缺少已确认的精确款号 {product}，旧报告中的大小写同名款不同，请核对商品报告')
+        return catalog_data.product_for_catalog_switch(old, current, state["product"])
+
+    def _distinct_source_spelling(self, product, source_version):
+        if not product or not source_version:
+            return False
+        try:
+            return catalog_data.distinct_product_spellings(self.catalog(source_version), product)
+        except InputError:
+            return False
+
+    def resolve_source_product(self, catalog, product, source_version):
+        previous = self.catalog(source_version) if source_version else {}
+        return catalog_data.product_for_catalog_switch(previous, catalog, product)
+
+    def _product_proof(self, state):
+        return state.get("product_proof")
+
+    def update_product(self, state, payload, version):
+        previous = state["product"]
+        product = payload.get("product", previous)
+        if product != previous:
+            if product:
+                product = catalog_data.resolve_product(self.catalog(version), product)
+            if product != previous:
+                state.pop("exact_product_catalog_version", None)
+        elif product and version != state["catalog_version"]:
+            old = self.catalog(state["catalog_version"]) if state["catalog_version"] else {}
+            current = self.catalog(version)
+            product = self.product_for_report_switch(state, current, old)
+            witness = self._exact_product_catalog_version(state, old)
+            if witness or catalog_data.distinct_product_spellings(current, product):
+                state["exact_product_catalog_version"] = witness or version
+            proof = self._product_proof(state)
+            if proof and proof["product"] == previous:
+                if proof["kind"] == "manual":
+                    confirmed, source_version = self.product_evidence(state, previous)
+                    require(self.resolve_source_product(current, confirmed, source_version) == product,
+                            "新报告与原来确认的款号不同，请重新确认")
+                    state["product_proof"] = {**proof, "product": product, "confirmed_product": confirmed,
+                                              "confirmed_catalog_version": source_version}
+                elif product != previous:
+                    state["product_proof"] = {**proof, "product": product}
+        return product
+
     def switch_preview(self, session_id, version=None):
         state = self.load(session_id)
         current = self.catalog(version)
         require(current["version"], "尚未导入商品报告")
         old = self.catalog(state["catalog_version"]) if state["catalog_version"] else {}
         if state["product"]:
-            catalog_data.product_for_catalog_switch(old, current, state["product"])
+            self.product_for_report_switch(state, current, old)
         changes = catalog_data.diff_catalog(old, current)
         return {"session_id": session_id, "revision": state["revision"], "version": current["version"],
                 "source": current["source"], "changes": {k: len(v) for k, v in changes.items()},
@@ -110,7 +181,7 @@ class Sessions(LegacySessions):
 
     def switch_catalog(self, session_id, version, revision):
         require(isinstance(version, str) and version, "确认切换时必须指定预览返回的数据版本")
-        with self.lock:
+        with self.lock, self.lock_session(session_id):
             self.switch_preview(session_id, version)
             state = self.load(session_id)
             return self.update(session_id, {"revision": revision, "catalog_version": version,

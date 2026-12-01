@@ -13,7 +13,6 @@ from pathlib import Path
 
 import image_zip
 import task_journal
-from catalog_data import resolve_product
 from image_zip import InputError, load_json, require, sha256
 from pipeline_v3 import transition, process_alive
 from pipeline_v32 import copy_verified
@@ -194,42 +193,32 @@ class Preparation:
         product = (active['product'] if active else '') or infer_product(data, root.name)
         colors = list(data['products'].get(product, {}).get('colors', {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + data['all_colors']))
-        hints, rows = self.sessions.hints(), []
+        rows, inferred = [], []
         for path in photos:
             require(path.resolve().is_relative_to(root), '源目录包含外部图片链接，请选择实际目录')
-            digest, file_id = sha256(path), identity(path)
+            digest, file_id, size = sha256(path), identity(path), path.stat().st_size
             old = by_path.get(path_key(path))
             color, candidates = infer_color_match(path.name, known)
-            if old and old['file_id'] == file_id and old['sha256'] == digest:
+            reuse = old and old['file_id'] == file_id and old['size'] == size and old['sha256'] == digest
+            if reuse:
                 color, candidates = old['color'], old.get('color_candidates', candidates)
-            else:
-                hint = self.sessions.color_hint(path, digest, hints)
-                if hint:
-                    if hint['ambiguous']:
-                        color, candidates = None, hint['color_candidates']
-                    elif hint['color']:
-                        color = hint['color']
-            row = {'id': uuid.uuid4().hex, 'source': str(path), 'size': path.stat().st_size,
+            row = {'id': uuid.uuid4().hex, 'source': str(path), 'size': size,
                    'sha256': digest, 'file_id': file_id, 'color': color, 'product': product}
             if not color and candidates:
                 row['color_candidates'] = candidates
             rows.append(row)
+            if not reuse:
+                inferred.append(row)
+        self.sessions.restore_source_colors(inferred, path_field='source')
         return root, rows, len(paths) - len(photos), states
 
     def _merge_products(self, scans, active_session, catalog):
         candidates = set()
         unresolved = []
         source_product = getattr(self.sessions, 'merge_source_product', None)
-        manual_claims = self.sessions.manual_source_claims(row for _, rows, _, _ in scans for row in rows)
-
-        def canonical(products):
-            result = set()
-            for product in products:
-                try:
-                    result.add(resolve_product(catalog, product))
-                except InputError:
-                    result.add(product)
-            return result
+        evidence_by_root = []
+        manual_claims = self.sessions.manual_source_claims(
+            (row for _, rows, _, _ in scans for row in rows), include_catalog_version=True)
 
         for root, rows, _, states in scans:
             if not rows:
@@ -258,37 +247,73 @@ class Preparation:
                           if (state.get('product_proof') or {}).get('kind') == 'manual'
                           and state.get('input_mode') != 'selected-files' and Path(state['root']) != root
                           and Path(state['root']).is_relative_to(root)}
-                verified_nested = {path_key(folder): product for folder in nested
-                                   if (product := self.sessions.supplement_source_product(folder, catalog))}
-                candidates.update(canonical(verified_nested.values()))
-            root_products = {product for product in proofs if product}
+                verified_nested = {path_key(folder): evidence for folder in sorted(nested, key=path_key)
+                                   if (evidence := self.sessions.supplement_source_product(folder, catalog))[0]}
+            root_products = {self.sessions.product_evidence(state, product)
+                             for state, product in zip(considered, proofs) if product}
             if not root_products and '' in proofs:
-                unresolved.append(str(root))
+                if str(root) not in unresolved:
+                    unresolved.append(str(root))
             elif not root_products:
                 prepared = self.sessions.find_merge_products(root, rows)
-                if prepared == []:
+                if prepared == [] and str(root) not in unresolved:
                     unresolved.append(str(root))
                 if prepared is not None:
                     root_products.update(prepared)
                 else:
                     product = infer_product(catalog, root.name)
                     if product:
-                        root_products.add(product)
-            canonical_root = canonical(root_products)
-            candidates.update(canonical_root)
+                        root_products.add((product, catalog['version']))
+            partial = set()
             if not explicit_root:
                 # A partial claim can expose a mismatch. Complete nested sources
                 # already contribute their product, as before.
-                partial = set()
                 for row in rows:
                     claim = manual_claims.get(path_key(row['source']))
-                    if claim and not (claim['full_root'] and verified_nested.get(path_key(claim['root'])) == claim['product']):
-                        partial.add(claim['product'])
-                conflicting = canonical(partial) - canonical_root
-                if conflicting and str(root) not in unresolved:
-                    unresolved.append(str(root))
-                candidates.update(conflicting)
-        return sorted(candidates, key=lambda product: (product.casefold(), product)), unresolved
+                    if claim:
+                        evidence = claim['product'], claim['catalog_version']
+                        if not (claim['full_root'] and verified_nested.get(path_key(claim['root'])) == evidence):
+                            partial.add(evidence)
+            evidence_by_root.append((root, root_products, set(verified_nested.values()), partial))
+
+        # A proof from any source can establish that spellings from the same
+        # case-insensitive family are distinct. Compare raw evidence before aliases.
+        spellings = {}
+        exact_sources = {}
+        for _, whole, nested, partial in evidence_by_root:
+            for product, version in whole | nested | partial:
+                spellings.setdefault(product.casefold(), set()).add(product)
+                if self.sessions._distinct_source_spelling(product, version):
+                    exact_sources.setdefault(product, set()).add(version)
+        independent = {product.casefold() for product in exact_sources
+                       if len(spellings[product.casefold()]) > 1}
+
+        def canonical(products, root):
+            result = set()
+            for product, version in products:
+                try:
+                    if product.casefold() in independent:
+                        require(product in catalog['products'], '新报告缺少来源的精确款号')
+                        result.add(product)
+                    else:
+                        result.add(self.sessions.resolve_source_product(catalog, product, version))
+                except InputError:
+                    result.add(product)
+                    if version and str(root) not in unresolved:
+                        unresolved.append(str(root))
+            return result
+
+        for root, whole, nested, partial in evidence_by_root:
+            canonical_root = canonical(whole, root)
+            candidates.update(canonical_root | canonical(nested, root))
+            conflicting = canonical(partial, root) - canonical_root
+            if conflicting and str(root) not in unresolved:
+                unresolved.append(str(root))
+            candidates.update(conflicting)
+        choices = sorted(candidates, key=lambda product: (product.casefold(), product))
+        unresolved = [str(root) for root, *_ in evidence_by_root if str(root) in unresolved]
+        witnesses = exact_sources.get(choices[0], ()) if len(choices) == 1 and not unresolved else ()
+        return choices, unresolved, min(witnesses, default=None)
 
     def prepare(self, mode, *, sources=None, root=None, output_root=None, suffix='-', session_id=None):
         require(mode in {'merge', 'suffix'}, '未知文件夹准备方式')
@@ -345,8 +370,9 @@ class Preparation:
                     'session_revisions': {sid: s['revision'] for sid, s in states.items()}, 'created_at': now()}
             if mode == 'merge':
                 catalog = self.sessions.catalog()
-                candidates, unresolved = self._merge_products(scans, session_id, catalog)
+                candidates, unresolved, exact_version = self._merge_products(scans, session_id, catalog)
                 plan.update(merge_product_candidates=candidates, merge_catalog_version=catalog['version'],
+                            merge_exact_catalog_version=exact_version,
                             merge_unresolved_sources=unresolved,
                             merge_product='' if unresolved else resolve_merge_product(catalog, candidates))
             durable_json(self.plans / (plan['preview_id'] + '.json'), plan)
@@ -379,8 +405,9 @@ class Preparation:
             for root in roots:
                 rows = [row for row in plan['rows'] if Path(row['source']).is_relative_to(root)]
                 scans.append((root, rows, 0, self._states([row['source'] for row in rows])))
-            candidates, unresolved = self._merge_products(scans, plan['session_id'], catalog)
-            require(candidates == plan['merge_product_candidates'] and unresolved == plan['merge_unresolved_sources'],
+            candidates, unresolved, exact_version = self._merge_products(scans, plan['session_id'], catalog)
+            require(candidates == plan['merge_product_candidates'] and unresolved == plan['merge_unresolved_sources']
+                    and plan.setdefault('merge_exact_catalog_version', exact_version) == exact_version,
                     '合并来源的款号依据已变化，请重新预览')
 
     def start(self, preview_id, *, background=True):
@@ -522,6 +549,7 @@ class Preparation:
             state = self.sessions.open_root(final, session_id=session_id,
                                             merge_products=[] if plan['merge_unresolved_sources'] else candidates,
                                             merge_catalog_version=plan.get('merge_catalog_version'), merge_output_files=files,
+                                            merge_exact_catalog_version=plan.get('merge_exact_catalog_version'),
                                             merge_colors=plan['rows'])
         require(path_key(state['root']) == path_key(final) and photo_inventory(state['files']) == inventory,
                 '合并草稿的图片已变化，请打开核对后继续')

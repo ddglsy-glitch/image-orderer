@@ -106,7 +106,7 @@ internal static class NativeDropProbe
         Application.SetCompatibleTextRenderingDefault(false);
         int result = 2;
         var cases = new JavaScriptSerializer().Deserialize<List<Dictionary<string,object>>>(File.ReadAllText(args[2]));
-        using (var form = new OrderWindow(new Uri(args[0]), args[1]))
+        using (var form = new OrderWindow(new Uri(args[0]), args[1], args.Length > 5 ? args[5] : null))
         {
             form.WindowState = FormWindowState.Normal;
             form.Size = new Size(920, 570);

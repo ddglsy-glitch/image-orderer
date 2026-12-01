@@ -14,6 +14,7 @@ import local_app_v3 as legacy
 import local_app_v32 as previous
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
+from launch_support import runtime_process_fields
 from pipeline_v33 import Pipeline
 from preparation_v33 import Preparation
 from rename_files import durable_json
@@ -132,11 +133,7 @@ class Handler(previous.Handler):
                 require(plan.get('operation') == 'export-only', '这不是按位置输出预览')
                 self.server.pipeline.exports.validate(plan)
                 result = self.server.pipeline.exports.manifest(plan)
-                directory = self.server.sessions.file(plan['session_id']).parent / 'exports'
-                directory.mkdir(exist_ok=True)
-                name = '按位置确认清单-' + secrets.token_hex(4) + '.json'
-                durable_json(directory / name, result)
-                self.send_data(result, filename=name)
+                self.send_order(result, plan, '按位置确认单-v5')
                 return
             self.send_data(result)
         except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
@@ -148,7 +145,7 @@ def serve(workspace, *, port=0, runtime=None, server_type=LocalServer):
     if runtime:
         runtime = Path(runtime)
         runtime.parent.mkdir(parents=True, exist_ok=True)
-        durable_json(runtime, {'port': server.server_port, 'token': server.token, 'pid': os.getpid(),
+        durable_json(runtime, {'port': server.server_port, 'token': server.token, **runtime_process_fields(),
                               'workspace': str(server.sessions.workspace), 'version': server.version})
     try:
         server.serve_forever(poll_interval=.2)

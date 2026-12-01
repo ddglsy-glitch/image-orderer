@@ -34,10 +34,10 @@ def merge_product_candidates(plan):
     return sorted(products, key=lambda product: (product.casefold(), product))
 
 
-def resolve_merge_product(catalog, candidates):
+def resolve_merge_product(catalog, candidates, source_catalog=None):
     if len(candidates) == 1:
         try:
-            return catalog_data.resolve_product(catalog, candidates[0])
+            return catalog_data.product_for_catalog_switch(source_catalog or {}, catalog, candidates[0])
         except InputError:
             pass
     return ''
@@ -88,33 +88,37 @@ def _proof_covers(state, proof, allowed):
 class Sessions(BaseSessions):
     version = VERSION
 
+    def _read_saved_draft(self, session_id):
+        return super().load(session_id)
+
     def load(self, session_id):
-        # Recover old false-negative rows only after verifying their recorded identity.
-        # Keep the exact color, slot (including an intentional empty slot), order and scope.
         with self.lock:
-            state = super().load(session_id)
+            state = self._read_saved_draft(session_id)
             if not any(row.get('preview_error') == LEGACY_ERROR for row in state['files']):
                 return state
             with self.lock_root(state['root'], required=False) as owned:
                 if not owned:
                     return state
-                state = super().load(session_id)
-                pending = [row for row in state['files'] if row.get('preview_error') == LEGACY_ERROR]
-                if not pending or self.has_unfinished_batch(session_id):
-                    return state
-                allowed = self.allowed(state)
-                try:
-                    self.require_recovered_sources(allowed)
-                except InputError:
-                    # The recorded path can be temporarily absent during an interrupted original-file move.
-                    return state
-                for row in pending:
-                    path = check_file(row, allowed)
-                    result = inspect_image(path)
-                    row.update(supported=result['supported'], preview_error=result['preview_error'])
-                state['revision'] += 1
-                self.persist(state)
-                return state
+                return self._repair_legacy_previews(self._read_saved_draft(session_id))
+
+    def _repair_legacy_previews(self, state):
+        # The caller holds the source lock. Preserve the exact saved layout.
+        pending = [row for row in state['files'] if row.get('preview_error') == LEGACY_ERROR]
+        if not pending or self.has_unfinished_batch(state['session_id']):
+            return state
+        allowed = self.allowed(state)
+        try:
+            self.require_recovered_sources(allowed)
+        except InputError:
+            # The recorded path can be temporarily absent during an interrupted original-file move.
+            return state
+        for row in pending:
+            path = check_file(row, allowed)
+            result = inspect_image(path)
+            row.update(supported=result['supported'], preview_error=result['preview_error'])
+        state['revision'] += 1
+        self.persist(state)
+        return state
 
     def persist(self, state):
         path = self.file(state['session_id'])
@@ -217,9 +221,10 @@ class Sessions(BaseSessions):
             return None
         record = self._merge_record(root)
         if not record:
-            return [], []
+            return [], [], None
         plan, files = record
-        return merge_product_candidates(plan), files
+        version = plan.get('merge_exact_catalog_version') or plan.get('merge_catalog_version')
+        return merge_product_candidates(plan), files, version
 
     def _merged_originals(self, root):
         record = self._merge_record(root)
@@ -264,10 +269,10 @@ class Sessions(BaseSessions):
     def find_merge_products(self, root, rows):
         origin = self._resolved_merge_origin(root)
         if origin is not None:
-            products, files = origin
+            products, files, version = origin
             inventory = photo_inventory(files)
             if len(rows) == len(files) and photo_inventory(rows, 'source') == inventory:
-                return products
+                return [(product, version) for product in products]
             return []
         return None
 
@@ -298,14 +303,15 @@ class Sessions(BaseSessions):
             return ''
         return self._verified_product(state, state['product_proof'])
 
-    def _confirmed_origin(self, root, inherited_products=(), *, automatic_state=None):
+    def _confirmed_origin(self, root, inherited_products=(), *, inherited_version=None, automatic_state=None):
         latest = None
         ambiguous_legacy = False
         for state in self._root_drafts(root):
             proof = state.get('product_proof')
             if not proof:
                 if automatic_state is None and state['product']:
-                    inferred = resolve_merge_product(self.catalog(state['catalog_version']), inherited_products)
+                    inferred = self._resolve_inherited_product(self.catalog(state['catalog_version']),
+                                                               inherited_products, inherited_version)
                     ambiguous_legacy |= state['product'] != inferred
                 continue
             if proof['kind'] != 'manual' or not proof['full_root']:
@@ -313,21 +319,22 @@ class Sessions(BaseSessions):
             if latest is None or proof['confirmed_at'] > latest['product_proof']['confirmed_at']:
                 latest = state
         if latest is None:
-            return ([], []) if ambiguous_legacy else None
+            return ([], [], None) if ambiguous_legacy else None
         product = self._confirmed_whole_product(latest)
         if not product:
-            return [], []
+            return [], [], None
+        product, version = self.product_evidence(latest, product)
         if automatic_state is not None:
-            return None if self.same_product(automatic_state, product) else ([], [])
+            return None if self.same_product(automatic_state, product, version) else ([], [], None)
         root = Path(root).resolve()
         files = [row for row in latest['files'] if Path(row['source_path']).resolve().is_relative_to(root)]
-        return [product], _evidence_rows(files)
+        return [product], _evidence_rows(files), version
 
     def _resolved_merge_origin(self, root):
         origin = self._merge_origin(root)
         if origin is None:
             return None
-        confirmed = self._confirmed_origin(root, origin[0])
+        confirmed = self._confirmed_origin(root, origin[0], inherited_version=origin[2])
         return confirmed if confirmed is not None else origin
 
     def _product_proof(self, state):
@@ -335,8 +342,8 @@ class Sessions(BaseSessions):
             return state['product_proof']
         origin = self._merge_origin(state['root'])
         if origin is not None:
-            products, files = origin
-            product = resolve_merge_product(self.catalog(state['catalog_version']), products)
+            products, files, version = origin
+            product = self._resolve_inherited_product(self.catalog(state['catalog_version']), products, version)
             return {'kind': 'merge', 'product': product, 'files': files, 'full_root': True}
         # Older drafts could inherit a whole-folder SKU from a single shared
         # photo. The hint is not evidence of confirmation for that draft.
@@ -377,6 +384,7 @@ class Sessions(BaseSessions):
                     break
                 links_by_source.setdefault(path_key(parent), []).append((image, image, 'nested', ''))
         destination_proof = proof if proof and proof['kind'] == 'manual' else None
+        destination_evidence = self.product_evidence(state, state['product'])
         source_proofs = []
         drafts = []
         for path in self.session_paths():
@@ -392,13 +400,14 @@ class Sessions(BaseSessions):
                             if fingerprint in selected and not selected[fingerprint]:
                                 selected[fingerprint] = row['drop_origin']
                     if candidate and candidate['kind'] == 'manual' and not candidate['full_root']:
-                        source_proofs.append((key, candidate))
+                        source_proofs.append((key, candidate, self.product_evidence(draft, candidate['product'])))
                 if (not proof or proof['kind'] != 'manual') and candidate and candidate['kind'] == 'manual' and candidate['full_root']:
                     if (not destination_proof or candidate['confirmed_at'] > destination_proof['confirmed_at']):
                         destination_proof = candidate
+                        destination_evidence = self.product_evidence(draft, candidate['product'])
             elif candidate and candidate['kind'] == 'manual':
-                source_proofs.append((key, candidate))
-        if destination_proof and not self.same_product(state, destination_proof['product']):
+                source_proofs.append((key, candidate, self.product_evidence(draft, candidate['product'])))
+        if destination_proof and not self.same_product(state, *destination_evidence):
             destination_proof = None
         accepted = {_fingerprint(row) for row in destination_proof['files']} if destination_proof else set()
         original_kind = 'merge' if MERGE_DIRECTORY.search(target.name) else 'archive'
@@ -419,22 +428,28 @@ class Sessions(BaseSessions):
                 for parent in path.parents:
                     links_by_source.setdefault(path_key(parent), []).append((fingerprint, copied, kind, after))
         claims = {}
-        for key, candidate in source_proofs:
+        for key, candidate, evidence in source_proofs:
             links = links_by_source.get(key)
             if not links:
                 continue
             originals = {_fingerprint(row) for row in candidate['files']}
+            product, version = evidence
+            different_case_product = (product and product != state['product']
+                                      and product.casefold() == state['product'].casefold()
+                                      and not self.same_product(state, product, version))
             for original, image, kind, after in links:
-                if (merge_only and kind != 'merge') or candidate['confirmed_at'] <= after:
+                if merge_only and kind != 'merge':
+                    continue
+                if candidate['confirmed_at'] <= after and not different_case_product:
                     continue
                 previous = claims.get(image)
                 if original in originals and (previous is None or candidate['confirmed_at'] > previous[0]['confirmed_at']):
-                    claims[image] = (candidate, kind)
+                    claims[image] = candidate, kind, evidence
         conflicts = set()
         kinds = set()
-        for image, (candidate, kind) in claims.items():
-            product = candidate['product']
-            if not product or self.same_product(state, product):
+        for image, (candidate, kind, evidence) in claims.items():
+            product, version = evidence
+            if not product or self.same_product(state, product, version):
                 continue
             if destination_proof and image in accepted and destination_proof['confirmed_at'] > candidate['confirmed_at']:
                 continue
@@ -547,7 +562,7 @@ class Sessions(BaseSessions):
                 origins[source] = list(found.values())
         return origins
 
-    def manual_source_claims(self, rows, *, include_full=True):
+    def manual_source_claims(self, rows, *, include_full=True, include_catalog_version=False):
         """Find the latest manual claim for each exact original in the source rows."""
         sources = {self._source_identity(row['source'], row): Path(row['source']).resolve() for row in rows}
         drafts = [read_draft_record(path) for path in self.session_paths()]
@@ -562,18 +577,29 @@ class Sessions(BaseSessions):
             if not proof or proof['kind'] != 'manual' or (proof['full_root'] and not include_full):
                 continue
             root = Path(draft['root']).resolve()
+            evidence = self.product_evidence(draft, proof['product'])
             for row in proof['files']:
                 matches = by_fingerprint.get(_fingerprint(row))
                 if not matches or not Path(row['source_path']).resolve().is_relative_to(root):
                     continue
                 for key, source, after in matches:
-                    if not source.is_relative_to(root) or proof['confirmed_at'] <= after:
+                    if not source.is_relative_to(root):
+                        continue
+                    if proof['confirmed_at'] <= after and not (
+                            include_catalog_version and self._distinct_source_spelling(*evidence)):
                         continue
                     previous = claims.get(key)
                     if previous is None or proof['confirmed_at'] > previous[0]['confirmed_at']:
-                        claims[key] = proof, root
-        return {key: {'product': proof['product'], 'root': str(root), 'full_root': proof['full_root']}
-                for key, (proof, root) in claims.items() if proof['product']}
+                        claims[key] = proof, root, evidence
+        result = {}
+        for key, (proof, root, (product, version)) in claims.items():
+            if not product:
+                continue
+            value = {'product': proof['product'], 'root': str(root), 'full_root': proof['full_root']}
+            if include_catalog_version:
+                value.update(product=product, catalog_version=version)
+            result[key] = value
+        return result
 
     def _product_warning(self, state, proof):
         conflicts = state.get('drop_product_conflicts') or (proof or {}).get('drop_product_conflicts')
@@ -590,17 +616,55 @@ class Sessions(BaseSessions):
                     return SKU_SUPERSEDED
             else:
                 manual = self._latest_manual_draft(state['root'])
-                if manual is not None and not self.same_product(state, self._confirmed_whole_product(manual)):
+                if manual is not None and not self.same_product(
+                        state, *self.product_evidence(manual, self._confirmed_whole_product(manual))):
                     return SKU_SUPERSEDED
         return self._supplement_warning(state, proof)
 
-    def same_product(self, state, candidate):
-        if not candidate:
+    def excel_mapping_product(self, state, catalog):
+        product = state['product']
+        exact = bool(self._exact_product_catalog_version(state, catalog))
+        if exact:
+            require(product in catalog['products'], f'商品报告缺少已确认的精确款号 {product}，请重新确认款号')
+            return product, True
+        return catalog_data.resolve_product(catalog, product), False
+
+    def draft_mapping_product(self, state, catalog, requested=None, *,
+                              mismatch='指定款号与当前草稿不同，请核对 --sku 或先确认草稿款号'):
+        product, exact = self.excel_mapping_product(state, catalog)
+        if requested is None:
+            return product, exact
+        requested = requested.strip()
+        require(requested, '请输入款号或 seller SKU')
+        if requested != product:
+            if exact:
+                require(requested.casefold() != product.casefold(), mismatch)
+                witness = self._exact_product_catalog_version(state, catalog)
+                if witness != catalog['version']:
+                    historical = self.catalog(witness)
+                    if requested in historical['sku_lookup']:
+                        require(catalog_data.resolve_product(historical, requested) == product, mismatch)
+            require(catalog_data.resolve_product(catalog, requested) == product, mismatch)
+        return product, exact
+
+    def _resolve_inherited_product(self, catalog, products, source_version):
+        try:
+            previous = self.catalog(source_version) if source_version and products else None
+            return resolve_merge_product(catalog, products, previous)
+        except InputError:
+            return ''
+
+    def same_product(self, state, candidate, source_version=None):
+        product = state['product']
+        if not candidate or not product:
             return False
-        if candidate == state['product']:
+        if candidate == product:
             return True
         try:
-            return catalog_data.resolve_product(self.catalog(state['catalog_version']), candidate) == state['product']
+            catalog = self.catalog(state['catalog_version'])
+            if candidate.casefold() == product.casefold() and self._exact_product_catalog_version(state, catalog):
+                return False
+            return self.resolve_source_product(catalog, candidate, source_version) == product
         except InputError:
             return False
 
@@ -619,7 +683,8 @@ class Sessions(BaseSessions):
                 break
             product = self._confirmed_whole_product(draft)
             if product:
-                require(self.same_product(state, product), SKU_SUPERSEDED + '，再按新款号重新预览')
+                require(self.same_product(state, *self.product_evidence(draft, product)),
+                        SKU_SUPERSEDED + '，再按新款号重新预览')
                 break
 
     def check_mapping_colors(self, state, mapping, colors, source):
@@ -641,15 +706,15 @@ class Sessions(BaseSessions):
     def supplement_source_product(self, root, catalog):
         manual = self._latest_manual_draft(root)
         if manual is not None:
-            return self._confirmed_whole_product(manual)
+            return self.product_evidence(manual, self._confirmed_whole_product(manual))
         origin = self._resolved_merge_origin(root)
         if origin is None:
-            return infer_product(catalog, root.name)
-        products, files = origin
+            return infer_product(catalog, root.name), catalog['version']
+        products, files, version = origin
         proof = {'files': files, 'full_root': True}
         if len(products) == 1 and files and _proof_covers({'files': files}, proof, [root]):
-            return products[0]
-        return ''
+            return products[0], version
+        return '', version
 
     def registered_supplement_sources(self, rows):
         # A child-only drop can use a registered whole-folder draft, but a
@@ -686,7 +751,7 @@ class Sessions(BaseSessions):
                         self.verify(draft)
                 except (OSError, InputError):
                     continue
-                sources[root] = product
+                sources[root] = self.product_evidence(draft, product)
                 for path in matched:
                     pending.pop(path)
                 break
@@ -739,19 +804,21 @@ class Sessions(BaseSessions):
             require(not self.has_unfinished_batch(state['session_id']),
                     '请先恢复或完成旧批次，再重新确认款号')
             self.verify(state)
+            witness = None
+            if product and product == previous:
+                old = self.catalog(state['catalog_version']) if state['catalog_version'] else {}
+                witness = self._exact_product_catalog_version(state, old)
             state['product_proof'] = {
                 'kind': 'manual', 'product': product, 'files': _evidence_rows(state['files']),
-                'confirmed_at': now(),
+                'confirmed_at': now(), 'confirmed_product': product, 'confirmed_catalog_version': version,
                 'full_root': state.get('input_mode') != 'selected-files',
             }
+            if witness:
+                state['exact_product_catalog_version'] = witness
+            else:
+                state.pop('exact_product_catalog_version', None)
             if product:
                 state.pop('drop_product_conflicts', None)
-        elif product != previous:
-            # A catalog switch can change canonical spelling while leaving
-            # the claimed product and its previously accepted files intact.
-            proof = self._product_proof(state)
-            if proof and proof['product'] == previous:
-                state['product_proof'] = {**proof, 'product': product}
         return product
 
     def version_for_update(self, state, payload):
@@ -787,16 +854,20 @@ class Sessions(BaseSessions):
             return {'kind': 'inherited', 'files': [], 'full_root': True, 'drop_product_conflicts': conflicts}
         return None
 
-    def _opening_product(self, root, merge_products, merge_catalog_version, merge_output_files, catalog_version):
+    def _opening_product(self, root, merge_products, merge_catalog_version, merge_output_files, catalog_version,
+                         merge_exact_catalog_version=None):
         files = [] if merge_output_files is None else _evidence_rows(merge_output_files)
         origin = self._resolved_merge_origin(root) if merge_products is None else None
+        source_version = merge_exact_catalog_version or merge_catalog_version
         if origin is not None:
-            merge_products, files = origin
+            merge_products, files, source_version = origin
         if merge_products is not None:
             catalog = self.catalog(merge_catalog_version)
-            return dict(product_override=resolve_merge_product(catalog, merge_products),
+            return dict(product_override=self._resolve_inherited_product(catalog, merge_products, source_version),
                         catalog_version=catalog['version'], product_inventory=photo_inventory(files),
-                        product_proof={'kind': 'merge', 'files': files, 'full_root': True})
+                        product_proof={'kind': 'merge', 'files': files, 'full_root': True,
+                                       'confirmed_product': merge_products[0] if len(merge_products) == 1 else '',
+                                       'confirmed_catalog_version': source_version})
         manual = self._latest_manual_draft(root)
         if manual is not None:
             product = self._confirmed_whole_product(manual)
@@ -804,14 +875,17 @@ class Sessions(BaseSessions):
             files = _evidence_rows(row for row in manual['files']
                                    if Path(row['source_path']).resolve().is_relative_to(root_path))
             catalog = self.catalog(catalog_version)
-            return dict(product_override=resolve_merge_product(catalog, [product]) if product else '',
+            product, source_version = self.product_evidence(manual, product)
+            return dict(product_override=self._resolve_inherited_product(catalog, [product], source_version) if product else '',
                         catalog_version=catalog['version'], product_inventory=photo_inventory(files),
-                        product_proof={'kind': 'inherited', 'files': files, 'full_root': True})
+                        product_proof={'kind': 'inherited', 'files': files, 'full_root': True,
+                                       'confirmed_product': product, 'confirmed_catalog_version': source_version})
         conflict_proof = self._opening_drop_conflicts(root)
         return dict(product_override='', product_proof=conflict_proof) if conflict_proof else {}
 
-    def _saved_manual_colors(self, rows):
-        wanted = {self._source_identity(row['source_path'], row) for row in rows if not row['color']}
+    def _saved_manual_colors(self, rows, *, path_field='source_path', suffix_keys=()):
+        wanted = {self._source_identity(row[path_field], row) for row in rows if not row['color']}
+        wanted.update(suffix_keys)
         if not wanted:
             return {}
         colors = {}
@@ -829,24 +903,135 @@ class Sessions(BaseSessions):
                     colors[key] = selected_at, row['color']
         return colors
 
+    def _suffix_color_batch(self, batch_id):
+        if not re.fullmatch(r'prep-[0-9a-f]{24}', batch_id):
+            return False
+        job = self.workspace / 'prep-tasks-v33' / batch_id
+        try:
+            task = load_json(job / 'task.json')
+            if task['task_id'] == batch_id and task['mode'] == 'merge':
+                return False
+            if (task['task_id'] != batch_id or task['mode'] != 'suffix'
+                    or task['status'] not in {'renamed', 'running', 'prepare-failed'}):
+                return None
+            plan = load_json(job / 'plan.json')
+            record = load_json(job / 'rename-record.json')
+            if (plan['task_id'] != batch_id or plan['mode'] != 'suffix'
+                    or plan['destination'] != task['destination']
+                    or not plan['sources'] == record['allowed_roots'] == [task['destination']]
+                    or record['format'] != 'glassbox-suffix-record' or record['format_version'] != 3
+                    or record['status'] != 'applied'):
+                return None
+            moves = {(entry['id'], entry['old'], entry['new'], _fingerprint(entry)) for entry in record['entries']}
+            root = Path(task['destination'])
+            rows = {}
+            for row in plan['rows']:
+                source, destination = Path(row['source']), Path(row['destination'])
+                if (root.is_absolute() and destination.is_relative_to(root) and source.parent == destination.parent
+                        and (row['id'], row['source'], row['destination'], _fingerprint(row)) in moves):
+                    rows[self._source_identity(destination, row)] = row
+            return plan['created_at'], rows
+        except (OSError, KeyError, TypeError, ValueError):
+            return None
+
+    def _verified_suffix_color(self, key, hints, cache):
+        path, (_, _, digest) = key
+        entry = hints.get(self.hint_key(Path(path).name, digest), {})
+        indexed = entry.get('color_batches', {})
+        batches = dict.fromkeys([*entry.get('batches', []), *indexed])
+        labels, candidates, dates = {}, {}, []
+        unverified = False
+        for batch_id in batches:
+            if batch_id not in cache:
+                cache[batch_id] = self._suffix_color_batch(batch_id)
+            batch = cache[batch_id]
+            if batch is False:
+                continue  # Merge and unbound legacy hints have their own fallback.
+            if not batch or key not in batch[1]:
+                unverified |= bool(batch) or batch_id in indexed
+                continue
+            date, row = batch[0], batch[1][key]
+            if label := row.get('color'):
+                labels.setdefault(catalog_data.color_spelling(label), label)
+                candidates.setdefault(catalog_data.color_spelling(label), label)
+                dates.append(date)
+            elif row.get('color_candidates'):
+                for label in row['color_candidates']:
+                    candidates.setdefault(catalog_data.color_spelling(label), label)
+                dates.append(date)
+        if dates:
+            if labels and len(candidates) == 1:
+                return (max(dates), next(iter(labels.values())), []), False
+            return (max(dates), None, list(candidates.values())), False
+        return None, unverified
+
+    def restore_source_colors(self, rows, *, path_field='source_path', restore_evidence=True):
+        hints = self.hints()
+        suffix_colors, suffix_batches = {}, {}
+        unverified_suffixes = set()
+        if restore_evidence and hints:
+            for row in rows:
+                key = self._source_identity(row[path_field], row)
+                suffix, unverified = self._verified_suffix_color(key, hints, suffix_batches)
+                if suffix:
+                    suffix_colors[key] = suffix
+                elif unverified:
+                    unverified_suffixes.add(key)
+        manual_colors = self._saved_manual_colors(rows, path_field=path_field, suffix_keys=suffix_colors) if restore_evidence else {}
+        changed = False
+        for row in rows:
+            key = self._source_identity(row[path_field], row)
+            chosen = manual_colors.get(key)
+            if suffix := suffix_colors.get(key):
+                date, label, candidates = suffix
+                if chosen is not None and chosen[0] > date:
+                    row['color_selected_at'], label = chosen
+                    candidates = []
+            else:
+                hint = self.color_hint(row[path_field], row['sha256'], hints)
+                if row['color']:
+                    label = hint and hint['color']
+                    if label and catalog_data.color_spelling(row['color']) == catalog_data.color_spelling(label):
+                        changed = changed or row['color'] != label
+                        row['color'] = label
+                    continue
+                if not restore_evidence:
+                    continue
+                if chosen is not None:
+                    row['color_selected_at'], label = chosen
+                    candidates = []
+                elif hint:
+                    label = hint['color']
+                    candidates = hint['color_candidates']
+                    if candidates or key in unverified_suffixes and label:
+                        label, candidates = None, candidates or [label]
+                    if not label and not candidates:
+                        continue
+                else:
+                    continue
+            row['color'] = label
+            row.pop('color_candidates', None)
+            if candidates:
+                row['color_candidates'] = candidates
+            changed = True
+        return changed
+
     def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None,
-                  merge_colors=None, **selection):
+                  merge_colors=None, merge_exact_catalog_version=None, **selection):
         with self.lock, self.lock_root(root):
             warning = None
             try:
                 selection.update(self._opening_product(root, merge_products, merge_catalog_version, merge_output_files,
-                                                       selection.get('catalog_version')))
+                                                       selection.get('catalog_version'), merge_exact_catalog_version))
             except DraftUnavailable as exc:
                 # Continue layout editing while no automatic product claim can be verified.
                 warning = f'款号依据暂时无法核对。{exc}'
                 selection.update(product_override='', product_inventory=None,
                                  product_proof=self._opening_drop_conflicts(root, ignore_unavailable=True))
             state = super().open_root(root, **selection)
-            changed, warnings = False, []
-            hints = self.hints()
-            initial_rows = selection.get('initial_rows') is not None
-            restoring = merge_colors is None and not initial_rows
-            manual_colors = self._saved_manual_colors(state['files']) if restoring else {}
+            changed = False
+            remaining = []
+            restoring = merge_colors is None and selection.get('initial_rows') is None
             verified_copies = {self._source_identity(row['source_path'], row) for row in merge_output_files or ()}
             approved_colors = {path_key(row['destination']): row for row in merge_colors or ()}
             for row in state['files']:
@@ -861,36 +1046,11 @@ class Sessions(BaseSessions):
                         if candidates:
                             row['color_candidates'] = candidates
                         changed = True
-                    if not label and candidates:
-                        warnings.append(Path(row['source_path']).name)
-                    continue
-                hint = self.color_hint(row['source_path'], row['sha256'], hints)
-                if row['color']:
-                    label = hint and hint['color']
-                    if label and catalog_data.color_spelling(row['color']) == catalog_data.color_spelling(label):
-                        if row['color'] != label:
-                            row['color'] = label
-                            changed = True
-                    continue
-                if not restoring:
-                    if row.get('color_candidates'):
-                        warnings.append(Path(row['source_path']).name)
-                    continue
-                chosen = manual_colors.get(key)
-                if chosen is not None:
-                    row['color_selected_at'], row['color'] = chosen
-                    row.pop('color_candidates', None)
-                    changed = True
-                    continue
-                if hint:
-                    if hint['ambiguous']:
-                        row['color'] = None
-                        row['color_candidates'] = hint['color_candidates']
-                        warnings.append(Path(row['source_path']).name)
-                    elif hint['color']:
-                        row['color'] = hint['color']
-                    changed = True
-            if changed or warnings:
+                else:
+                    remaining.append(row)
+            restored = self.restore_source_colors(remaining, restore_evidence=restoring)
+            warnings = [Path(row['source_path']).name for row in state['files'] if not row['color'] and row.get('color_candidates')]
+            if changed or restored or warnings:
                 counters = {}
                 for row in state['files']:
                     color = row['color']

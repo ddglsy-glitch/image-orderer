@@ -1,4 +1,5 @@
 """Synthetic process interruptions and safe replay for external image supplements."""
+import json
 from os import environ
 from pathlib import Path
 import subprocess
@@ -108,6 +109,64 @@ Path.mkdir = mkdir
             self.drops.preview([str(self.source)], self.sid)
         self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
 
+    def test_drop_folder_again_after_suffix_rename_only_copies_new_photo(self):
+        existing = self.drops.apply(self.token)['session']['files']
+        file_id = identity(self.source)
+
+        def cli(command, *args):
+            result = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
+                                     command, '--workspace', str(self.workspace), *args],
+                                    capture_output=True, encoding='utf-8', timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        suffix = cli('suffix-preview', '--root', str(self.external), '--suffix=-7')
+        cli('suffix-run', '--preview-id', suffix['preview_id'])
+        renamed = self.external / 'Blue-1-7.png'
+        self.assertFalse(self.source.exists())
+        self.assertEqual(identity(renamed), file_id)
+        self.assertEqual(sha256(renamed), self.source_hash)
+        new = self.external / 'Red-2.png'
+        Image.new('RGB', (4, 4), 'red').save(new)
+
+        drops = Drops(Sessions(self.workspace))
+        preview = drops.preview([str(self.external)], self.sid)
+        self.assertEqual((preview['duplicates'], preview['added_count']), (1, 1))
+        applied = drops.apply(preview['preview_id'])
+        self.assertEqual(applied['session']['files'][:len(existing)], existing)
+        self.assertEqual({path.name for path in Path(preview['copy_to']).iterdir()}, {new.name})
+        self.assertEqual(sha256(Path(preview['copy_to']) / new.name), sha256(new))
+        self.assertEqual(drops.apply(preview['preview_id'])['session']['files'], applied['session']['files'])
+        repeated = drops.preview([str(self.external)], self.sid)
+        self.assertEqual((repeated['duplicates'], repeated['added_count']), (2, 0))
+        self.assertEqual(drops.apply(repeated['preview_id'])['session']['files'], applied['session']['files'])
+
+    def test_moved_external_original_does_not_allow_simultaneous_hardlinks(self):
+        self.drops.apply(self.token)
+        renamed = self.source.rename(self.external / 'Blue-1-7.png')
+        new = self.external / 'Red-2.png'
+        Image.new('RGB', (4, 4), 'red').save(new)
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+        preview = self.drops.preview([str(renamed), str(new)], self.sid)
+
+        self.source.hardlink_to(renamed)
+        with self.assertRaisesRegex(InputError, '多条路径指向同一文件'):
+            self.drops.preview([str(renamed), str(new)], self.sid)
+        with self.assertRaisesRegex(InputError, '已跳过的外部原图.*重新拖入'):
+            self.drops.apply(preview['preview_id'])
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertFalse(Path(preview['copy_to']).exists())
+        self.source.unlink()
+
+        alias = self.external / 'Blue-1-copy.png'
+        alias.hardlink_to(renamed)
+        with self.assertRaisesRegex(InputError, '多条路径指向同一文件'):
+            self.drops.preview([str(self.external)], self.sid)
+        alias.unlink()
+        applied = self.drops.apply(preview['preview_id'])
+        self.assertEqual((applied['duplicates'], applied['added_count']), (1, 1))
+
     def test_mixed_drop_rejects_duplicate_with_identical_bytes_but_new_identity(self):
         self.drops.apply(self.token)
         new = self.external / 'Red-2.png'
@@ -204,6 +263,49 @@ Path.mkdir = mkdir
                 self.drops.apply(preview['preview_id'])
         self.assertEqual(draft.read_bytes(), before)
         self.assertFalse(Path(preview['copy_to']).exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_second_copy_rejects_same_bytes_from_a_replaced_source(self):
+        later = self.external / 'Green-2.png'
+        Image.new('RGB', (4, 4), 'green').save(later)
+        preview = self.drops.preview([str(self.external)], self.sid)
+        stage = self.root.parent / ('.glassbox-drop-' + preview['preview_id'])
+        final = Path(preview['copy_to'])
+        draft = self.sessions.file(self.sid)
+        before = draft.read_bytes()
+        later_id = identity(later)
+        later_bytes = later.read_bytes()
+        held = later.with_suffix('.held')
+        open_path = Path.open
+        replaced = False
+
+        def replace_before_source_open(path, mode='r', *args, **kwargs):
+            nonlocal replaced
+            if path == later and mode == 'rb' and (stage / self.source.name).is_file() and not replaced:
+                replaced = True
+                later.rename(held)
+                later.write_bytes(later_bytes)
+                self.assertNotEqual(identity(later), later_id)
+                self.assertEqual(later.read_bytes(), later_bytes)
+            return open_path(path, mode, *args, **kwargs)
+
+        with patch.object(Path, 'open', replace_before_source_open):
+            with self.assertRaisesRegex(InputError, '图片缺失或已改动.*Green-2.png'):
+                self.drops.apply(preview['preview_id'])
+        self.assertTrue(replaced)
+        self.assertEqual(draft.read_bytes(), before)
+        self.assertFalse(final.exists())
+        self.assertFalse(stage.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(identity(held), later_id)
+        self.assertEqual(later.read_bytes(), later_bytes)
+
+        held.replace(later)
+        result = self.drops.apply(preview['preview_id'])
+        self.assertEqual(result['added_count'], 2)
+        copied = next(row for row in result['session']['files'] if row['source_path'] == str(final / later.name))
+        self.assertEqual(copied['drop_origin']['file_id'], later_id)
+        self.assertEqual(Path(copied['source_path']).read_bytes(), later_bytes)
         self.assertFalse(self.journal.exists())
 
     def test_legacy_empty_stage_can_reopen(self):
@@ -510,6 +612,48 @@ session.persist = stop_persist
         self.assertTrue(self.final.is_dir())
         self.assert_reopen_and_reapply()
 
+    def test_other_workspace_cannot_use_published_but_uncommitted_supplement(self):
+        from pipeline_v34 import Pipeline
+        self.enterContext(patch.dict(environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.workspace.parent / 'drop-locks')))
+        same_workspace = self.sessions.open_root(self.root)
+        alternate = Sessions(self.workspace.with_name('other-workspace'))
+        original = alternate.open_root(self.root)
+        alternate_pipeline = Pipeline(alternate)
+        before = alternate_pipeline.prepare(original['session_id'], 'organize')
+        self.interrupt("""
+def stop_persist(state):
+    os._exit(72)
+session.persist = stop_persist
+""")
+        uncommitted = self.final / self.source.name
+        self.assertEqual(sha256(uncommitted), self.source_hash)
+        with self.assertRaisesRegex(InputError, '请从原工作区继续'):
+            alternate.open_root(self.root)
+        with self.assertRaisesRegex(InputError, '请从原工作区继续'):
+            self.sessions.open_root(self.root)
+        with self.assertRaisesRegex(InputError, '请从原工作区继续'):
+            Pipeline(self.sessions).exports.prepare(same_workspace['session_id'], 'images')
+        view = alternate.load(original['session_id'])
+        self.assertEqual(view['files'], original['files'])
+        self.assertIn(str(self.journal), view['drop_recovery_warning'])
+        for action in (
+            lambda: alternate_pipeline.prepare(original['session_id'], 'organize'),
+            lambda: alternate_pipeline.start(before['preview_id'], background=False),
+        ):
+            with self.assertRaisesRegex(InputError, '请从原工作区继续'):
+                action()
+        self.assertEqual(sha256(uncommitted), self.source_hash)
+
+        outside = self.external.parent / 'unrelated'
+        outside.mkdir()
+        Image.new('RGB', (4, 4), 'green').save(outside / 'Green-1.png')
+        self.assertEqual(len(alternate.open_root(outside)['files']), 1)
+        resumed = self.sessions.load(self.sid)
+        self.assertEqual(resumed['files'], self.state['files'])
+        self.assertFalse(uncommitted.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(alternate_pipeline.start(before['preview_id'], background=False)['status'], 'organized')
+
     def test_exit_after_session_write_keeps_the_registered_copy(self):
         self.interrupt("""
 persist = session.persist
@@ -524,6 +668,60 @@ session.persist = stop_after_persist
         self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
         self.assertFalse(self.journal.exists())
         self.assertEqual(self.drops.apply(self.token)['session']['files'], restored['files'])
+
+    def test_cleanup_after_releasing_other_workspaces_does_not_recheck_published_files(self):
+        self.enterContext(patch.dict(environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.workspace.parent / 'drop-locks')))
+        self.interrupt("""
+track_drop = drops_v34.track_drop
+def stop_after_releasing_workspace(*args, finished=False):
+    track_drop(*args, finished=finished)
+    if finished:
+        os._exit(72)
+drops_v34.track_drop = stop_after_releasing_workspace
+""")
+        self.assertIs(load_json(self.journal)['cleanup_complete'], True)
+        original = self.final.with_name('committed-supplement')
+        self.final.rename(original)
+        self.final.mkdir()
+        note = self.final / 'existing.txt'
+        note.write_bytes(b'outside edits remain intact')
+        self.assertNotIn('drop_recovery_warning', self.sessions.load(self.sid))
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(sha256(original / self.source.name), self.source_hash)
+        self.assertEqual(note.read_bytes(), b'outside edits remain intact')
+
+    def test_repeating_home_import_recovers_publication_before_the_first_draft_exists(self):
+        self.enterContext(patch.dict(environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.workspace.parent / 'drop-locks')))
+        original_paths = [str(self.original), str(self.source)]
+        plan = self.drops.preview(original_paths)
+        self.token = plan['preview_id']
+        self.journal = self.sessions.file(plan['session_id']).with_name('drop-pending.json')
+        self.final = Path(plan['root'])
+        self.interrupt("""
+def stop_before_first_draft(state):
+    os._exit(72)
+session.persist = stop_before_first_draft
+""")
+        self.assertFalse(self.sessions.file(plan['session_id']).exists())
+        self.assertTrue(self.journal.is_file())
+        foreign = Sessions(self.workspace.with_name('different-workspace'))
+        with self.assertRaisesRegex(InputError, '请从原工作区继续'):
+            foreign.open_root(self.final)
+        foreign_note = self.final / 'later notes.txt'
+        foreign_note.write_bytes(b'preserve unverified content')
+        with self.assertRaisesRegex(InputError, '补图临时内容归属无法确认'):
+            self.drops.preview(original_paths)
+        self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+        parked = self.final.parent / 'later notes.txt'
+        foreign_note.rename(parked)
+        restarted = self.drops.preview(original_paths)
+        restored = self.drops.apply(restarted['preview_id'])['session']
+        self.assertEqual(len(restored['files']), 2)
+        self.assertEqual(sha256(Path(restored['root']) / self.source.name), self.source_hash)
+        self.assertEqual(parked.read_bytes(), b'preserve unverified content')
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.final.exists())
+        foreign.require_recovered_sources([self.final])
 
 
 if __name__ == '__main__':

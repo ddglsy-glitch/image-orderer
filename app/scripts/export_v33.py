@@ -166,6 +166,10 @@ class SlotExport:
         for row in plan['source_files']:
             require_image(check_file(row, allowed))
         require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '固定映射发生变化，请提供原版本或重新预览')
+        if retry:
+            self.pipeline.validate_previous_mapping(plan, state)
+        else:
+            self.pipeline.require_current_output_preview(plan)
         return state
 
     def manifest(self, plan, confirmed=True):

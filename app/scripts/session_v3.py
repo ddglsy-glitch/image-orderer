@@ -230,9 +230,9 @@ class Sessions:
         state = Sessions.load(self, session_id)
         return self.lock_root(state['root'], required=required)
 
-    def require_recovered_sources(self, roots, *, excluding=None):
+    def require_recovered_sources(self, roots, *, excluding=None, allow_own_drops=False):
         from task_journal import require_recovered_sources
-        require_recovered_sources(self.workspace, roots, excluding=excluding)
+        require_recovered_sources(self.workspace, roots, excluding=excluding, allow_own_drops=allow_own_drops)
 
     def __init__(self, workspace):
         self.workspace = Path(workspace).resolve()
@@ -305,6 +305,7 @@ class Sessions:
         root = Path(root).resolve()
         require(root.is_dir(), "原图目录不存在")
         require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
+        root_file_id = identity(root)
         catalog = self.catalog(catalog_version)
         product = infer_product(catalog, root.name) if product_override is None else product_override
         colors = list(catalog["products"].get(product, {}).get("colors", {}))
@@ -331,6 +332,7 @@ class Sessions:
             product = ""
         state = {"format": "glassbox-image-session", "format_version": 3, "tool_version": VERSION,
                  "session_id": session_id or uuid.uuid4().hex, "root": str(root), "created_at": now(), "revision": 0,
+                 "root_file_id": root_file_id,
                  "catalog_version": catalog["version"], "product": product, "files": files, "archive_roots": [],
                  "extra_colors": [], "mode": "drag", "display": "numbers", "active_color": next(
                      (row["color"] for row in files if row["position"] is not None), colors[0] if colors else None),
@@ -341,6 +343,7 @@ class Sessions:
             state["drop_receipts"] = [receipt]
         if product_proof is not None:
             state["product_proof"] = {**product_proof, "product": product}
+        require(identity(root) == root_file_id, '原图目录在读取期间已变化，请重新打开')
         self.persist(state)
         return state
 
@@ -366,8 +369,8 @@ class Sessions:
         expected = {path_key(f["source_path"]) for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root.resolve())}
         require(actual == expected, "原目录图片清单变化，请重新读取目录或恢复对应草稿")
 
-    def update(self, session_id, payload):
-        with self.lock:
+    def update(self, session_id, payload, *, save=True):
+        with self.lock, self.lock_session(session_id):
             require(session_id not in self.busy, "该任务正在执行，请稍候")
             state = self.load(session_id)
             require(payload.get("revision") == state["revision"], "页面数据已过期，请刷新任务后重试")
@@ -396,11 +399,13 @@ class Sessions:
                 product = catalog_data.resolve_product(data, product)
             extra = payload.get("extra_colors", state["extra_colors"])
             require(isinstance(extra, list) and all(isinstance(c, str) and color_key(c) for c in extra), "新增颜色列表无效")
-            state.update(product=product, catalog_version=version, extra_colors=list(dict.fromkeys(extra)), revision=state["revision"] + 1,
+            state.update(product=product, catalog_version=version, extra_colors=list(dict.fromkeys(extra)),
                          mode="click" if payload.get("mode") == "click" else "drag",
                          display="slots" if payload.get("display") == "slots" else "numbers",
                          active_color=payload.get("active_color"))
-            self.persist(state)
+            if save:
+                state["revision"] += 1
+                self.persist(state)
             return state
 
     def export(self, state, *, confirmed=False):
@@ -421,13 +426,29 @@ class Sessions:
     def import_product(self, state, data):
         return data.get("product") or state["product"]
 
-    def import_order(self, session_id, data, *, preserve_scope=False, save=True):
+    def restore_order(self, session_id, data, revision):
+        require(type(revision) is int and revision >= 0, "缺少有效草稿修订号，请重新载入任务后恢复清单")
+        require(isinstance(data, dict), "清单必须是一个 JSON 对象")
+        return self.import_order(session_id, data, expected_revision=revision)
+
+    @staticmethod
+    def check_restore_revision(state, revision, *, redirected=False):
+        message = ("清单对应的草稿已有变化，请打开该草稿后再恢复清单" if redirected
+                   else "页面数据已过期，请重新载入任务")
+        require(type(revision) is int and revision == state["revision"], message)
+
+    def import_order(self, session_id, data, *, preserve_scope=False, save=True, expected_revision=None):
         with self.lock, self.lock_session(session_id):
             state = self.load(session_id)
+            if expected_revision is not None:
+                self.check_restore_revision(state, expected_revision)
             saved_id = data.get("task_id") if data.get("format_version") == 3 else None
             if saved_id and saved_id != session_id and self.file(saved_id).is_file():
-                saved = self.load(saved_id)
+                saved = Sessions.load(self, saved_id)
                 require(path_key(saved["root"]) == path_key(state["root"]), "清单任务与所选原目录不一致")
+                saved = self.load(saved_id)
+                if expected_revision is not None:
+                    self.check_restore_revision(saved, data.get("revision"), redirected=True)
                 # A re-selected root contains only slot images after organizing;
                 # reuse its registered session so archived extras remain visible.
                 state, session_id = saved, saved_id
@@ -489,7 +510,8 @@ class Sessions:
                        "catalog_version": version or state["catalog_version"], "product": self.import_product(state, data),
                        "confirm_product": False}
             if not save:
-                return self.update(session_id, payload, preserve_scope=preserve_scope, save=False)
+                return (self.update(session_id, payload, preserve_scope=True, save=False) if preserve_scope
+                        else self.update(session_id, payload, save=False))
             updated = (self.update(session_id, payload, preserve_scope=True) if preserve_scope
                        else self.update(session_id, payload))
             if version:
