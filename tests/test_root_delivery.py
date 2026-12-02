@@ -820,7 +820,12 @@ const [origin, token, asset, session, job, mode, release] = process.argv.slice(1
                             return package(*args)
 
                         def run_browser():
-                            task = json.loads(self.request(server, '/api/run', {'preview_id': plan['preview_id']}))
+                            if mode == 'organize':
+                                # Start the browser poll with an already terminal organize-only task.
+                                task = pipeline.start(plan['preview_id'], background=False)
+                                self.assertEqual(task['status'], 'organized', task)
+                            else:
+                                task = json.loads(self.request(server, '/api/run', {'preview_id': plan['preview_id']}))
                             return subprocess.run([shutil.which('node'), '-e', script, server.origin, server.token, asset,
                                                    sid, task['task_id'], mode, str(release)], capture_output=True,
                                                   encoding='utf8', timeout=15)
