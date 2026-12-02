@@ -57,7 +57,9 @@ async function flush(product=null){
 }
 async function recent(){const values=await api('/api/recent');$('recent').innerHTML=values.map(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`).join('')||'<small>尚无任务，先选择目录。</small>';}
 async function syncCatalog(state,current=()=>true){const catalog=await api('/api/catalog'+(state.catalog_version?'?version='+encodeURIComponent(state.catalog_version):'')).catch(unavailableCatalog);if(!current())return;S.catalog=catalog;$('products').innerHTML=Object.keys(catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');}
-function setSession(state){S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;$('save-state').textContent='草稿自动保存到本机';try{localStorage.setItem('glassbox-v31-last',state.session_id);}catch{}render();}
+function setSession(state){
+  if(S.job&&S.job.session_id!==state.session_id){S.job=null;renderResult();}
+  S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;$('save-state').textContent='草稿自动保存到本机';try{localStorage.setItem('glassbox-v31-last',state.session_id);}catch{}render();}
 async function loadSession(id,explicit=false){
   if(S.working||(explicit&&!$('busy').hidden))return;
   const previous=S.session;
@@ -74,14 +76,20 @@ async function loadSession(id,explicit=false){
     if(!current())return;
     await syncCatalog(state,current);
     if(!current())return;
-    setSession(state);S.job=null;renderResult();
-    const jobId=state.pending_job||state.last_output_job||state.last_job;
-    if(jobId){
-      const job=await api('/api/task/'+jobId);
-      if(S.session!==state)return;
-      S.job=job;renderResult();if(batchRunning(job))await pollJob(jobId);
-    }
+    setSession(state);
+    await showSessionBatch(state);
   }finally{S.working=false;busy(false);render();}
+}
+async function showSessionBatch(state){
+  if(S.session!==state)return;
+  S.job=null;renderResult();
+  const jobId=state.pending_job||state.last_output_job||state.last_job;
+  if(!jobId)return;
+  const job=await api('/api/task/'+jobId);
+  if(S.session!==state)return;
+  if(job.task_id!==jobId||job.session_id!==state.session_id)throw Error('批次记录与当前草稿不符');
+  S.job=job;renderResult();
+  if(batchRunning(job))await pollJob(jobId,state);
 }
 async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();await recent();notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
 let thumbnailRetry=0;
@@ -221,6 +229,7 @@ async function pollJob(id,session=S.session){
     if(S.session!==session)return;
     const state=await api('/api/session/'+session.session_id);
     if(S.session!==session)return;
+    if(state.session_id!==session.session_id)throw Error('批次状态与当前草稿不一致');
     setSession(state);S.job=task;renderResult();await recent();
     if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
   }finally{S.working=false;render();}
@@ -228,13 +237,27 @@ async function pollJob(id,session=S.session){
 
 async function execute(){
   if(S.working)return;
-  const preview=S.preview;if(!preview)throw Error('请重新预览');
+  const session=S.session,preview=S.preview;if(!preview)throw Error('请重新预览');
   requireOutputProduct(preview.action);
   S.working=true;render();$('preview-dialog').close();
-  try{const task=await api('/api/run',{preview_id:preview.preview_id});await pollJob(task.task_id);}
+  try{
+    const task=await api('/api/run',{preview_id:preview.preview_id});
+    if(S.session!==session)return;
+    if(task.session_id!==session.session_id)throw Error('批次状态与当前草稿不一致');
+    await pollJob(task.task_id,session);
+  }
   finally{S.working=false;render();}
 }
-async function downloadOrder(confirmed){await flush();if(confirmed)requireOutputProduct(S.preview?.action);const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({session_id:S.session.session_id,kind:confirmed?'confirmed':'draft',preview_id:confirmed?S.preview?.preview_id:undefined})});if(!response.ok){const value=await response.json();throw Error(value.error||'导出失败');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;const name=/filename\*=UTF-8''([^;]+)/i.exec(response.headers.get('Content-Disposition')||'');a.download=name?decodeURIComponent(name[1]):(confirmed?'图序-确认清单.json':'图序-草稿.json');document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出，包含完整原图路径和任务 ID。');}
+async function downloadOrder(confirmed) {
+  const session = S.session, preview = confirmed ? S.preview : null;
+  if (!session) throw Error('请先选择图片目录');
+  await flush();
+  if (S.session !== session || S.saved !== S.dirty) throw Error('页面数据已过期，请重新载入任务');
+  if (confirmed) {
+    if (!preview || S.preview !== preview) throw Error('请重新预览本次操作');
+    requireOutputProduct(preview.action);
+  }
+  const response=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},body:JSON.stringify({session_id:session.session_id,revision:session.revision,kind:confirmed?'confirmed':'draft',preview_id:confirmed?preview?.preview_id:undefined})});if(!response.ok){const value=await response.json();throw Error(value.error||'导出失败');}const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;const name=/filename\*=UTF-8''([^;]+)/i.exec(response.headers.get('Content-Disposition')||'');a.download=name?decodeURIComponent(name[1]):(confirmed?'图序-确认清单.json':'图序-草稿.json');document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);notice('已导出，包含完整原图路径和任务 ID。');}
 function library(){const text=$('color-search').value.trim().toLowerCase(),names=[...new Set([...S.catalog.basic_colors.map(r=>r[0]),...S.catalog.all_colors])];$('color-library').innerHTML=names.filter(c=>c.toLowerCase().includes(text)||(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'').includes(text)).slice(0,150).map(c=>`<button data-color="${esc(c)}">${esc(c)} <small>${esc(S.catalog.basic_colors.find(r=>r[0]===c)?.[1]||'')}</small></button>`).join('')||'<small>没有匹配项，可直接使用输入的新名称。</small>';}
 function useColor(color){if(S.working)throw Error('请等待文件操作完成');if(!M.key(color))throw Error('请输入颜色名');const chosen=color.trim();if(!palette().includes(chosen))S.extra.push(chosen);S.active=chosen;if(S.session)changed();$('color-dialog').close();render();}
 function guarded(fn){return (...args)=>Promise.resolve().then(()=>fn(...args)).catch(e=>notice(e.message,true));}
@@ -269,7 +292,8 @@ $('organize-only').onclick=guarded(()=>preview('organize'));$('organize-package'
 $('import-button').onclick=()=>{if(!S.session)return notice('请先选择原图片目录',true);$('import-file').click();};
 $('import-file').onchange=guarded(async e=>{
   const file=e.target.files[0], session=S.session;
-  if(!file||!session)return;
+  if(!file||!session||S.working||!$('busy').hidden)return;
+  S.working=true;render();
   busy(true,'正在恢复清单并核对图片…');
   try {
     await flush();
@@ -277,20 +301,32 @@ $('import-file').onchange=guarded(async e=>{
     const order=(await file.text()).trim();
     JSON.parse(order);
     if(S.session!==session)throw Error('页面数据已过期，请重新载入任务');
-    const state=await apiJson('/api/import',context.slice(0,-1)+',"order":'+order+'}');
+    const restored=await apiJson('/api/import',context.slice(0,-1)+',"order":'+order+'}');
     const current=()=>S.session===session;
+    if(!current())return;
+    let state=restored,batchError='';
+    try{
+      const latest=await api('/api/session/'+restored.session_id);
+      if(latest.session_id!==restored.session_id)throw Error('草稿标识与清单不一致');
+      state=latest;
+    }catch(error){batchError=error.message;}
     if(!current())return;
     await syncCatalog(state,current);
     if(!current())return;
-    setSession(state);
-    notice(state.restore_warning||'已恢复，原位置和空格均已保留。',Boolean(state.restore_warning));
-  }finally{e.target.value='';busy(false);}
+    setSession(state);S.job=null;renderResult();
+    if(!batchError){
+      try{await showSessionBatch(state);}catch(error){batchError=error.message;}
+    }
+    if(S.session?.session_id!==state.session_id)return;
+    const message=[restored.restore_warning,batchError&&'已恢复排图，批次暂时无法读取：'+batchError+'。请从最近任务重新打开草稿。'].filter(Boolean).join('\n');
+    notice(message||'已恢复，原位置和空格均已保留。',Boolean(message));
+  }finally{e.target.value='';S.working=false;busy(false);render();}
 });
 $('recent').onclick=guarded(e=>{const button=e.target.closest('[data-session]');if(button)return loadSession(button.dataset.session,true);});
 $('result').onclick=guarded(async e=>{
   const action=e.target.closest('[data-job-action]')?.dataset.jobAction;
   const job=S.job,session=S.session;
-  if(!action||!job||!session||S.working)return;
+  if(!action||!session||!job||job.session_id!==session.session_id||S.working||!$('busy').hidden)return;
   if(action==='open')return api('/api/open-output',{job_id:job.task_id,version:outputVersion(job)});
   if(action==='images')return api('/api/open-output',{job_id:job.task_id,which:'images'});
   if(action==='pack')return inspectOutput();
@@ -300,14 +336,18 @@ $('result').onclick=guarded(async e=>{
   render();
   try{
     await flush();
-    if(S.session!==session||S.job?.task_id!==job.task_id)return;
+    if(S.session!==session||S.job?.task_id!==job.task_id||S.job.session_id!==session.session_id)return;
     if(action==='retry'){
       const task=await api('/api/retry',{job_id:job.task_id});
-      if(S.session===session)await pollJob(task.task_id);
+      if(S.session!==session)return;
+      if(task.session_id!==session.session_id||task.task_id!==job.task_id)throw Error('批次状态与当前草稿不一致');
+      await pollJob(task.task_id,session);
     }else{
       const state=await api('/api/undo',{job_id:job.task_id});
       const latest=await api('/api/task/'+job.task_id);
       if(S.session!==session)return;
+      if(state.session_id!==session.session_id||latest.session_id!==session.session_id||latest.task_id!==job.task_id)
+        throw Error('批次状态与当前草稿不一致');
       setSession(state);
       S.job=latest;renderResult();await recent();
     }
@@ -339,6 +379,10 @@ const reportDialog = $('report-dialog');
 const reportFields = ['report-sheet', 'report-sku', 'report-asin'];
 let reportPreview = null, reportRequest = 0, reportApplying = false;
 
+function reportMappingChanges(changes) {
+  const added = changes.mapping_conflicts_added || 0, removed = changes.mapping_conflicts_removed || 0;
+  return added || removed ? `\n款号映射冲突新增 ${added} 条，解除 ${removed} 条。` : '';
+}
 function reportSelection() {
   return {path: $('report-path').value, sheet: $('report-sheet').value,
           sku_column: $('report-sku').value, asin_column: $('report-asin').value};
@@ -426,7 +470,7 @@ $('report-preview').onclick = guarded(async () => {
     return;
   }
   const usableMappings = value.usable_mappings ?? value.usable;
-  $('report-summary').textContent = `${value.source_name}\n记录 ${value.records}，可用款号颜色映射 ${usableMappings}，款号 ${value.products}\n待核对行 ${value.issues}，存在冲突的款号 ${value.conflicts}\n新增 ${value.changes.added}，消失 ${value.changes.removed}，变化 ${value.changes.changed}\n确认后完整更新默认报告；当前任务数据不自动切换。` +
+  $('report-summary').textContent = `${value.source_name}\n记录 ${value.records}，可用款号颜色映射 ${usableMappings}，款号 ${value.products}\n待核对行 ${value.issues}，存在冲突的款号 ${value.conflicts}\n新增 ${value.changes.added}，消失 ${value.changes.removed}，变化 ${value.changes.changed}${reportMappingChanges(value.changes)}\n确认后完整更新默认报告；当前任务数据不自动切换。` +
     '\n差异明细（每类最多50条）：' + JSON.stringify(value.change_details) +
     '\n冲突：' + JSON.stringify(value.conflict_details) +
     '\n待核对行（最多50条）：' + JSON.stringify(value.issue_details);
@@ -447,13 +491,19 @@ $('report-apply').onclick = guarded(async () => {
   const controls = Array.from(reportDialog.querySelectorAll('input, select, button'), element => [element, element.disabled]);
   for (const [element] of controls) element.disabled = true;
   try {
-    await api('/api/report/apply', {preview_id: previewId});
+    const activated = await api('/api/report/apply', {preview_id: previewId});
     invalidateReportPreview();
-    S.latestCatalog = await api('/api/catalog');
+    let message = '新报告已启用。当前任务可查看差异后另行切换。';
+    try {
+      S.latestCatalog = await api('/api/catalog');
+    } catch (error) {
+      S.latestCatalog = {...unavailableCatalog(error), version:activated.version};
+      message = '新报告已启用。暂时无法读取新报告的商品列表：' + error.message + '。请重新打开页面刷新。';
+    }
     if (!S.session) S.catalog = S.latestCatalog;
     render();
     reportDialog.close();
-    notice('新报告已启用。当前任务可查看差异后另行切换。');
+    notice(message, Boolean(S.latestCatalog.reportError));
   } catch (error) {
     invalidateReportPreview();
     $('report-summary').textContent = error.message;
@@ -464,11 +514,41 @@ $('report-apply').onclick = guarded(async () => {
     $('report-apply').disabled = !reportPreview || !sameReportSelection(reportPreview.selection);
   }
 });
-$('switch-catalog').onclick=guarded(async()=>{await flush();switchPreview=await api('/api/catalog-switch/preview',{session_id:S.session.session_id});$('switch-summary').textContent=`新报告：${switchPreview.source.name}\n新增 ${switchPreview.changes.added}，消失 ${switchPreview.changes.removed}，变化 ${switchPreview.changes.changed}\n差异明细（每类最多50条）：${JSON.stringify(switchPreview.change_details)}\n排图保持原样；切换后请重新预览输出。`;$('switch-dialog').showModal();});
-$('switch-apply').onclick=guarded(async()=>{const state=await api('/api/catalog-switch/apply',switchPreview);await syncCatalog(state);setSession(state);$('switch-dialog').close();notice('本任务已切换商品数据，图片位置保持不变。');});
+$('switch-catalog').onclick=guarded(async()=>{
+  const session=S.session;
+  if(!session||S.working||!$('busy').hidden)return;
+  S.working=true;render();busy(true,'正在核对商品报告变更…');
+  try{
+    await flush();
+    if(S.session!==session)return;
+    const preview=await api('/api/catalog-switch/preview',{session_id:session.session_id});
+    if(S.session!==session)return;
+    if(preview.session_id!==session.session_id||preview.revision!==session.revision)
+      throw Error('页面数据已过期，请重新载入任务');
+    switchPreview=preview;
+    $('switch-summary').textContent=`新报告：${preview.source.name}\n新增 ${preview.changes.added}，消失 ${preview.changes.removed}，变化 ${preview.changes.changed}${reportMappingChanges(preview.changes)}\n差异明细（每类最多50条）：${JSON.stringify(preview.change_details)}\n排图保持原样；切换后请重新预览输出。`;
+    $('switch-dialog').showModal();
+  }finally{S.working=false;busy(false);render();}
+});
+$('switch-apply').onclick=guarded(async()=>{
+  const session=S.session,preview=switchPreview,dialog=$('switch-dialog');
+  if(!session||!preview||S.working||!$('busy').hidden||!dialog.open)return;
+  if(preview.session_id!==session.session_id||preview.revision!==session.revision||S.dirty!==S.saved)
+    throw Error('排图已变化，请返回后重新预览报告切换。');
+  S.working=true;render();busy(true,'正在切换商品报告…');
+  try{
+    const state=await api('/api/catalog-switch/apply',preview);
+    const current=()=>S.session===session&&state.session_id===session.session_id;
+    if(!current())return;
+    await syncCatalog(state,current);
+    if(!current())return;
+    setSession(state);switchPreview=null;dialog.close();
+    notice('本任务已切换商品数据，图片位置保持不变。');
+  }finally{S.working=false;busy(false);render();}
+});
 async function inspectOutput(){
   const session=S.session,job=S.job;
-  if(!session||!job||S.working||packInspecting||!$('busy').hidden||$('pack-dialog').open)return;
+  if(!session||!job||job.session_id!==session.session_id||S.working||packInspecting||!$('busy').hidden||$('pack-dialog').open)return;
   packInspecting=true;
   busy(true,'正在检查成品…');
   try{
@@ -486,7 +566,7 @@ $('pack-apply').onclick=guarded(async()=>{
   if(!reviewed||S.working||!dialog.open)return;
   const cancel=dialog.querySelector('[data-close]');
   const {session,job,preview}=reviewed;
-  const current=()=>S.session===session&&S.job?.task_id===job.task_id&&outputVersion(S.job)===outputVersion(job);
+  const current=()=>S.session===session&&S.job?.session_id===session.session_id&&S.job.task_id===job.task_id&&outputVersion(S.job)===outputVersion(job);
   if(!current())throw Error('当前草稿或批次已变化，请重新检查成品。');
   S.working=true;
   $('pack-apply').disabled=true;

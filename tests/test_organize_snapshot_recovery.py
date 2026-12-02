@@ -202,6 +202,64 @@ class OrganizeSnapshotRecoveryTests(unittest.TestCase):
         self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def test_folder_resume_prefers_the_older_draft_that_owns_interrupted_originals(self):
+        from drops_v34 import Drops
+        other = self.sessions.open_root(self.photos)
+        drops = Drops(self.sessions, pending_job=self.pipeline.pending_job)
+        latest = drops.preview([str(self.photos)])
+        self.assertEqual(latest['recent']['session_id'], other['session_id'])
+        old = self.sessions.load(self.sid)
+        plan = self.pipeline.prepare(self.sid, 'organize', operation='rename-only',
+                                     targets=[{'id': old['files'][0]['id'], 'name': 'corrected.png'}])
+        worker = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import pipeline_v3
+from workflow_v34 import main
+move = pipeline_v3.move_picture_verified
+def stop_after_staging(source, target, entry):
+    move(source, target, entry)
+    os._exit(73)
+pipeline_v3.move_picture_verified = stop_after_staging
+sys.argv = ['workflow', 'run', '--workspace', sys.argv[2], '--preview-id', sys.argv[3]]
+main()
+"""
+        run = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), str(self.workspace),
+                              plan['preview_id']], capture_output=True, timeout=25)
+        self.assertEqual(run.returncode, 73, run.stderr)
+        other_draft = self.sessions.file(other['session_id'])
+        saved = other_draft.read_bytes()
+        self.assertFalse(self.photo.exists())
+        with self.assertRaisesRegex(InputError, '重新拖入'):
+            drops.apply(latest['preview_id'], 'resume')
+        preview = drops.preview([str(self.photos)])
+        self.assertEqual(preview['recent']['session_id'], self.sid)
+        resumed = drops.apply(preview['preview_id'], 'resume')
+        self.assertEqual((resumed['session']['session_id'], resumed['added_count']), (self.sid, 0))
+        self.assertEqual(other_draft.read_bytes(), saved)
+        self.command('workflow_v34.py', 'undo', '--task', plan['job_id'])
+        self.assertEqual(self.photo.read_bytes(), self.content)
+
+    def test_ordinary_previews_preserve_a_later_slot_delivery_and_still_check_layout(self):
+        from pipeline_v32 import Pipeline as V32
+        for engine in (LegacyV30, LegacyV31, V32, Pipeline):
+            with self.subTest(engine=engine.__module__):
+                pipeline = engine(self.sessions)
+                plan = pipeline.prepare(self.sid, 'organize')
+                slot = self.command('workflow_v34.py', 'slot-run', '--session', self.sid, '--action', 'images',
+                                    '--output-root', self.output)
+                done = pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(done['status'], 'organized', done)
+                state = self.sessions.load(self.sid)
+                self.assertEqual(state['last_output_job'], slot['task_id'])
+                self.assertEqual(state['last_job'], done['task_id'])
+                self.assertEqual((Path(slot['images_dir']) / 'SYNTH00001.MAIN.png').read_bytes(), self.content)
+        stale = self.command('workflow_v34.py', 'preview', '--session', self.sid, '--only-organize')
+        self.sessions.update(self.sid, {'revision': state['revision'], 'layout': state['files'], 'drag_behavior': 'swap'})
+        failed = self.command('workflow_v34.py', 'run', '--preview-id', stale['preview_id'], expect=2)
+        self.assertIn('重新预览', failed['error'])
+        self.assertEqual(self.sessions.load(self.sid)['last_output_job'], slot['task_id'])
+
     def stop_at_draft(self, runner, plan, boundary):
         child = subprocess.run(
             [sys.executable, '-B', '-X', 'utf8', '-c', STOP_AT_DRAFT, str(SCRIPTS), str(self.workspace),

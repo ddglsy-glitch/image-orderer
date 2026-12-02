@@ -101,14 +101,15 @@ try {
         throw '无法锁定图序的安装目录。请等待当前安装完成，或检查本目录的写入权限。'
     }
 
-    $venvProbe = $pythonProbe + '; import pathlib; assert sys.prefix != sys.base_prefix and pathlib.Path(sys.prefix).resolve() == pathlib.Path(sys.executable).parent.parent.resolve()'
+    $venvProbe = $pythonProbe + '; import pathlib, tkinter; tkinter.Tcl(); assert sys.prefix != sys.base_prefix and pathlib.Path(sys.prefix).resolve() == pathlib.Path(sys.executable).parent.parent.resolve()'
     $venvPython = Join-Path $venv 'Scripts\python.exe'
-    if (-not (Test-Python $venvPython $venvProbe)) {
+    $venvPythonw = Join-Path $venv 'Scripts\pythonw.exe'
+    if (-not (Test-Python $venvPython $venvProbe) -or -not (Test-Python $venvPythonw $venvProbe)) {
         Write-Host '正在创建图序的 Python 环境…'
         Invoke-Checked $basePython @('-I', '-B', '-X', 'utf8', '-m', 'venv', $venv) '创建 Python 环境失败。请检查所在目录的写入权限和 Python 的 venv 组件。'
     }
-    if (-not (Test-Python $venvPython $venvProbe)) {
-        throw '图序的 .venv 未能启动。请重新执行安装，并检查 Python 3.13 x64 的安装。'
+    if (-not (Test-Python $venvPython $venvProbe) -or -not (Test-Python $venvPythonw $venvProbe)) {
+        throw '图序的 .venv 未能启动命令行或桌面解释器，或无法加载 Tcl/Tk。请检查 CPython 3.13 x64 的 Tcl/Tk 组件，再重新安装图序。'
     }
 
     $dependencies = "import importlib.metadata as metadata; from PIL import Image; import openpyxl; assert metadata.version('Pillow') == '13.0.0' and metadata.version('openpyxl') == '3.1.5' and metadata.version('et-xmlfile') == '2.0.0'"

@@ -10,6 +10,7 @@ import re
 from shutil import which
 import subprocess
 import sys
+import tracemalloc
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -36,6 +37,302 @@ from workflow_v34 import main as workflow_main
 
 
 class ReportMappingTests(unittest.TestCase):
+    def test_preview_streams_long_unselected_columns_and_preserves_the_selected_rows(self):
+        reports = Reports(Sessions(self.workspace))
+        count, width = 192, 16384
+        def rows():
+            yield ('note1', 'SKU', 'note2', 'Child ASIN', 'note3', 'note4')
+            for index in range(count):
+                note = f'{index:04d}' + 'x' * (width - 4)
+                yield note, 'ME123-Red-M', note, 'B000000091', note, note
+            yield 'bad row', 'ME456-Blue-M', '', 'invalid', '', ''
+
+        for suffix in ('csv', 'xlsx'):
+            source = self.base / ('wide.' + suffix)
+            if suffix == 'csv':
+                with source.open('w', encoding='utf-8-sig', newline='') as stream:
+                    csv.writer(stream).writerows(rows())
+                sheet_name = None
+            else:
+                book = Workbook(write_only=True)
+                book.create_sheet('Cover').append(('notes only',))
+                sheet_name = 'Report'
+                sheet = book.create_sheet(sheet_name)
+                for row in rows():
+                    sheet.append(row)
+                book.save(source)
+                book.close()
+            with self.subTest(suffix=suffix):
+                tracemalloc.start()
+                try:
+                    preview = reports.preview(source, sheet=sheet_name)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, count * width * 2, 'unselected 12 MiB of descriptions retained')
+                self.assertEqual((preview['sku_column'], preview['asin_column'], preview['sheet']), (1, 3, sheet_name))
+                self.assertEqual((preview['records'], preview['usable_mappings']), (count + 1, 1))
+                self.assertEqual(preview['issue_details'][0]['source_row'], count + 2)
+                reports.apply(preview['preview_id'])
+                active, _ = catalog_data.current_catalog(self.workspace)
+                self.assertEqual(active['products']['ME123']['colors'], {'Red':['B000000091']})
+
+    def test_unresolved_columns_still_report_unreadable_tail_records(self):
+        baseline = self.report_preview('good', [('ME123-Red-M', 'B000000091')])
+        self.command('report-apply', '--preview-id', baseline['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        original = pointer.read_bytes()
+        source = self.base / 'ambiguous.csv'
+        source.write_text('SKU,MSKU,ASIN\nME123-Red-M,key,B000000091\n'
+                          + 'x' * (csv.field_size_limit() + 1) + ',y,z\n', encoding='utf8')
+        self.assertIn('文本字段', self.command('report-preview', '--source', source, expect=2)['error'])
+        self.assertIn('文本字段', self.command('catalog', '--incremental', '--source', source, expect=2)['error'])
+        workbook = self.base / 'ambiguous.xlsx'
+        book = Workbook()
+        book.active.append(('SKU', 'MSKU', 'ASIN'))
+        book.active.append(('ME123-Red-M', 'key', 'B000000091'))
+        book.active.append((1234567, 'a', 'b'))
+        book.save(workbook)
+        book.close()
+        damaged = self.base / 'damaged-tail.xlsx'
+        with ZipFile(workbook) as source_zip, ZipFile(damaged, 'w', compression=ZIP_DEFLATED) as result_zip:
+            for item in source_zip.infolist():
+                raw = source_zip.read(item)
+                if item.filename == 'xl/worksheets/sheet1.xml':
+                    self.assertIn(b'<v>1234567</v>', raw)
+                    raw = raw.replace(b'<v>1234567</v>', b'<v>notNumeric</v>')
+                result_zip.writestr(item, raw)
+        self.assertIn('无法读取 XLSX', self.command('report-preview', '--source', damaged, expect=2)['error'])
+        self.assertEqual(pointer.read_bytes(), original)
+
+    def test_global_color_aliases_keep_both_products_across_hash_seeds_and_old_snapshots(self):
+        source = self.base / 'two-spellings.tsv'
+        source.write_text('SKU\tASIN\nME123-Red-S\tB000000001\nME456-RED-M\tB000000002\n', encoding='utf8')
+        other = self.base / 'other.tsv'
+        other.write_text('SKU\tASIN\nME789-Blue-S\tB000000003\n', encoding='utf8')
+        def activate(route, path):
+            if route == 'catalog':
+                return self.command('catalog', '--source', path)
+            plan = self.command('report-preview', '--source', path)
+            return self.command('report-apply', '--preview-id', plan['preview_id'])
+        for route in ('report-apply', 'catalog'):
+            with self.subTest(route=route):
+                with patch.dict(os.environ, PYTHONHASHSEED='0'):
+                    first = activate(route, source)
+                snapshot = self.workspace / 'catalogs' / first['version'] / 'catalog.json'
+                original = json.loads(snapshot.read_bytes())
+                activate(route, other)
+                with patch.dict(os.environ, PYTHONHASHSEED='2'):
+                    again = activate(route, source)
+                self.assertEqual(again['version'], first['version'])
+                self.assertEqual(original['all_colors'], ['RED', 'Red'])
+                self.assertEqual(original['products']['ME123']['colors'], {'Red':['B000000001']})
+                self.assertEqual(original['products']['ME456']['colors'], {'RED':['B000000002']})
+                activate(route, other)
+                legacy = json.dumps({**original, 'all_colors': ['Red', 'RED']}).encode()
+                snapshot.write_bytes(legacy)
+                self.assertEqual(activate(route, source)['version'], first['version'])
+                self.assertEqual(snapshot.read_bytes(), legacy)
+                activate(route, other)
+                unchanged_pointer = (self.workspace / 'catalog-current.json').read_bytes()
+                for invalid in (['RED'], ['Red', 'RED', 'Red'], ['Red', 'red']):
+                    invalid_bytes = json.dumps({**original, 'all_colors': invalid}).encode()
+                    snapshot.write_bytes(invalid_bytes)
+                    if route == 'catalog':
+                        error = self.command('catalog', '--source', source, expect=2)
+                    else:
+                        preview = self.command('report-preview', '--source', source)
+                        error = self.command('report-apply', '--preview-id', preview['preview_id'], expect=2)
+                    self.assertIn('快照', error['error'])
+                    self.assertEqual((self.workspace / 'catalog-current.json').read_bytes(), unchanged_pointer)
+                    self.assertEqual(snapshot.read_bytes(), invalid_bytes)
+
+        with patch.object(catalog_data, 'CLEANER_SCHEMA', catalog_data.CLEANER_SCHEMA - 1):
+            previous = Reports(Sessions(self.workspace)).preview(source)
+        staged = self.workspace / 'report-previews-v31' / (previous['preview_id'] + '.json')
+        old_preview = json.loads(staged.read_bytes())
+        old_preview['data']['all_colors'] = ['Red', 'RED']
+        staged.write_text(json.dumps(old_preview), encoding='utf8')
+        self.assertEqual(self.command('report-apply', '--preview-id', previous['preview_id'])['version'],
+                         previous['version'])
+
+    def test_reactivating_existing_snapshots_checks_approved_contents_before_changing_default(self):
+        self.install_reviewed_test_server()
+        first = self.base / 'first.tsv'
+        duplicate = self.base / 'identical-copy.tsv'
+        current = self.base / 'current.tsv'
+        first.write_text('SKU\tASIN\nME123-Red-S\tB000000091\n', encoding='utf8')
+        duplicate.write_bytes(first.read_bytes())
+        current.write_text('SKU\tASIN\nME123-Red-S\tB000000092\n', encoding='utf8')
+        pointer = self.workspace / 'catalog-current.json'
+        for route in ('catalog', 'report-apply'):
+            def activate(source):
+                if route == 'catalog':
+                    return self.command(route, '--source', source)
+                preview = self.command('report-preview', '--source', source)
+                return self.command(route, '--preview-id', preview['preview_id'])
+            with self.subTest(route=route):
+                version = activate(first)['version']
+                snapshot = self.workspace / 'catalogs' / version / 'catalog.json'
+                frozen = snapshot.read_bytes()
+                original = json.loads(frozen)
+                activate(current)
+                prior = pointer.read_bytes()
+                options = ['--source', duplicate] if route == 'catalog' else [
+                    '--preview-id', self.command('report-preview', '--source', duplicate)['preview_id']]
+                for damaged in (b'{', json.dumps({**original, 'version': '1234567890abcdef'}).encode(),
+                                json.dumps({**original, 'products': {}}).encode(),
+                                json.dumps({**original, 'records': [dict(original['records'][0], asin='B000000099')]}).encode(),
+                                json.dumps({**original, 'sku_lookup': {}}).encode()):
+                    snapshot.write_bytes(damaged)
+                    error = self.command(route, *options, expect=2)
+                    self.assertIn('快照', error['error'])
+                    if route == 'report-apply':
+                        status, body = self.reviewed_test_request('/api/report/apply', {'preview_id': options[1]})
+                        self.assertEqual(status, 400, body)
+                        self.assertIn('快照', json.loads(body)['error'])
+                    self.assertEqual((pointer.read_bytes(), snapshot.read_bytes()), (prior, damaged))
+                snapshot.write_bytes(frozen)
+                self.assertEqual(activate(duplicate)['version'], version)
+                self.assertEqual(snapshot.read_bytes(), frozen)
+
+    def test_incremental_reactivation_checks_inherited_rows_and_accepts_equivalent_input_copies(self):
+        base_report = self.base / 'base.tsv'
+        base_report.write_text('SKU\tASIN\nME123-Red-S\tB000000091\nME456-Blue-S\tB000000092\n'
+                               'ME123-Green-S\tinvalid\n', encoding='utf8')
+        first = self.command('catalog', '--source', base_report)
+        delta = self.base / 'add.tsv'
+        delta.write_text('SKU\tASIN\nME123-Red-S\tB000000001\nME456-Blue-S\tB000000001\n'
+                         'ME456-Blue-S\tB000000002\nME123-Yellow-S\tB000000004\n', encoding='utf8')
+        applied = self.command('catalog', '--incremental', '--source', delta)
+        snapshot = self.workspace / 'catalogs' / applied['version'] / 'catalog.json'
+        snapshot_bytes = snapshot.read_bytes()
+        saved = json.loads(snapshot_bytes)
+        self.assertTrue(saved['sku_conflict_asin_claims'])
+        self.assertTrue(saved['issues'])
+        self.assertEqual(self.command('catalog', '--source', base_report)['version'], first['version'])
+        pointer = self.workspace / 'catalog-current.json'
+        before = pointer.read_bytes()
+        copy = self.base / 'delta-copy.tsv'
+        copy.write_bytes(delta.read_bytes())
+        args = ('catalog', '--incremental', '--source', copy)
+        for field in ('issues', 'sku_conflict_asin_claims'):
+            damaged = json.dumps({**saved, field: []}).encode()
+            snapshot.write_bytes(damaged)
+            self.assertIn('快照', self.command(*args, expect=2)['error'])
+            self.assertEqual((pointer.read_bytes(), snapshot.read_bytes()), (before, damaged))
+        snapshot.write_bytes(snapshot_bytes)
+        self.assertEqual(self.command(*args)['version'], applied['version'])
+        self.assertEqual(snapshot.read_bytes(), snapshot_bytes)
+
+    def test_status_preserves_workspace_recovery_when_the_default_catalog_is_unavailable(self):
+        first = self.report_preview('first', [('ME123-Red-S', 'B000000091')])
+        self.command('report-apply', '--preview-id', first['preview_id'])
+        state = self.open_session('Red')
+        job = self.command('run', '--session', state, '--only-organize')
+        journal = self.workspace / 'tasks' / job['task_id'] / 'task.json'
+        original_job = journal.read_bytes()
+        pointer = self.workspace / 'catalog-current.json'
+        snapshot = self.workspace / 'catalogs' / first['version'] / 'catalog.json'
+        healthy_pointer, healthy_snapshot = pointer.read_bytes(), snapshot.read_bytes()
+        self.install_reviewed_test_server()
+        for bad_path, content in ((pointer, b'{'), (pointer, b'{}'), (pointer, None),
+                                  (snapshot, b''), (snapshot, None),
+                                  (snapshot, json.dumps({'version': first['version']}).encode())):
+            with self.subTest(path=bad_path.name, content=content):
+                pointer.write_bytes(healthy_pointer)
+                snapshot.write_bytes(healthy_snapshot)
+                if content is None:
+                    bad_path.unlink()
+                else:
+                    bad_path.write_bytes(content)
+                for script in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
+                    result = self.command('status', entry=script)
+                    self.assertIn('报告', result['catalog_warning'])
+                    self.assertIn(state, [item['session_id'] for item in result['recent_sessions']])
+                    self.assertIn(job['task_id'], [item['task_id'] for item in result['recent_tasks']])
+                specific = self.command('status', '--session', state)
+                self.assertEqual(specific['session_batches']['visible_job'], job['task_id'])
+                self.assertEqual(specific['session_batches']['undo_job'], job['task_id'])
+                self.assertEqual(self.reviewed_test_request('/api/session/' + state)[0], 200)
+                self.assertEqual(journal.read_bytes(), original_job)
+                if bad_path is snapshot:
+                    self.command('slot-run', '--session', state, '--output-root', self.output, expect=2)
+        pointer.write_bytes(healthy_pointer)
+        snapshot.write_bytes(healthy_snapshot)
+        self.assertNotIn('catalog_warning', self.command('status', '--session', state))
+        self.assertEqual(self.command('status', entry='workflow.py')['catalog'], json.loads(healthy_pointer))
+
+    def test_bad_automatic_text_columns_can_be_reselected_without_replacing_the_report(self):
+        prior = self.report_preview('active', [('ME123-Red-S', 'B000000001')])
+        self.command('report-apply', '--preview-id', prior['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        initial = pointer.read_bytes()
+        for suffix, delimiter in [('csv', ','), ('tsv', '\t'), ('txt', '\t')]:
+            with self.subTest(suffix=suffix):
+                source = self.base / ('wrong-default.' + suffix)
+                headers = ('SKU', 'Vendor code', 'ASIN')
+                source.write_text(delimiter.join(headers) + '\n' +
+                                  delimiter.join(('warehouse code', 'ME123-Red-S', 'B000000093')),
+                                  encoding='utf8')
+                preview = self.command('report-preview', '--source', source)
+                self.assertEqual(preview['headers'], list(headers))
+                self.assertTrue(preview['needs_columns'])
+                self.assertIn('未识别到款号与颜色', preview['message'])
+                self.assertNotIn('preview_id', preview)
+                self.assertEqual(pointer.read_bytes(), initial)
+                chosen = self.command('report-preview', '--source', source, '--sku-column', 1, '--asin-column', 2)
+                self.assertEqual(chosen['usable_mappings'], 1)
+        applied = self.command('report-apply', '--preview-id', chosen['preview_id'])
+        self.assertEqual(applied['sku_column'], 1)
+
+    def test_conflict_only_changes_appear_in_both_report_and_session_previews(self):
+        good = [('ME123-Red-S', 'B000000001'), ('ME456-Blue-S', 'B000000002')]
+        initial = self.report_preview('without-conflict', good)
+        self.command('report-apply', '--preview-id', initial['preview_id'])
+        sid = self.open_session('Red')
+        changed = self.report_preview('with-conflict', [*good, ('ME123-Red-M', 'invalid')])
+        self.command('report-apply', '--preview-id', changed['preview_id'])
+        switch = self.command('switch-preview', '--session', sid)
+        for result in changed, switch:
+            self.assertEqual([result['changes'][k] for k in ('added', 'removed', 'changed')], [0, 0, 0])
+            self.assertEqual(result['changes']['mapping_conflicts_added'], 1)
+            difference, = result['change_details']['mapping_conflicts_added']
+            self.assertEqual(difference['product'], 'ME123')
+            self.assertIn('ME123-Red-M', difference['reason'])
+        self.command('switch-apply', '--session', sid, '--version', switch['version'], '--revision', switch['revision'])
+        self.command('slot-run', '--session', sid, '--output-root', self.output, expect=2)
+        restored = self.report_preview('restored', good)
+        self.command('report-apply', '--preview-id', restored['preview_id'])
+        switch = self.command('switch-preview', '--session', sid)
+        for result in restored, switch:
+            self.assertEqual(result['changes']['mapping_conflicts_removed'], 1)
+            self.assertEqual(result['change_details']['mapping_conflicts_removed'], [difference])
+        self.command('switch-apply', '--session', sid, '--version', switch['version'], '--revision', switch['revision'])
+        self.assertEqual(self.command('slot-run', '--session', sid, '--output-root', self.output)['status'], 'packaged')
+
+    def test_incremental_keeps_diagnostics_for_retained_rows_until_the_same_sku_is_corrected(self):
+        original = self.report_preview('original', [('ME123-Red-M', 'invalid'), ('ME456-Blue-S', 'B000000002')])
+        self.command('report-apply', '--preview-id', original['preview_id'])
+        history = self.workspace / 'catalogs' / original['version'] / 'issues.json'
+        frozen = history.read_bytes()
+        updates = self.base / 'more.tsv'
+        updates.write_text('SKU\tASIN\nME456-Blue-S\tB000000003\n', encoding='utf8')
+        changed = self.command('catalog', '--incremental', '--source', updates)
+        catalog, path = catalog_data.current_catalog(self.workspace)
+        self.assertEqual(changed['issues'], 1)
+        self.assertEqual(json.loads((path.parent / 'issues.json').read_bytes()), catalog['issues'])
+        old_issue, = catalog['issues']
+        self.assertEqual(old_issue['source_path'], str(self.base / 'original.tsv'))
+        self.assertEqual(old_issue['source_sha256'], image_zip.sha256(self.base / 'original.tsv'))
+        self.assertEqual((old_issue['source_row'], old_issue['seller_sku'], old_issue['reasons']),
+                         (2, 'ME123-Red-M', ['missing_or_invalid_sku_asin']))
+        self.assertEqual(history.read_bytes(), frozen)
+        updates.write_text('SKU\tASIN\nME123-Red-M\tB000000004\n', encoding='utf8')
+        corrected = self.command('catalog', '--incremental', '--source', updates)
+        self.assertEqual(corrected['issues'], 0)
+        self.assertEqual(catalog_data.current_catalog(self.workspace)[0]['issues'], [])
+
     def setUp(self):
         temporary = self.enterContext(TemporaryDirectory(prefix='image-orderer-report-mapping-'))
         self.base = Path(temporary)
@@ -1305,12 +1602,19 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         self.command('catalog', '--incremental', '--source', delta)
         switch_to_latest()
         reject_red()
+        retained = catalog_data.current_catalog(self.workspace)[0]
+        saved_claims = {(row['asin'], row['source_sha256']) for row in retained['sku_conflict_asin_claims']}
+        diagnostics = {(issue['asin'], issue['source_sha256']) for issue in retained['issues']
+                       if issue['seller_sku'] == 'ME456-Blue-S' and 'sku_multiple_asins' in issue['reasons']}
+        self.assertEqual(diagnostics, saved_claims)
+        self.assertNotIn(image_zip.sha256(delta), {digest for _, digest in diagnostics})
 
         delta.write_text('SKU,ASIN1\nME456-Blue-S,B000000096\n', encoding='utf8')
         self.command('catalog', '--incremental', '--source', delta)
         switch_to_latest()
         current, _ = catalog_data.current_catalog(self.workspace)
         self.assertNotIn('sku_conflict_asin_claims', current)
+        self.assertFalse(any(issue['seller_sku'] == 'ME456-Blue-S' for issue in current['issues']))
         self.assertEqual(current['products']['ME456']['colors'], {'Blue': ['B000000096']})
         result = self.command('slot-run', *options, '--color', 'Red')
         with ZipFile(result['zip_files'][0]) as archive:

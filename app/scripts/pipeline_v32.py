@@ -21,7 +21,7 @@ from output_mapping import (OUTPUT_PREVIEW_REVISION, current_output_preview, req
 from pipeline_v3 import Pipeline as LegacyPipeline, legacy_worker_active, transition, undo_work_running
 from pipeline_v31 import (Pipeline as OldPipeline, apply_naming_undo, committed_output_signature, discover_naming_undo,
                           naming_undo_entries)
-from plan_v32 import prepare as prepare_scoped, package_order
+from plan_v32 import batch_members, prepare as prepare_scoped, package_order
 import scope_v32 as scopes
 from rename_files import durable_json, valid_name
 from session_v3 import path_key, now, require_output_outside_sources
@@ -30,6 +30,7 @@ from scope_v32 import signature as content_signature
 
 IMAGE_FOLDER = archive_stage.ImageStage.payload_directory
 LEGACY_IMAGE_RECOVERY_FOLDER = 'ASIN图片-恢复'
+REVIEWED_IMAGE_NAME = re.compile(r"([A-Z0-9]{10})\.(MAIN|PT0[1-8])(?:\.(.*))?", re.I | re.ASCII)
 
 
 def copy_temporary_name(destination_name):
@@ -290,8 +291,10 @@ class Pipeline(LegacyPipeline):
         receipt = {'task_id': task['task_id'], 'session_id': task['session_id'], 'delivery': str(delivery),
                    'plan_sha256': sha256(job / 'asin-output-plan.json'),
                    'directory_id': archive_stage.partial_file_identity(directory.lstat()), **details}
-        if directory == delivery and path.is_file():
-            require(load_json(path) == receipt, '已发布成品与原交付回执不同，现有文件已保留')
+        if path.is_file():
+            prior = load_json(path)
+            if directory == delivery or prior['directory_id'] == receipt['directory_id']:
+                require(prior == receipt, '成品与原交付回执不同，现有文件已保留')
         durable_json(path, receipt)
         if 'inventory' in details:
             durable_json(job / 'images-generated.json', details['inventory'])
@@ -316,6 +319,12 @@ class Pipeline(LegacyPipeline):
 
     def prepare(self, session_id, action="package", **kwargs):
         return prepare_scoped(self, session_id, action, **kwargs)
+
+    def preview(self, preview_id):
+        plan = super().preview(preview_id)
+        if plan.get('operation') == 'rename-only' and 'scope' in plan:
+            plan.update(batch_members(plan['before']['files'], plan['summary']))
+        return plan
 
     def start(self, preview_id, *, background=True):
         with self.guard, self.sessions.lock:
@@ -446,7 +455,7 @@ class Pipeline(LegacyPipeline):
             if publish:
                 if existing and delivery.exists():
                     delivery.rename(delivery.with_name(f".interrupted-zip-{task['task_id']}-{uuid.uuid4().hex}"))
-                zip_stage.publish(delivery, publication=publication)
+                zip_stage.publish(delivery, publication=publication, packages=packages)
             paths = [str(delivery / package['name']) for package in packages]
             task.update(status="packaged", stage="done", zip_output=str(delivery), zip_files=paths,
                         packages=packages, image_count=common['image_count'])
@@ -717,13 +726,15 @@ class Pipeline(LegacyPipeline):
         for path in sorted(folder.iterdir()):
             if path.is_dir():
                 raise image_zip.InputError("ASIN 图片目录不能包含子文件夹：" + path.name)
-            if path.suffix.lower() not in image_zip.PHOTO_EXT:
+            match = REVIEWED_IMAGE_NAME.fullmatch(path.name)
+            if match is None and path.suffix.lower() not in image_zip.PHOTO_EXT:
                 continue
             require(path.resolve().parent == folder, "图片指向成品目录之外")
-            match = re.fullmatch(r"([A-Za-z0-9]{10})\.(MAIN|PT0[1-8])\.(jpg|jpeg|png|bmp)", path.name, re.I)
             require(match is not None, "图片命名无效：" + path.name)
+            extension = (match[3] or '').lower()
+            require('.' + extension in image_zip.SUPPORTED, '成品图片扩展名无效：' + path.name + '（支持 JPG、JPEG、PNG、BMP）')
             require_image(path)
-            asin, position, extension = match[1].upper(), match[2].upper(), match[3].lower()
+            asin, position = match[1].upper(), match[2].upper()
             require(asin in allowed_asins, "图片不属于本批 ASIN：" + path.name)
             require((asin, position) not in occupied, "同一 ASIN 位置有重复图片：" + path.name)
             occupied.add((asin, position))
@@ -926,7 +937,8 @@ class Pipeline(LegacyPipeline):
                         self._validate_reviewed_mapping(task)
                         durable_json(journal.with_name('pack-' + preview_id + '.json'), dict(preview, packages=packages))
 
-                    stage.publish(folder, publication=lambda: self.sessions.verify_product_for_publication(approve_publication))
+                    stage.publish(folder, publication=lambda: self.sessions.verify_product_for_publication(approve_publication),
+                                  packages=packages)
                     self._finish_reviewed_output(task, preview, folder, packages)
                     self._schedule_zip_cleanup(task, stage)
                 except Exception as exc:

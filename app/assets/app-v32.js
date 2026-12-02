@@ -187,6 +187,14 @@ function presentRetryStatus(session, latest) {
   session.retry_status_unavailable = false;
   renderResult();
 }
+function batchRetryAction(job) {
+  const session = S.session, target = session?.retry_job;
+  if (!target || job.session_id !== session.session_id || session.pending_job ||
+      session.retry_status_unavailable || session.batch_sync_pending || S.saved !== S.dirty ||
+      batchRunning(job) || job.recovery_status === 'needs-recovery') return null;
+  if (target === job.task_id) return job.status === 'package-failed' ? {action:'retry', label:'只重试输出'} : null;
+  return {action:'retry-output', label:'重试上一次失败输出'};
+}
 function batchUndoAction(job) {
   const session = S.session;
   if (!session || job.session_id !== session.session_id || !session.undo_job || session.pending_job ||
@@ -470,6 +478,7 @@ function render(){
   $('data-note').textContent=[reportNote,S.catalog.reportError,state?.color_layout_warning].filter(Boolean).join('\n\n');
   $('switch-catalog').hidden=!loaded||!latest?.version||latest.version===state.catalog_version;
   $('colors').innerHTML=palette().map(color=>{const rows=colorRows(color),n=rows.filter(f=>f.position!==null).length;return `<button class="color ${M.sameColor(color,S.active)?'active':''}" data-color="${esc(color)}"><span class="dot" style="--paint:${paint(color)}"></span><span class="color-info"><b>${esc(color)}</b><small>${n} / 9 个位置 · ${rows.length-n} 张额外</small></span></button>`;}).join('');
+  for(const id of ['open-folder','open-path','import-button','report-button','choose-output'])$(id).disabled=S.working;
   if(!loaded)return;
   renderScope();
   const within=S.files.filter(f=>M.allows(S.scope,f.color)),selected=within.filter(f=>f.position!==null).length;
@@ -479,7 +488,7 @@ function render(){
     const colors=layoutColors();if(S.active&&!colors.some(color=>M.sameColor(color,S.active)))colors.push(S.active);
     const boards=colors.map(colorBoard);if(S.files.some(f=>!f.color))boards.push(colorBoard(null));reconcile($('boards'),boards);
   }else{let grid=$('boards').querySelector('.click-grid');if(!grid){grid=document.createElement('div');grid.className='click-grid';}reconcile(grid,S.files.map(imageCard));reconcile($('boards'),[grid]);}
-  for(const id of ['organize-package','generate-images','organize-only','replace-preview','clear-color','clear-all','apply-batch','import-button','open-folder','open-path','mode-drag','mode-click','sku-button','add-color','display-mode','export-draft','check-all','uncheck','batch-slot','batch-color','drag-behavior','report-button','choose-output','switch-catalog','scope-mode'])$(id).disabled=S.working;
+  for(const id of ['organize-package','generate-images','organize-only','replace-preview','clear-color','clear-all','apply-batch','mode-drag','mode-click','sku-button','add-color','display-mode','export-draft','check-all','uncheck','batch-slot','batch-color','drag-behavior','switch-catalog','scope-mode'])$(id).disabled=S.working;
   for(const id of ['organize-only','organize-package','generate-images'])$(id).disabled=S.working||(S.scope.mode==='colors'&&!S.scope.colors.length);
   $('clear-color').disabled=S.working||!M.allows(S.scope,S.active);
 }
@@ -492,8 +501,8 @@ function renderResult(){
  if(job.naming_undo_status==='undone')text+=' 本批命名已撤销，成品保留。';
  if(job.warning)text+=' '+job.warning;
  const jobScope=job.scope||{mode:'all',colors:[]};text+=jobScope.mode==='all'?' 本批处理全部颜色。':' 本批颜色：'+jobScope.colors.join('、')+'。';
- const undo = batchUndoAction(job);
- el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${undo?`<button data-job-action="${undo.action}">${undo.label}</button>`:''}${job.status==='package-failed'&&!job.images_dir?'<button data-job-action="retry">只重试输出</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
+ const undo = batchUndoAction(job), retry = batchRetryAction(job);
+ el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${undo?`<button data-job-action="${undo.action}">${undo.label}</button>`:''}${retry?`<button data-job-action="${retry.action}">${retry.label}</button>`:''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
 }
 
 async function preview(action, advanced = false) {
@@ -592,12 +601,19 @@ async function saveOrderDownload(response, fallbackName) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 async function downloadOrder(confirmed) {
+  const session = S.session, preview = confirmed ? S.preview : null;
+  if (!session) throw Error('请先选择图片目录');
+  await scopeQueue.catch(()=>{});
   await flush();
-  if (confirmed) requireOutputProduct(S.preview?.action);
+  if (S.session !== session || S.saved !== S.dirty) throw Error('页面数据已过期，请重新载入任务');
+  if (confirmed) {
+    if (!preview || S.preview !== preview) throw Error('请重新预览本次操作');
+    requireOutputProduct(preview.action);
+  }
   const response = await fetch('/api/export', {
     method:'POST', headers:{'Content-Type':'application/json','X-Glassbox-Token':BOOT.token},
-    body:JSON.stringify({session_id:S.session.session_id, kind:confirmed ? 'confirmed' : 'draft',
-                         preview_id:confirmed ? S.preview?.preview_id : undefined}),
+    body:JSON.stringify({session_id:session.session_id,revision:session.revision, kind:confirmed ? 'confirmed' : 'draft',
+                         preview_id:confirmed ? preview?.preview_id : undefined}),
   });
   await saveOrderDownload(response, confirmed ? '图序-确认清单.json' : '图序-草稿.json');
   notice('已导出，包含完整原图路径和任务 ID。');
@@ -823,6 +839,10 @@ const reportDialog = $('report-dialog');
 const reportFields = ['report-sheet', 'report-sku', 'report-asin'];
 let reportPreview = null, reportRequest = 0, reportApplying = false;
 
+function reportMappingChanges(changes) {
+  const added = changes.mapping_conflicts_added || 0, removed = changes.mapping_conflicts_removed || 0;
+  return added || removed ? `\n款号映射冲突新增 ${added} 条，解除 ${removed} 条。` : '';
+}
 function reportSelection() {
   return {path: $('report-path').value, sheet: $('report-sheet').value,
           sku_column: $('report-sku').value, asin_column: $('report-asin').value};
@@ -910,7 +930,7 @@ $('report-preview').onclick = guarded(async () => {
     return;
   }
   const usableMappings = value.usable_mappings ?? value.usable;
-  $('report-summary').textContent = `${value.source_name}\n记录 ${value.records}，可用款号颜色映射 ${usableMappings}，款号 ${value.products}\n待核对行 ${value.issues}，存在冲突的款号 ${value.conflicts}\n新增 ${value.changes.added}，消失 ${value.changes.removed}，变化 ${value.changes.changed}\n确认后完整更新默认报告；当前任务数据不自动切换。` +
+  $('report-summary').textContent = `${value.source_name}\n记录 ${value.records}，可用款号颜色映射 ${usableMappings}，款号 ${value.products}\n待核对行 ${value.issues}，存在冲突的款号 ${value.conflicts}\n新增 ${value.changes.added}，消失 ${value.changes.removed}，变化 ${value.changes.changed}${reportMappingChanges(value.changes)}\n确认后完整更新默认报告；当前任务数据不自动切换。` +
     '\n差异明细（每类最多50条）：' + JSON.stringify(value.change_details) +
     '\n冲突：' + JSON.stringify(value.conflict_details) +
     '\n待核对行（最多50条）：' + JSON.stringify(value.issue_details);
@@ -931,13 +951,19 @@ $('report-apply').onclick = guarded(async () => {
   const controls = Array.from(reportDialog.querySelectorAll('input, select, button'), element => [element, element.disabled]);
   for (const [element] of controls) element.disabled = true;
   try {
-    await api('/api/report/apply', {preview_id: previewId});
+    const activated = await api('/api/report/apply', {preview_id: previewId});
     invalidateReportPreview();
-    S.latestCatalog = await api('/api/catalog');
+    let message = '新报告已启用。当前任务可查看差异后另行切换。';
+    try {
+      S.latestCatalog = await api('/api/catalog');
+    } catch (error) {
+      S.latestCatalog = {...unavailableCatalog(error), version:activated.version};
+      message = '新报告已启用。暂时无法读取新报告的商品列表：' + error.message + '。请重新打开页面刷新。';
+    }
     if (!S.session) S.catalog = S.latestCatalog;
     render();
     reportDialog.close();
-    notice('新报告已启用。当前任务可查看差异后另行切换。');
+    notice(message, Boolean(S.latestCatalog.reportError));
   } catch (error) {
     invalidateReportPreview();
     $('report-summary').textContent = error.message;
@@ -951,6 +977,7 @@ $('report-apply').onclick = guarded(async () => {
 $('switch-catalog').onclick=guarded(async()=>{
   const session = S.session;
   if (!session || S.working || !$('busy').hidden) return;
+  switchPreview = null;
   busy(true,'正在核对商品报告变更…');
   try {
     await scopeQueue.catch(()=>{});
@@ -958,14 +985,18 @@ $('switch-catalog').onclick=guarded(async()=>{
     if (S.session !== session) return;
     const preview = await api('/api/catalog-switch/preview',{session_id:session.session_id});
     if (S.session !== session) return;
+    if (preview.session_id !== session.session_id || preview.revision !== session.revision || S.dirty !== S.saved)
+      throw Error(DRAFT_REVISION_CONFLICT);
     switchPreview = preview;
-    $('switch-summary').textContent=`新报告：${switchPreview.source.name}\n新增 ${switchPreview.changes.added}，消失 ${switchPreview.changes.removed}，变化 ${switchPreview.changes.changed}\n差异明细（每类最多50条）：${JSON.stringify(switchPreview.change_details)}\n排图保持原样；切换后请重新预览输出。`;
+    $('switch-summary').textContent=`新报告：${switchPreview.source.name}\n新增 ${switchPreview.changes.added}，消失 ${switchPreview.changes.removed}，变化 ${switchPreview.changes.changed}${reportMappingChanges(switchPreview.changes)}\n差异明细（每类最多50条）：${JSON.stringify(switchPreview.change_details)}\n排图保持原样；切换后请重新预览输出。`;
     $('switch-dialog').showModal();
   } finally { busy(false); }
 });
 $('switch-apply').onclick=guarded(async()=>{
   const session = S.session, preview = switchPreview;
-  if (!session || preview?.session_id !== session.session_id || S.working || !$('busy').hidden) return;
+  if (!session || !preview || !$('switch-dialog').open || S.working || !$('busy').hidden) return;
+  if (preview.session_id !== session.session_id || preview.revision !== session.revision || S.dirty !== S.saved)
+    throw Error(DRAFT_REVISION_CONFLICT);
   busy(true,'正在切换商品报告…');
   $('switch-apply').disabled=true;
   try {
@@ -1034,7 +1065,7 @@ document.addEventListener('keydown',event=>{
 
 function renderScope(){
  $('scope-mode').value=S.scope.mode;$('scope-colors').hidden=S.scope.mode!=='colors';
- const colors=layoutColors();
+ const colors=S.scope.mode==='colors'?palette():[];
  $('scope-colors').innerHTML=colors.map(c=>`<label><input type="checkbox" data-scope-color="${esc(c)}" ${S.scope.colors.some(v=>M.sameColor(v,c))?'checked':''} ${S.working?'disabled':''}> ${esc(c)}</label>`).join('');
  $('scope-summary').textContent=S.scope.mode==='all'?'本次处理全部颜色；额外图按原规则归档。':S.scope.colors.length?'本次仅处理：'+S.scope.colors.join('、')+'。其他颜色只读，原图与额外图保持原处。':'请勾选本次处理的颜色。';
 }

@@ -40,8 +40,8 @@ def sha256(path):
 def run_entry(project, name, *args, expect=0):
     cmd = str(Path(os.environ["WINDIR"]) / "System32/cmd.exe")
     inner = subprocess.list2cmdline([str(project / name), *map(str, args)])
-    env = {k: v for k, v in os.environ.items()
-           if k.upper() not in {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"}}
+    env = dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(project / ".local/test-coordination"),
+               PYTHONHOME=str(project / "unrelated-python"), PYTHONPATH=str(project / "unrelated-packages"))
     completed = subprocess.run(
         f'"{cmd}" /d /s /c "{inner}"', executable=cmd, cwd=project.parent,
         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
@@ -86,7 +86,10 @@ def install_twice(project):
     check((venv / "Scripts/python.exe").is_file(), "Setup did not create project-local Python")
     host = installed_host(project)
     first = sha256(host / "ImageOrderer.exe")
+    windowed = venv / "Scripts/pythonw.exe"
+    windowed.unlink()
     run_entry(project, INSTALL, "-NonInteractive")
+    check(windowed.is_file(), "Repeating setup should repair the default desktop interpreter")
     check(installed_host(project) == host and sha256(host / "ImageOrderer.exe") == first,
           "Repeating setup should reuse the built host")
     print("PASS missing-Python check, clean installation and repeat installation", flush=True)
@@ -273,6 +276,8 @@ def run_workflow(project):
             archive = Path(preview["archive_root"]).resolve().parent
             check(path.is_relative_to(archive), "The unselected image should stay in the archive after filename undo")
     verify_zip(task, expected, output)
+    check((project / ".local/test-coordination/root-locks-v1").is_dir(),
+          "The synthetic workflow should coordinate its transactions inside the test project")
     print(f"PASS CLI read the GUI draft, previewed, verified {len(expected)} ZIP names and SHA-256 values, and undid file renaming")
 
 

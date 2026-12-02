@@ -26,6 +26,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from image_zip import InputError
 from launch_support import (PROCESS_CREATION_FIELD, OutdatedService, WindowAdmissionError, ensure_service, read_runtime,
+                            registered_process_exited,
                             runtime_process_fields, service_request, source_fingerprint, verify_window_admission,
                             windows_process_state)
 from launch_v34 import launch
@@ -307,15 +308,29 @@ class DesktopLaunchTests(unittest.TestCase):
         self.runtime.write_text(json.dumps(old), encoding='utf-8')
 
         def stop_fixture_backend():
-            if self.runtime.is_file():
-                current = json.loads(self.runtime.read_text(encoding='utf-8'))
-                if current['token'] != old['token'] and windows_process_state(current['pid'])[0] is not True:
-                    status, result = service_request(current, 'POST', '/api/exit')
-                    self.assertEqual((status, result['status']), (200, 'stopping'))
-                    deadline = time.monotonic() + 5
-                    while self.runtime.exists() and time.monotonic() < deadline:
-                        time.sleep(.02)
-                    self.assertFalse(self.runtime.exists())
+            active = read_runtime(self.runtime, self.workspace)
+            if not active or active[0]['token'] == old['token']:
+                return
+            current, _ = active
+            self.assertNotEqual(current['pid'], other.pid)
+            status, result = service_request(current, 'POST', '/api/exit')
+            self.assertEqual((status, result['status']), (200, 'stopping'))
+            # The registration disappears before Python exits. The Windows venv
+            # redirector can retain the inherited log handle until its own exit.
+            log = self.runtime_directory / 'server.log'
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if registered_process_exited(current) is True:
+                    try:
+                        log.unlink(missing_ok=True)
+                        break
+                    except PermissionError as error:
+                        if error.winerror != 32:
+                            raise
+                time.sleep(.02)
+            self.assertIs(registered_process_exited(current), True)
+            self.assertFalse(log.exists())
+            self.assertFalse(self.runtime.exists())
 
         self.addCleanup(stop_fixture_backend)
         checkout = self.base / 'launcher-source'

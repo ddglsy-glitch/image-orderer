@@ -9,6 +9,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 import catalog_data
@@ -50,6 +51,21 @@ class DraftUnavailable(InputError):
 
 class CatalogUnavailable(InputError):
     pass
+
+
+def read_snapshot(path, version, stamp):
+    data = catalog_data.read_catalog_version(path, version)
+    require(file_fingerprint(path) == stamp, "读取期间商品数据发生变化，请重试")
+    return data
+
+
+def existing_directory(value, message):
+    require(isinstance(value, (str, Path)), message)
+    text = str(value).strip().strip('"').strip()
+    require(text, message)
+    directory = Path(text).resolve()
+    require(directory.is_dir(), message)
+    return directory
 
 
 def read_draft_record(path):
@@ -117,10 +133,31 @@ def position(value):
     return 1 if value == "MAIN" else int(value[2:]) + 1
 
 
-def legacy_position(value):
-    require(isinstance(value, str) and (value == "MAIN" or re.fullmatch(r"PT(?:0[1-9]|[1-9][0-9])", value)),
-            f"旧清单槽位无效：{value}")
-    return 1 if value == "MAIN" else int(value[2:]) + 1
+def legacy_sequence_marks(data, save):
+    """Only v2 draft UI records can corroborate a slot beyond the original selector."""
+    if not save or data.get("format_version") != 2 or data.get("kind") != "draft":
+        return {}
+    marks = {}
+    ui = data.get("ui")
+    entries = ui.get("marks") if isinstance(ui, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str):
+                path, mark = entry
+                marks[path] = mark if path not in marks and isinstance(mark, dict) else None
+    return marks
+
+
+def legacy_position(value, color=None, mark=None):
+    if value == "MAIN":
+        return 1
+    if isinstance(value, str) and re.fullmatch(r"PT(?:0[1-9]|[1-9][0-9])", value):
+        return int(value[2:]) + 1
+    if mark and mark.get("method") == "sequence" and mark.get("color") == color:
+        n = mark.get("position")
+        if type(n) is int and 100 < n < 2 ** 53 and value == f"PT{n - 1}":
+            return n
+    raise InputError(f"旧清单槽位无效：{value}")
 
 
 def infer_product(catalog, folder_name):
@@ -167,13 +204,13 @@ def path_key(path):
     return os.path.normcase(str(Path(path).absolute())).casefold()
 
 
-def index_photo_paths(rows):
+def index_photo_paths(rows, path_field='source_path'):
     indexed = {}
     for row in rows:
-        path = row['source_path']
+        path = row if path_field is None else row[path_field]
         key = path_key(path)
         if key in indexed:
-            previous = indexed[key]['source_path']
+            previous = indexed[key] if path_field is None else indexed[key][path_field]
             raise InputError(f'无法区分以下图片路径，请核对文件名后重新打开：{previous}、{path}')
         indexed[key] = row
     return indexed
@@ -183,9 +220,9 @@ def photo_inventory(rows, path_field="source_path"):
     return {path_key(row[path_field]): (row["file_id"], row["size"], row["sha256"]) for row in rows}
 
 
-def restore_v1_membership(data, actual, assignments, inventory_only):
+def restore_v1_membership(data, actual, assignments, inventory_only, save):
     """Restore the color of ranked, excluded and waiting images in a v1 layout."""
-    labels, membership = {}, {}
+    labels, membership, invalid_groups = {}, {}, {}
 
     def assign(path, group_id):
         require(isinstance(path, str) and (path in actual or path in inventory_only) and (group_id is None or group_id in labels),
@@ -195,7 +232,18 @@ def restore_v1_membership(data, actual, assignments, inventory_only):
     for group in data.get("groups", []):
         group_id = group.get("id")
         require(isinstance(group_id, str) and group_id and group_id not in labels, "旧清单颜色分组无效")
-        labels[group_id] = group["label"]
+        label = group["label"]
+        require(isinstance(label, str) and label, "旧清单颜色分组无效")
+        labels[group_id] = label
+        if not color_key(label):
+            require(save and data.get("kind") == "draft" and data.get("tool_version") == "1.0.0"
+                    and isinstance(data.get("membership"), dict) and isinstance(group.get("parent"), str),
+                    "旧清单颜色分组无效")
+            order, excluded = group["order"], group.get("excluded")
+            require(isinstance(order, list) and isinstance(excluded, list)
+                    and all(isinstance(path, str) for path in [*order, *excluded])
+                    and len(set(order + excluded)) == len(order) + len(excluded), "旧草稿颜色分组冲突")
+            invalid_groups[group_id] = group
         for path in [*group["order"], *group.get("excluded", [])]:
             assign(path, group_id)
     for path in data.get("unassigned", []):
@@ -206,9 +254,24 @@ def restore_v1_membership(data, actual, assignments, inventory_only):
         for path, group_id in saved.items():
             require(group_id is None or isinstance(group_id, str), "旧草稿颜色分组无效")
             assign(path, group_id)
+    unassigned, verified_groups = set(), set()
     for path, group_id in membership.items():
-        if path in actual:
+        if group_id in invalid_groups:
+            group = invalid_groups[group_id]
+            parent, _, name = path.rpartition("/")
+            prefix = re.fullmatch(r"(.+)-([0-9]+)\.[^.]+", name)
+            require(path in actual and data["membership"].get(path) == group_id and parent == group["parent"]
+                    and prefix and 0 < int(prefix[2]) < 2 ** 53
+                    and catalog_data.color_spelling(prefix[1]) == catalog_data.color_spelling(group["label"]),
+                    f"旧草稿无法核实自动颜色分组：{path}")
+            uid = actual[path]["id"]
+            assignments[uid].update(color=None, position=None)
+            unassigned.add(uid)
+            verified_groups.add(group_id)
+        elif path in actual:
             assignments[actual[path]["id"]]["color"] = labels.get(group_id)
+    require(verified_groups == invalid_groups.keys(), "旧草稿含无法核实的空颜色组")
+    return unassigned
 
 
 def check_file(row, allowed):
@@ -300,7 +363,8 @@ class Sessions:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.busy = set()
-        self.catalog_cache = {}
+        # Keep the current and previous full reports handy when switching drafts.
+        self._cached_snapshot = lru_cache(maxsize=2)(read_snapshot)
 
     def file(self, session_id):
         require(isinstance(session_id, str) and re.fullmatch(r"[0-9a-f]{32}", session_id), "无效任务标识")
@@ -339,18 +403,11 @@ class Sessions:
         require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
         path = self.workspace / "catalogs" / version / "catalog.json"
         try:
-            stamp = file_fingerprint(path)
-            cached = self.catalog_cache.get(version)
-            if cached is not None and cached[0] == stamp:
-                return cached[1]
-            data = catalog_data.read_catalog_version(path, version)
-            require(file_fingerprint(path) == stamp, "读取期间商品数据发生变化，请重试")
+            return self._cached_snapshot(path, version, file_fingerprint(path))
         except FileNotFoundError as exc:
             raise CatalogUnavailable("任务所用的商品数据版本找不到") from exc
         except (OSError, ValueError) as exc:
             raise CatalogUnavailable(f"无法读取商品数据版本 {version}：{exc}") from exc
-        self.catalog_cache[version] = stamp, data
-        return data
 
     def catalog_public(self, version=None):
         data = self.catalog(version)
@@ -383,8 +440,7 @@ class Sessions:
     def open_root(self, root, **options):
         from task_journal import require_recovered_sources
 
-        root = Path(root).resolve()
-        require(root.is_dir(), "原图目录不存在")
+        root = existing_directory(root, "原图目录不存在")
         require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
         committing_drop = options.get('initial_rows') is not None and bool(options.get('receipt'))
         with self.lock, self.lock_root(root):
@@ -459,10 +515,10 @@ class Sessions:
 
     def verify(self, state):
         self.verify_recorded_files(state)
-        root = Path(state["root"])
-        actual = {path_key(p) for p in recursive_files(root, image_zip.PHOTO_EXT)}
-        expected = {path_key(f["source_path"]) for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root.resolve())}
-        require(actual == expected, "原目录图片清单变化，请重新读取目录或恢复对应草稿")
+        root = Path(state["root"]).resolve()
+        actual = index_photo_paths(recursive_files(root, image_zip.PHOTO_EXT), path_field=None)
+        expected = index_photo_paths(f for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root))
+        require(actual.keys() == expected.keys(), "原目录图片清单变化，请重新读取目录或恢复对应草稿")
 
     @staticmethod
     def require_legacy_editable_scope(state):
@@ -573,7 +629,7 @@ class Sessions:
             require(data.get("format") == "glassbox-image-order" and data.get("format_version") in {1, 2, 3}, "不支持的清单格式")
             by_id = {f["id"]: f for f in state["files"]}
             assignments = {}
-            overflow = []
+            overflow, unassigned = [], set()
             if data["format_version"] == 3:
                 require(data.get("source_root") == state["root"], "清单原图目录不一致，请选择正确目录")
                 if retain_unselected is not None:
@@ -615,6 +671,7 @@ class Sessions:
                                      'position': row['position'] if save and uid not in restored_ids else None}
                                for uid, row in by_id.items()}
                 chosen = set()
+                sequence_marks = legacy_sequence_marks(data, save)
                 for group in data.get("groups", []):
                     slots = group.get("slots", {})
                     require(isinstance(slots, dict), "旧清单槽位记录无效")
@@ -622,7 +679,11 @@ class Sessions:
                     for rank, path in enumerate(group["order"], 1):
                         require(path in actual and path not in chosen, "旧清单源图重复或不存在")
                         chosen.add(path)
-                        n = legacy_position(slots[path]) if path in slots else rank
+                        if path in slots:
+                            n = legacy_position(slots[path], group["label"], sequence_marks.get(path))
+                        else:
+                            require(legacy_v1 or rank <= 100, f"旧清单缺少可核实的槽位：{path}")
+                            n = rank
                         require(n not in occupied, f"旧清单中颜色 {group['label']} 的槽位重复")
                         occupied.add(n)
                         f = actual[path]
@@ -632,7 +693,9 @@ class Sessions:
                             n = None
                         assignments[f["id"]] = {"id": f["id"], "color": group["label"], "position": n}
                 if data["format_version"] == 1:
-                    restore_v1_membership(data, actual, assignments, inventory_only)
+                    unassigned = restore_v1_membership(data, actual, assignments, inventory_only, save)
+                    if unassigned:
+                        overflow = [uid for uid in overflow if uid not in unassigned]
                 for uid in overflow:
                     assignments[uid] = assignments.pop(uid)
             # Restoring a layout keeps the draft's confirmed report. A CLI
@@ -642,6 +705,7 @@ class Sessions:
                 self.catalog(version)
                 state["catalog_version"] = version
             ui = dict(data.get("ui", {}))
+            ui.setdefault("drag_behavior", "insert")
             if data["format_version"] == 2:
                 for old, current in (("extra", "extra_colors"), ("active", "active_color")):
                     if old in ui:
@@ -651,6 +715,9 @@ class Sessions:
                        "confirm_product": False}
             restored = (self.update(session_id, payload, preserve_scope=True, save=save) if preserve_scope
                         else self.update(session_id, payload, save=save))
+            warnings = []
+            if unassigned:
+                warnings.append(f"旧草稿中 {len(unassigned)} 张图片的颜色名称无效，已移到待指定颜色的额外区。")
             if overflow:
-                return {**restored, "restore_warning": f"已恢复九格内的原槽位和空格。旧清单有 {len(overflow)} 张图片超出九格，已按清单顺序放在额外区。请在整理或出图前核对。"}
-            return restored
+                warnings.append(f"已恢复九格内的原槽位和空格。旧清单有 {len(overflow)} 张图片超出九格，已按清单顺序放在额外区。请在整理或出图前核对。")
+            return {**restored, "restore_warning": " ".join(warnings)} if warnings else restored

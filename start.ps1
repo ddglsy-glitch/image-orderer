@@ -5,7 +5,7 @@ try {
     if (-not (Test-Path -LiteralPath $imagePython -PathType Leaf)) {
         throw '请先运行项目内的“安装图序.cmd”。'
     }
-    Start-Process -FilePath $imagePython -ArgumentList ('-B -X utf8 "' + $imageLauncher + '"') -WindowStyle Hidden
+    Start-Process -FilePath $imagePython -ArgumentList ('-E -s -B -X utf8 "' + $imageLauncher + '"') -WindowStyle Hidden
 } catch {
     Add-Type -AssemblyName PresentationFramework
     [void][System.Windows.MessageBox]::Show($_.Exception.Message, '图序启动失败')

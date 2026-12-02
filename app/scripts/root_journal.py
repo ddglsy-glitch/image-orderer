@@ -102,6 +102,29 @@ def _read_registered_marker(marker):
         raise
 
 
+def registered_drop_stage(path, preview_id):
+    """Only a pending drop may reserve its exact scratch directory from source scans."""
+    directory = state_directory() / 'pending-drops-v1'
+    if not directory.is_dir():
+        return False
+    with registry_transaction(directory / 'index'):
+        for marker in directory.glob('*.drop-pending'):
+            reference = _read_registered_marker(marker)
+            if reference is _RETIRED or reference['preview_id'] != preview_id:
+                continue
+            root = Path(reference['root'])
+            if path.parent not in (root, root.parent):
+                continue
+            journal = Path(reference['journal'])
+            require(journal.is_absolute() and journal.name == 'drop-pending.json' and _drop_marker(journal) == marker,
+                    '补图登记无法核对：' + str(marker))
+            saved = load_json(journal)
+            require(saved['preview_id'] == preview_id, '补图暂存登记与恢复记录不一致：' + str(journal))
+            if not saved.get('cleanup_complete') and Path(saved.get('stage', root.parent / path.name)) == path:
+                return True
+    return False
+
+
 def require_no_registered_drops(workspace, roots, *, allow_own=False):
     directory = state_directory() / 'pending-drops-v1'
     if not directory.is_dir():

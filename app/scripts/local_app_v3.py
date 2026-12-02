@@ -90,7 +90,7 @@ def copy_verified_snapshot(source, snapshot, size, expected_sha256, error):
 def native_picker():
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     executable = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
-    result = subprocess.run([str(executable), "-X", "utf8", str(Path(__file__).with_name("folder_picker_v3.py"))],
+    result = subprocess.run([str(executable), "-I", "-B", "-X", "utf8", str(Path(__file__).with_name("folder_picker_v3.py"))],
                             capture_output=True, text=True, encoding="utf-8", creationflags=flags)
     require(result.returncode == 0, "选择目录失败：" + result.stderr[-800:])
     return json.loads(result.stdout)["path"]
@@ -286,6 +286,13 @@ class Handler(BaseHTTPRequestHandler):
         with self.server.shutdown_protected_request():
             self.send_data(operation(*args))
 
+    def draft_for_export(self, data):
+        state = self.server.sessions.load(data["session_id"])
+        if "revision" in data:
+            revision = data["revision"]
+            require(type(revision) is int and revision == state["revision"], "页面数据已过期，请重新载入任务")
+        return state
+
     def preview_draft(self, data, prepare, **options):
         session_id = data['session_id']
         action = data.get('action', 'package')
@@ -405,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
                                           operation=data.get("operation", "organize"), targets=data.get("targets"))
                 result = {k: plan[k] for k in ("preview_id", "job_id", "revision", "action", "operation", "root", "archive_root", "summary", "output_count", "asin_count")}
             elif path == "/api/export":
-                state = self.server.sessions.load(data["session_id"])
+                state = self.draft_for_export(data)
                 confirmed = data.get("kind") == "confirmed"
                 if confirmed:
                     plan = self.server.pipeline.preview(data["preview_id"])

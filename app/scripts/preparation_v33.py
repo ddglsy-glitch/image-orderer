@@ -18,8 +18,8 @@ from picture_move import remove_empty_directory_verified, remove_file_verified
 from pipeline_v3 import legacy_worker_active, transition
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
-from session_v3 import (BASIC_COLORS, DraftUnavailable, archive_directory, available_copy_name, generated_component, identity,
-                        infer_color_match, infer_product, natural, now, path_key, photo_inventory, read_draft_record)
+from session_v3 import (BASIC_COLORS, DraftUnavailable, archive_directory, available_copy_name, existing_directory, generated_component, identity,
+                        index_photo_paths, infer_color_match, infer_product, natural, now, path_key, photo_inventory, read_draft_record)
 from session_v33 import merge_product_candidates, resolve_merge_product
 from source_scan import recursive_files
 
@@ -127,6 +127,11 @@ class Preparation:
 
     def _recover_applied_suffix(self, path, task, record):
         plan = load_json(path.with_name('plan.json'))
+        self._validate_suffix_record(path, task, plan, record)
+        return self._renamed_suffix_task(task, plan, path.with_name('rename-record.json'))
+
+    @staticmethod
+    def _validate_suffix_record(path, task, plan, record):
         require(plan['mode'] == task['mode'] == 'suffix' and plan['task_id'] == task['task_id'] == path.parent.name
                 and plan['destination'] == task['destination'] and plan['sources'] == record['allowed_roots'] == [task['destination']]
                 and record['format'] == 'glassbox-suffix-record' and record['format_version'] == 3,
@@ -137,7 +142,6 @@ class Preparation:
         require(entries == [{key: row[key] for key in ('old', 'new', *fields)} for row in record['entries']]
                 and plan['session_revisions'].keys() == record['states_before'].keys(),
                 '后缀改名记录与确认清单不一致')
-        return self._renamed_suffix_task(task, plan, path.with_name('rename-record.json'))
 
     def _recover_merge(self, path, task):
         final = Path(task['destination'])
@@ -206,14 +210,15 @@ class Preparation:
         return sorted(states, key=lambda s: s.get('updated_at', ''), reverse=True)
 
     def _source_root(self, root):
-        root = Path(str(root).strip().strip('"')).resolve()
-        require(root.is_dir() and not self.sessions.workspace.is_relative_to(root), '请选择有效的图片目录')
+        root = existing_directory(root, '请选择有效的图片目录')
+        require(not self.sessions.workspace.is_relative_to(root), '请选择有效的图片目录')
         return root
 
     def _scan(self, root, active_session=None, *, suffix=False, unavailable=None):
         paths = sorted(recursive_files(root, image_zip.PHOTO_EXT, include_other=True),
                        key=lambda p: natural(p.relative_to(root).as_posix()))
         photos = [p for p in paths if p.suffix.lower() in image_zip.PHOTO_EXT]
+        index_photo_paths(photos, path_field=None)
         states = self._states(photos, required=[active_session] if suffix and active_session else (),
                               skip_unavailable=True, unavailable=unavailable)
         active = next((s for s in states if s['session_id'] == active_session), states[0] if states else None)
@@ -408,8 +413,8 @@ class Preparation:
                 require(len({path_key(p) for p in roots}) == len(roots), '源目录重复')
                 require(not any(a != b and (a.is_relative_to(b) or b.is_relative_to(a)) for a in roots for b in roots),
                         '源目录互相包含，请移除重复范围')
-                output = Path(str(output_root or '').strip().strip('"')).resolve()
-                require(output_root and output.is_dir() and not any(output.is_relative_to(p) for p in roots),
+                output = existing_directory(output_root, '请选择源目录之外的已有保存位置')
+                require(not any(output.is_relative_to(p) for p in roots),
                         '请选择源目录之外的已有保存位置')
             else:
                 require(isinstance(suffix, str) and suffix, '后缀不能为空')
@@ -473,13 +478,12 @@ class Preparation:
         if plan['mode'] == 'merge':
             catalog = self.sessions.catalog()
             require(catalog['version'] == plan.get('merge_catalog_version'), '商品报告已变化，请重新预览')
-        expected = {path_key(r['source']): r for r in plan['rows']}
-        actual = set()
+        expected = index_photo_paths(plan['rows'], path_field='source')
         for root in roots:
             require(root.is_dir(), '源目录不存在')
-            actual.update(path_key(p) for p in recursive_files(root, image_zip.PHOTO_EXT))
-        require(actual == set(expected), '源目录图片清单已变化，请重新预览')
-        for key, row in expected.items():
+        actual = index_photo_paths((p for root in roots for p in recursive_files(root, image_zip.PHOTO_EXT)), path_field=None)
+        require(actual.keys() == expected.keys(), '源目录图片清单已变化，请重新预览')
+        for row in expected.values():
             path = Path(row['source'])
             require(any(path.resolve().is_relative_to(Path(p).resolve()) for p in plan['sources']), '图片超出本批范围')
             require(path.is_file() and identity(path) == row['file_id'] and path.stat().st_size == row['size'] and sha256(path) == row['sha256'],
@@ -705,14 +709,19 @@ class Preparation:
                   'states_before': states_before}
         record_file = job / 'rename-record.json'
         durable_json(record_file, record)
+        transitioned = False
         try:
             transition(record, record_file, 'new')
+            transitioned = True
             self._sync_paths(plan['rows'], 'destination', states_before)
             self.sessions.remember_colors(plan['rows'], plan['task_id'])
             record['status'] = 'applied'
             durable_json(record_file, record)
             durable_json(job / 'task.json', self._renamed_suffix_task(task, plan, record_file))
         except Exception as exc:
+            if not transitioned and record['status'] == 'prepared':
+                # The original files and drafts have not been touched.
+                raise
             record['error'] = str(exc)
             try:
                 transition(record, record_file, 'old')
@@ -755,8 +764,17 @@ class Preparation:
             require(record['status'] in {'applied', 'moving', 'needs-recovery'}, '本批未改名或已经撤销')
             if record['status'] == 'applied':
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
-            transition(record, record_file, 'old')
-            affected_session_ids = self._sync_paths(plan['rows'], 'source', [state['session_id'] for state in states])
+            # Older failed preflights attempted a rollback even before the first staging move.
+            # Every actual move recorded its temporary path before touching an original.
+            never_staged = (record['status'] == 'needs-recovery' and record.get('error') and record.get('recovery_error')
+                            and record['entries'] and all('temporary' in row and row['temporary'] is None
+                                                         for row in record['entries']))
+            if never_staged:
+                self._validate_suffix_record(record_file, task, plan, record)
+                affected_session_ids = []
+            else:
+                transition(record, record_file, 'old')
+                affected_session_ids = self._sync_paths(plan['rows'], 'source', [state['session_id'] for state in states])
             record.update(status='undone', affected_session_ids=affected_session_ids)
             durable_json(record_file, record)
             task = self._undone_task(task, record)

@@ -9,7 +9,7 @@ from pathlib import Path
 import catalog_data
 from image_zip import InputError, color_key, load_json, require
 from rename_files import durable_json
-from session_v3 import Sessions as LegacySessions, require_safe_retained_product_change, set_layout_row, slot
+from session_v3 import Sessions as LegacySessions, existing_directory, require_safe_retained_product_change, set_layout_row, slot
 
 VERSION = "3.1.0"
 
@@ -92,8 +92,7 @@ class Sessions(LegacySessions):
     def set_output(self, directory):
         with self.lock:
             require(not self.busy, "请等待当前文件操作完成后修改输出目录")
-            path = Path(str(directory).strip().strip('"')).resolve()
-            require(path.is_dir(), "输出目录不存在，请选择已有目录")
+            path = existing_directory(directory, "输出目录不存在，请选择已有目录")
             data = {"output_root": str(path), "version": VERSION}
             durable_json(self.workspace / "preferences-v31.json", data)
             return data

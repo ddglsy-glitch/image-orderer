@@ -26,15 +26,27 @@
 "use strict";
 const VERSION="1.0.0", SUPPORTED=new Set(["jpg","jpeg","png","bmp"]), PHOTO=new Set([...SUPPORTED,"webp","gif","tif","tiff","heic","heif","avif","svg"]);
 const $=id=>document.getElementById(id), esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const key=s=>s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu,"");
+// Full, locale-independent folding matches the report and manifest readers.
+function caseFold(text){
+  return Array.from(text, ch=>{
+    if(ch==="ı")return ch;
+    if(ch==="ẞ")return "ss";
+    if(/\p{Script=Cherokee}/u.test(ch))return ch.toUpperCase();
+    return ch.toUpperCase().toLowerCase();
+  }).join("");
+}
+const key=s=>caseFold(s.normalize("NFKC")).replace(/[^\p{L}\p{N}]/gu,"");
 const photoExtension=file=>{const dot=file.name.lastIndexOf(".");return dot>0?file.name.slice(dot+1).toLowerCase():""};
 const legacyExtension=file=>file.name.split(".").pop().toLowerCase();
-const spelling=s=>s.normalize("NFKC").toLowerCase().replace(/[\p{White_Space}\u001c-\u001f]/gu,"");
+const spelling=s=>caseFold(s.normalize("NFKC")).replace(/[\p{White_Space}\u001c-\u001f]/gu,"");
 const natural=(a,b)=>a.localeCompare(b,"zh-CN",{numeric:true,sensitivity:"base"});
 const state={folder:"",files:new Map(),legacyFiles:new Map(),groups:[],active:null,view:"number",history:[],busy:false,dirty:false,assignPath:null};
 let noticeTimer;
 function notice(text,error=false){$("notice").textContent=text;$("notice").className="notice"+(error?" error":"");$("notice").hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$("notice").hidden=true,error?11000:4500)}
-function busy(on,text="正在处理…"){state.busy=on;$("busy").hidden=!on;$("busy-text").textContent=text}
+function busy(on,text="正在处理…"){
+  state.busy=on;$("busy").hidden=!on;$("busy-text").textContent=text;
+  for(const area of document.querySelectorAll("header,.layout,footer,dialog"))area.inert=on;
+}
 function active(){return state.groups.find(g=>g.id===state.active)}
 function members(g){return [...state.files.values()].filter(f=>f.group===g.id).sort((a,b)=>natural(a.path,b.path))}
 function pending(g){return members(g).filter(f=>!g.order.includes(f.path)&&!g.excluded.includes(f.path))}
@@ -42,7 +54,7 @@ function slot(n){return n===0?"MAIN":`PT${String(n).padStart(2,"0")}`}
 function snapshot(){return {files:state.files,groups:structuredClone(state.groups),membership:[...state.files].map(([p,f])=>[p,f.group])}}
 function remember(){state.history.push(snapshot());if(state.history.length>50)state.history.shift();state.dirty=true}
 function invalidate(g){if(g){g.confirmed=false;g.confirmed_at=null}}
-function undo(){if(!state.history.length)return;const old=state.history.pop();state.files=old.files;state.groups=old.groups;for(const [p,g] of old.membership)state.files.get(p).group=g;for(const g of state.groups)invalidate(g);if(!active())state.active=state.groups[0]?.id;state.dirty=true;render();notice("已撤销。请重新确认排序。");}
+function undo(){if(state.busy)return;if(!state.history.length)return;const old=state.history.pop();state.files=old.files;state.groups=old.groups;for(const [p,g] of old.membership)state.files.get(p).group=g;for(const g of state.groups)invalidate(g);if(!active())state.active=state.groups[0]?.id;state.dirty=true;render();notice("已撤销。请重新确认排序。");}
 function createGroup(label,parent=""){let n=1;while(state.groups.some(g=>g.id===`g${n}`))n++;const g={id:`g${n}`,label,parent,order:[],excluded:[],confirmed:false,confirmed_at:null};state.groups.push(g);return g}
 function getUrl(f){if(!f.url)f.url=URL.createObjectURL(f.file);return f.url}
 async function decode(f){if(!f.supported){f.valid=false;f.problem="暂不支持预览\n请处理或明确排除";return}const img=new Image();try{await new Promise((res,rej)=>{img.onload=res;img.onerror=()=>rej(new Error("decode"));img.src=getUrl(f)});f.valid=true}catch{f.valid=false;f.problem="图片读取失败\n请检查原文件或明确排除"}finally{img.src=""}}
@@ -62,7 +74,7 @@ async function loadFolder(fileList){
      ignored++;continue;
    }
    const match=file.name.match(/^(.+)-(\d+)\.[^.]+$/),parent=path.includes("/")?path.slice(0,path.lastIndexOf("/")):"";
-   let g=null;if(match&&Number.isSafeInteger(Number(match[2]))&&Number(match[2])>=1){g=state.groups.find(x=>x.parent===parent&&spelling(x.label)===spelling(match[1]));if(!g)g=createGroup(match[1],parent)}
+   let g=null;if(match&&key(match[1])&&Number.isSafeInteger(Number(match[2]))&&Number(match[2])>=1){g=state.groups.find(x=>x.parent===parent&&spelling(x.label)===spelling(match[1]));if(!g)g=createGroup(match[1],parent)}
    state.files.set(path,{path,file,group:g?.id??null,source_number:match?Number(match[2]):null,supported:SUPPORTED.has(ext),valid:null,sha256:null,url:null});
   }
   const list=[...state.files.values()];for(let i=0;i<list.length;i+=3){$("busy-text").textContent=`正在检查图片 ${Math.min(i+3,list.length)} / ${list.length}`;await Promise.all(list.slice(i,i+3).map(decode))}
@@ -128,10 +140,10 @@ function restoreInventory(data, allowed){
   }else if(data.inventory_policy!=="photo-suffix")throw Error("未知的图片清单规则。");
   return photos;
 }
-async function importManifest(file){if(!file)return;if(!state.files.size&&!state.legacyFiles.size){notice("请先选择原图片文件夹，再导入排序单。",true);return}if(state.dirty&&!confirm("导入排序单将替换当前编号，是否继续？"))return;busy(true,"正在核对排序单和源图片…");try{
+async function importManifest(file){if(!file||state.busy)return;if(!state.files.size&&!state.legacyFiles.size){notice("请先选择原图片文件夹，再导入排序单。",true);return}if(state.dirty&&!confirm("导入排序单将替换当前编号，是否继续？"))return;busy(true,"正在核对排序单和源图片…");try{
  const data=JSON.parse(await file.text());if(data.format!=="glassbox-image-order"||data.format_version!==1||!["draft","confirmed"].includes(data.kind)||data.folder_name!==state.folder||!Array.isArray(data.files)||!Array.isArray(data.groups)||!Array.isArray(data.unassigned))throw new Error("排序单格式、版本或文件夹名称不匹配。");
  const inventory=restoreInventory(data,PHOTO);if(data.files.length!==inventory.size)throw new Error("图片数量变化，请使用相同的原文件夹。");const paths=new Set();for(const item of data.files){const f=inventory.get(item.path);if(!f||paths.has(item.path)||f.file.size!==item.size||await hash(f)!==item.sha256)throw new Error(`图片缺失、重复或内容变化：${item.path}`);paths.add(item.path)}
- const used=new Set(),ids=new Set(),groups=[];for(const item of data.groups){if(!item||typeof item.id!=="string"||!item.id||item.id==="unassigned"||ids.has(item.id)||typeof item.label!=="string"||!key(item.label)||!Array.isArray(item.order)||!Array.isArray(item.excluded)||!item.order.length&&!item.excluded.length&&!data.files.length)throw new Error("排序单颜色分组无效。");ids.add(item.id);for(const path of [...item.order,...item.excluded]){if(!paths.has(path)||used.has(path))throw new Error(`图片重复或不存在：${path}`);used.add(path)}groups.push({id:item.id,label:item.label,parent:typeof item.parent==="string"?item.parent:"",order:[...item.order],excluded:[...item.excluded],confirmed:item.confirmed===true&&typeof item.confirmed_at==="string"&&!!item.confirmed_at,confirmed_at:item.confirmed_at||null})}
+ const used=new Set(),ids=new Set(),groups=[];for(const item of data.groups){if(!item||typeof item.id!=="string"||!item.id||item.id==="unassigned"||ids.has(item.id)||typeof item.label!=="string"||(!key(item.label)&&!(data.kind==="draft"&&data.tool_version===VERSION&&item.label))||!Array.isArray(item.order)||!Array.isArray(item.excluded)||!item.order.length&&!item.excluded.length&&!data.files.length)throw new Error("排序单颜色分组无效。");ids.add(item.id);for(const path of [...item.order,...item.excluded]){if(!paths.has(path)||used.has(path))throw new Error(`图片重复或不存在：${path}`);used.add(path)}groups.push({id:item.id,label:item.label,parent:typeof item.parent==="string"?item.parent:"",order:[...item.order],excluded:[...item.excluded],confirmed:item.confirmed===true&&typeof item.confirmed_at==="string"&&!!item.confirmed_at,confirmed_at:item.confirmed_at||null})}
  for(const path of data.unassigned){if(!paths.has(path)||used.has(path))throw new Error("待分组图片记录无效。");used.add(path)}
  // Drafts also need membership for pictures that have not yet received a rank.
  const assignments=data.membership;if(data.kind==="draft"&&assignments){if(typeof assignments!=="object"||Array.isArray(assignments))throw new Error("草稿分组记录无效。");for(const [path,id] of Object.entries(assignments)){if(!paths.has(path)||id!==null&&!ids.has(id))throw new Error("草稿分组记录无效。")}}
@@ -139,14 +151,27 @@ async function importManifest(file){if(!file)return;if(!state.files.size&&!state
  for(const p of data.unassigned)membership.set(p,null);
  if(data.kind==="draft"&&assignments){for(const [p,id] of Object.entries(assignments)){if(membership.has(p)&&membership.get(p)!==id)throw new Error("草稿图片分组冲突。");membership.set(p,id)}}
  if(membership.size!==paths.size)throw new Error("排序单存在未记录分组的图片。");
+ // Early v1 drafts sometimes grouped punctuation-only filename prefixes as colors.
+ const invalidGroups=new Map(groups.filter(g=>!key(g.label)).map(g=>[g.id,g]));
+ const repaired=new Set();
+ for(const [path,id] of membership){
+   const group=invalidGroups.get(id);
+   if(!group)continue;
+   const slash=path.lastIndexOf("/"),match=path.slice(slash+1).match(/^(.+)-(\d+)\.[^.]+$/);
+   if(!match||spelling(match[1])!==spelling(group.label)||path.slice(0,Math.max(0,slash))!==group.parent||
+      !Number.isSafeInteger(Number(match[2]))||Number(match[2])<1)
+     throw Error("排序单颜色分组无效："+path);
+   repaired.add(path);
+ }
  const visible=new Map([...inventory].filter(([p,f])=>!f.legacy||groups.some(g=>membership.get(p)===g.id&&!g.excluded.includes(p))));
  for(const f of visible.values())if(f.legacy&&f.valid===null)await decode(f);
  for(const g of groups){const count=[...membership.values()].filter(x=>x===g.id).length;if(!count)throw new Error("排序单含空分组。");if(count!==g.order.length+g.excluded.length||g.order.some(p=>!inventory.get(p).valid)){g.confirmed=false;g.confirmed_at=null}}
+ for(const path of repaired)membership.set(path,null);
  remember();state.files=visible;
  for(const [p,f] of visible)f.group=membership.get(p);
  state.groups=groups.filter(g=>members(g).length);
  for(const g of state.groups)g.excluded=g.excluded.filter(p=>visible.has(p));
- state.active=state.groups[0]?.id??"unassigned";state.view="number";state.dirty=false;render();notice("排序单已恢复。原文件校验通过。");
+ state.active=state.groups[0]?.id??"unassigned";state.view="number";state.dirty=!!repaired.size;render();notice("排序单已恢复。原文件校验通过。"+(repaired.size?`旧草稿中 ${repaired.size} 张图片的颜色名称无效，已放入待分组；请重新指定颜色并保存。`:""));
  }catch(e){notice(`导入失败：${e.message}`,true)}finally{busy(false);$("import-input").value=""}}
 $("folder-input").addEventListener("change",e=>loadFolder(e.target.files));
 $("groups").addEventListener("click",e=>{const b=e.target.closest("[data-group]");if(b){state.active=b.dataset.group;render()}});

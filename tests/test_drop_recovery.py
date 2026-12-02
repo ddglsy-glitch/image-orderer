@@ -44,7 +44,7 @@ class DropRecoveryTests(unittest.TestCase):
         self.drops = Drops(self.sessions)
         self.plan = self.drops.preview([str(self.external)], self.sid)
         self.token = self.plan['preview_id']
-        self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
+        self.stage = self.root / ('.glassbox-drop-' + self.token)
         self.final = Path(self.plan['copy_to'])
         self.journal = self.sessions.file(self.sid).parent / 'drop-pending.json'
 
@@ -64,6 +64,115 @@ drops_v34.Drops(session).apply(preview_id)
         result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', script, str(SCRIPTS),
                                  str(self.workspace), self.token], capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 72, result.stderr.decode(errors='replace'))
+
+    def test_product_only_write_access_keeps_active_copies_out_of_other_scans(self):
+        # Even a matching directory name is ordinary source material without its own registration.
+        other = self.root / ('.glassbox-drop-' + 'd' * 32)
+        other.mkdir()
+        photo = other / 'Green-1.png'
+        Image.new('RGB', (3, 3), 'green').save(photo)
+        mkdir = Path.mkdir
+
+        def parent_acl(path, *args, **kwargs):
+            if path.parent == self.root.parent and not path.exists():
+                raise PermissionError('synthetic ACL: cannot create a sibling of the product directory')
+            return mkdir(path, *args, **kwargs)
+
+        probe = """
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from drops_v34 import Drops
+from image_zip import PHOTO_EXT, InputError
+from session_v34 import Sessions
+from source_scan import recursive_files
+root = Path(sys.argv[2])
+other = Sessions(sys.argv[3])
+inventory = sorted(str(path.relative_to(root)) for path in recursive_files(root, PHOTO_EXT))
+preview = Drops(other).preview([str(root)])
+try:
+    other.open_root(root)
+except InputError as error:
+    print(json.dumps([inventory, preview['added_count'], str(error)], ensure_ascii=True))
+else:
+    raise RuntimeError('Opened the product during active copying')
+"""
+        checked = []
+        def during_copy(*args, **kwargs):
+            copy_verified(*args, **kwargs)
+            self.assertTrue((self.stage / self.source.name).is_file())
+            out = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', probe, str(SCRIPTS),
+                                  str(self.root), str(self.workspace / 'concurrent')],
+                                 capture_output=True, text=True, encoding='utf8', timeout=15)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            inventory, count, error = json.loads(out.stdout)
+            self.assertEqual(set(inventory), {self.original.name, str(photo.relative_to(self.root))})
+            self.assertEqual(count, 2)
+            self.assertIn('另一个进程', error)
+            checked.append(True)
+
+        with patch.object(Path, 'mkdir', parent_acl), patch('drops_v34.copy_verified', side_effect=during_copy):
+            result = self.drops.apply(self.token)
+            replay = self.drops.apply(self.token)
+        self.assertEqual(checked, [True])
+        self.assertEqual(result['session']['files'], replay['session']['files'])
+        self.assertEqual(sha256(self.final / self.source.name), self.source_hash)
+        self.assertEqual(sha256(self.source), self.source_hash)
+        self.assertFalse(self.stage.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_old_interrupted_sibling_copy_recovers_without_touching_new_stage_name(self):
+        # The old worker recorded directory and copy identities, without a stage path.
+        old_stage = self.root.parent / self.stage.name
+        self.interrupt("""
+from unittest.mock import patch
+paths = drops_v34._paths_for_copy
+save = drops_v34.durable_json
+copy = drops_v34.copy_verified
+def old_save(path, value):
+    return save(path, {k:v for k,v in value.items() if k != 'stage'} if path.name == 'drop-pending.json' else value)
+def stop_after_copy(*args, **kwargs):
+    copy(*args, **kwargs)
+    os._exit(72)
+drops_v34.durable_json = old_save
+drops_v34._paths_for_copy = lambda sessions, plan: paths(sessions, plan, legacy=True)
+drops_v34.copy_verified = stop_after_copy
+""")
+        self.assertTrue((old_stage / self.source.name).is_file())
+        self.assertNotIn('stage', load_json(self.journal))
+        self.stage.mkdir()
+        foreign = self.stage / 'user-note.txt'
+        foreign.write_bytes(b'keep this new occupant')
+        self.assertEqual(self.sessions.load(self.sid)['files'], self.state['files'])
+        self.assertFalse(old_stage.exists())
+        self.assertEqual(foreign.read_bytes(), b'keep this new occupant')
+        self.assertFalse(self.journal.exists())
+        with self.assertRaisesRegex(InputError, '占用'):
+            self.drops.apply(self.token)
+        self.stage.rename(self.root / 'user data')
+        self.assert_reopen_and_reapply()
+
+    def test_wrong_recorded_stage_is_retained_with_the_recovery_warning(self):
+        self.interrupt("""
+def stop_before_copy(*args, **kwargs):
+    os._exit(72)
+drops_v34.copy_verified = stop_before_copy
+""")
+        journal = load_json(self.journal)
+        self.assertEqual(Path(journal['stage']), self.stage)
+        foreign = self.root.parent / self.stage.name
+        foreign.mkdir()
+        note = foreign / 'user-note.txt'
+        note.write_bytes(b'keep both directories')
+        durable_json(self.journal, {**journal, 'stage': str(foreign)})
+        warning = self.sessions.load(self.sid)['drop_recovery_warning']
+        self.assertIn('暂存路径与本批不一致', warning)
+        self.assertTrue(self.stage.is_dir())
+        self.assertEqual(note.read_bytes(), b'keep both directories')
+        durable_json(self.journal, journal)
+        self.assert_reopen_and_reapply()
+        self.assertEqual(note.read_bytes(), b'keep both directories')
 
     def test_folder_drop_ignores_unrelated_unavailable_history_and_checks_its_own_draft(self):
         from session_v3 import DraftUnavailable
@@ -328,7 +437,7 @@ Path.mkdir = mkdir
         held = local.with_suffix('.held')
         preview = self.drops.preview([str(self.root), str(self.external)], self.sid)
         self.assertEqual((preview['added_count'], preview['copy_count']), (2, 1))
-        stage = self.root.parent / ('.glassbox-drop-' + preview['preview_id'])
+        stage = self.root / ('.glassbox-drop-' + preview['preview_id'])
         final = Path(preview['copy_to'])
         draft = self.sessions.file(self.sid)
         before = draft.read_bytes()
@@ -362,7 +471,7 @@ Path.mkdir = mkdir
         later = self.external / 'Green-2.png'
         Image.new('RGB', (4, 4), 'green').save(later)
         preview = self.drops.preview([str(self.external)], self.sid)
-        stage = self.root.parent / ('.glassbox-drop-' + preview['preview_id'])
+        stage = self.root / ('.glassbox-drop-' + preview['preview_id'])
         final = Path(preview['copy_to'])
         draft = self.sessions.file(self.sid)
         before = draft.read_bytes()
@@ -402,11 +511,13 @@ Path.mkdir = mkdir
         self.assertFalse(self.journal.exists())
 
     def test_legacy_empty_stage_can_reopen(self):
+        self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
         durable_json(self.journal, {'preview_id': self.token})
         self.stage.mkdir()
         self.assert_reopen_and_reapply()
 
     def test_unmarked_nonempty_stage_is_left_alone(self):
+        self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
         durable_json(self.journal, {'preview_id': self.token})
         self.stage.mkdir()
         unexpected = self.stage / 'foreign.txt'
@@ -711,7 +822,7 @@ drops_v34.copy_verified = stop_copy
         original.rename(self.source)
         self.plan = self.drops.preview([str(self.external)], self.sid)
         self.token = self.plan['preview_id']
-        self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
+        self.stage = self.root / ('.glassbox-drop-' + self.token)
         self.final = Path(self.plan['copy_to'])
         self.interrupt("""
 open_path = Path.open
@@ -740,6 +851,7 @@ Path.open = stop_after_publication
         self.assert_reopen_and_reapply()
 
     def test_legacy_directory_owner_does_not_establish_partial_file_ownership(self):
+        self.stage = self.root.parent / ('.glassbox-drop-' + self.token)
         self.stage.mkdir()
         (self.stage / '.glassbox-drop').write_text(self.token)
         durable_json(self.journal, {'preview_id': self.token})

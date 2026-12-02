@@ -16,6 +16,15 @@ from pipeline_v3 import exact_sibling_rename, in_scope
 import scope_v32 as scopes
 
 
+def batch_members(files, summary):
+    processed = {row['id'] for row in summary}
+    handled_colors = dict.fromkeys(row['color'] for row in summary)
+    return {'processed_ids': [row['id'] for row in summary],
+            'untouched_ids': [row['id'] for row in files if row['id'] not in processed],
+            'handled_colors': list(handled_colors),
+            'untouched_colors': list(dict.fromkeys(row['color'] for row in files if row['color'] not in handled_colors))}
+
+
 def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
             operation='organize', targets=None, mapping_override=None, mapping_path=None, expected_mapping_sha256=None,
             mapping_sheet=None, approved_state=None):
@@ -139,10 +148,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
               'archive_root':str(archive),'archive_location':str(archive_location),'allowed_roots':allowed,'created_at':now(),'entries':entries,
               'desired':desired,'summary':summary,'mapping':mapping,'catalog_file':catalog_file,
               'mapping_sha256':mapping_sha256,'output_count':output_count,
-              'asin_count':asin_count,'asin_by_color':asin_by_color,'before':before,'scope':scope,'processed_ids':[r['id'] for r in rows],
-              'untouched_ids':[r['id'] for r in state['files'] if not scopes.includes(scope,r['color'])],
-              'handled_colors':list(dict.fromkeys(r['color'] for r in rows)),
-              'untouched_colors':list(dict.fromkeys(r['color'] for r in state['files'] if not scopes.includes(scope,r['color'])))}
+              'asin_count':asin_count,'asin_by_color':asin_by_color,'before':before,'scope':scope,
+              **batch_members(state['files'], summary)}
         if draft_before is not None:
             plan['draft_before'] = draft_before
         if shared_rename_targets:

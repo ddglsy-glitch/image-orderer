@@ -93,6 +93,45 @@ class RetainedOutputGuardTests(unittest.TestCase):
         plan = engine.exports.prepare(sid, 'package', output_root=following)
         self.assert_archive(engine.start(plan['preview_id'], background=False), 'B000000091', original[1])
 
+    def test_report_cache_reuses_current_versions_and_reloads_evicted_snapshots(self):
+        versions = []
+        for number in range(6):
+            self.report.write_text(f'Seller SKU,Child ASIN\nME42-Red-M,B{number:09d}\n', encoding='utf-8')
+            reports = Reports(self.sessions)
+            versions.append(reports.apply(reports.preview(self.report)['preview_id'])['version'])
+        sessions = Sessions(self.workspace)
+        with patch.object(catalog_data, 'read_catalog_version', wraps=catalog_data.read_catalog_version) as read:
+            for version in versions:
+                sessions.catalog_public(version)
+            with self.subTest('reuse most recent'):
+                reads = read.call_count
+                for version in reversed(versions[-2:]):
+                    self.assertEqual(sessions.catalog_public(version)['version'], version)
+                self.assertEqual(read.call_count, reads)
+            self.assertEqual(sessions.catalog_public(versions[0])['version'], versions[0])
+            self.assertEqual(read.call_count, reads + 1)
+
+    def test_v30_rejects_equivalent_color_groups_before_returning_a_package_preview(self):
+        from session_v3 import Sessions as V30Sessions
+
+        self.install_catalog(2, historic=False)
+        photo, _ = self.source('v30-similar-colors')
+        photo.with_name('Red (8).png').write_bytes(photo.read_bytes())
+        sessions = V30Sessions(self.workspace)
+        state = sessions.open_root(photo.parent)
+        rows = [dict(row, color=label, position=n) for n, (row, label)
+                in enumerate(zip(state['files'], ('Red', 'red')), 1)]
+        sid = state['session_id']
+        state = sessions.update(sid, {'revision': state['revision'], 'layout': rows})
+        engine = PipelineV30(sessions)
+        before = set(engine.previews.iterdir())
+        with self.assertRaisesRegex(ValueError, '颜色标准化后冲突'):
+            engine.prepare(sid, 'package')
+        self.assertEqual(set(engine.previews.iterdir()), before)
+        sessions.update(sid, {'revision': state['revision'], 'layout': [dict(row, color='Red') for row in rows]})
+        valid = engine.prepare(sid, 'package')
+        self.assertEqual(valid['output_count'], 2)
+
     def test_catalog_directory_must_match_the_pinned_snapshot_after_restore(self):
         self.install_catalog(2, historic=False)
         source, sid = self.source('pinned-version')
@@ -614,6 +653,51 @@ class RetainedOutputGuardTests(unittest.TestCase):
         self.assertEqual((draft.read_bytes(), photo.read_bytes()), before)
         self.assertFalse((root / 'Red-1.jpg').exists())
         self.assertFalse(list(self.output.iterdir()))
+
+    def test_reviewed_zip_refuses_mistyped_slot_extensions_and_preserves_saved_packages(self):
+        self.install_catalog(2, historic=False)
+        for script, wrong_name in (('workflow_v31.py', 'B000000091.MAIN.jpe'),
+                                   ('workflow_v32.py', 'b000000091.mAiN.JGP'),
+                                   ('workflow_v34.py', 'B000000091.PT08.jpe')):
+            with self.subTest(script=script):
+                _, sid = self.source('reviewed-names-' + script)
+                job = self.run_cli(script, 'run', '--session', sid, '--action', 'images', '--output-root', self.output)
+                folder = Path(job['images_dir'])
+                main, = folder.iterdir()
+                contents = main.read_bytes()
+                auxiliary = folder / 'B000000091.PT01.png'
+                auxiliary.write_bytes(contents)
+                for name in ('readme.txt', 'B000000091.notes.txt', 'B000000091.MAIN-notes.md'):
+                    (folder / name).write_text('local notes', encoding='utf8')
+                checked = self.run_cli(script, 'output-preview', '--task', job['task_id'])
+                saved = self.run_cli(script, 'output-package', '--preview-id', checked['preview_id'])
+                original_zip, = map(Path, saved['zip_files'])
+                fingerprint = original_zip.stat().st_ino, sha256(original_zip)
+                with ZipFile(original_zip) as archive:
+                    self.assertEqual(set(archive.namelist()), {main.name, auxiliary.name})
+
+                main.unlink()
+                one_slot = self.run_cli(script, 'output-preview', '--task', job['task_id'])
+                self.assertEqual(one_slot['image_count'], 1)
+                invalid = folder / wrong_name
+                invalid.write_bytes(contents)
+                for cmd, flag, token in (('output-preview', '--task', job['task_id']),
+                                         ('output-package', '--preview-id', one_slot['preview_id'])):
+                    failed = self.run_cli(script, cmd, flag, token, expected=2)
+                    self.assertIn(wrong_name, failed['error'])
+                    self.assertIn('扩展名无效', failed['error'])
+                replay = self.run_cli(script, 'output-package', '--preview-id', checked['preview_id'])
+                self.assertEqual(replay['zip_files'], saved['zip_files'])
+                self.assertEqual((original_zip.stat().st_ino, sha256(original_zip)), fingerprint)
+
+                repaired = invalid.rename(invalid.with_suffix('.PnG'))
+                fresh = self.run_cli(script, 'output-preview', '--task', job['task_id'])
+                self.assertEqual(fresh['image_count'], 2)
+                done = self.run_cli(script, 'output-package', '--preview-id', fresh['preview_id'])
+                with ZipFile(done['zip_files'][0]) as archive:
+                    normalized = repaired.stem.upper() + '.png'
+                    self.assertEqual(set(archive.namelist()), {auxiliary.name, normalized})
+                    self.assertEqual(archive.read(normalized), contents)
 
     def test_retained_reviewed_output_rechecks_old_images_and_preserves_historical_zip(self):
         for column in (1, 2):

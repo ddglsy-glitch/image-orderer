@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 import zipfile
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -338,10 +338,20 @@ class SlotExport:
                     else:
                         self.sessions.check_product(state, selected_ids=selected_ids)
 
-                def publication():
-                    return self.sessions.verify_product_for_publication(recheck_source)
+                @contextmanager
+                def publication(folder):
+                    # Recheck the completed files against both the frozen selection and its delivery receipt.
+                    image_directory = 'ASIN图片' if plan['output_mode'] == 'images' else None
+                    approved = archive_stage.delivery_fingerprint(folder, image_directory)
+                    verified = dict(task)
+                    self._adopt_completed(plan, verified, folder=folder)
+                    self._verify_completion_receipt(plan, verified, folder)
+                    with self.sessions.verify_product_for_publication(recheck_source):
+                        require(archive_stage.delivery_fingerprint(folder, image_directory) == approved,
+                                '发布期间暂存成品已变化，已保留')
+                        yield
 
-                if self._recover_stage(plan, task, stage, final, owner, publication=publication):
+                if self._recover_stage(plan, task, stage, final, owner, publication=lambda: publication(stage)):
                     published = True
                     self._finish(plan, task)
                     return
@@ -371,7 +381,7 @@ class SlotExport:
                                 zip_output=str(final), status='packaged')
                 state = self.validate(plan, retry=retry)
                 self._record_completion(plan, task, payload)
-                self._publish(payload, final, owner=owner, publication=publication)
+                self._publish(payload, final, owner=owner, publication=lambda: publication(payload))
                 published = True
                 self._remove_empty_stage(stage, owner)
                 self._finish(plan, task)

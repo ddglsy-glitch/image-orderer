@@ -52,7 +52,7 @@ function slotFixture(action, {sharedRoot = 'C:/shared-default', pickedRoot = nul
     async api(route, body) {
       calls.push({route, body});
       if (route === '/api/settings') return {output_root:sharedRoot};
-      if (route === '/api/slot-preview') return {...plan, delivery_root:sharedRoot + '/DEMO'};
+      if (route === '/api/slot-preview') return {...plan, session_id:body.session_id, action:body.action, delivery_root:sharedRoot + '/DEMO'};
       if (route === '/api/slot-from-order') return plan;
       if (route === '/api/session/imported') return {session_id:'imported'};
       if (route === '/api/session/different') return {session_id:'different'};
@@ -232,4 +232,57 @@ test('slot images, ZIP, reimported confirmation, and manifest export honor the v
     await h.$('slot-execute').onclick();
     assert.equal(h.calls.at(-1).route,'/api/run');
   }
+});
+
+
+test('the last slot output choice owns confirmation despite reversed replies and failures',async()=>{
+  for(const staleFails of [false,true]){
+    const h=slotFixture('images'),pending=new Map(),calls=[];
+    const api=h.view.api;h.view.api=async(route,body)=>{
+      if(route!=='/api/slot-preview')return api(route,body);
+      return new Promise((resolve,reject)=>pending.set(body.action,{resolve,reject,body}));
+    };
+    const first=h.preview();await new Promise(resolve=>setImmediate(resolve));
+    const last=h.$('slot-zip').onclick();await new Promise(resolve=>setImmediate(resolve));
+    const reply=async action=>({...await api('/api/slot-preview',pending.get(action).body),preview_id:'chosen-'+action,action});
+    pending.get('package').resolve(await reply('package'));await last;
+    if(staleFails)pending.get('images').reject(Error('obsolete read failure'));
+    else pending.get('images').resolve(await reply('images'));
+    await first;
+    assert.match(h.$('slot-execute').textContent,/ZIP/);
+    h.view.BOOT={token:'synthetic'};h.view.fetch=async(url,options)=>{calls.push([url,JSON.parse(options.body)]);return {ok:true};};
+    h.view.saveOrderDownload=()=>{};await h.$('slot-export-order').onclick();
+    assert.deepEqual(calls,[['/api/slot-manifest',{preview_id:'chosen-package'}]]);
+    await h.$('slot-execute').onclick();assert.equal(h.calls.at(-1).body.preview_id,'chosen-package');
+  }
+});
+
+test('closing or changing slot choices while saving cancels the earlier action before it can issue a preview',async()=>{
+  for(const stop of ['selection','close','switch']){
+    const h=slotFixture('images');let ready;
+    h.view.flush=()=>new Promise(resolve=>{ready=resolve;});
+    const reading=h.preview();
+    if(stop==='selection')h.$('export-slots').onchange();
+    if(stop==='close'){h.$('slot-dialog').close();h.$('slot-dialog').showModal();}
+    if(stop==='switch')h.view.S.session={session_id:'other',revision:4};
+    ready();await reading;
+    assert.deepEqual(h.calls,[],stop);
+    assert.equal(h.$('slot-preview-dialog').open,false);
+  }
+});
+
+test('a late imported slot receipt or changed owner cannot authorize a different visible draft',async()=>{
+  const h=slotFixture('images'),api=h.view.api;let reply;
+  h.view.api=async(route,body)=>{
+    if(route!=='/api/slot-from-order')return api(route,body);
+    await new Promise(resolve=>{reply=resolve;});return api(route,body);
+  };
+  const reading=h.restore();await new Promise(resolve=>setImmediate(resolve));
+  h.view.S.session={session_id:'other',revision:1};reply();
+  await assert.rejects(reading,/过期/);
+  assert.equal(h.view.S.session.session_id,'other');assert.equal(h.$('slot-preview-dialog').open,false);
+  h.view.api=api;await h.restore();assert.equal(h.$('slot-preview-dialog').open,true);
+  h.view.S.session={session_id:'other',revision:1};
+  await h.$('slot-execute').onclick();assert.equal(h.calls.some(x=>x.route==='/api/run'),false);
+  await assert.rejects(h.$('slot-export-order').onclick(),/重新预览/);
 });

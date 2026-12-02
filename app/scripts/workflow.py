@@ -114,6 +114,12 @@ def retained_draft_mapping(sessions, state, mapping, requested, *, sheet=None, c
     return image_zip.read_verified_input(mapping, image_zip.read_mapping)
 
 
+def check_draft_root(requested, recorded):
+    if requested is not None:
+        require(requested and recorded and Path(requested).resolve() == Path(recorded).resolve(),
+                "--root 与清单或草稿的原图目录不同，请核对要处理的任务")
+
+
 def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
     from session_v3 import path_key
 
@@ -124,6 +130,7 @@ def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
     order = load_json(args.order) if args.order else None
     if order is not None:
         require_executable_order(sessions.workspace, args.order, order)
+        check_draft_root(args.root, order.get("source_root"))
         require(order.get("format_version") in order_versions and order.get("kind") == "confirmed",
                 "需要此版本支持的确认清单，草稿须先预览确认")
         lease = sessions.lock_root(order["source_root"])
@@ -185,6 +192,7 @@ def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
             targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
         else:
             state = sessions.load(args.session)
+            check_draft_root(args.root, state["root"])
             mapping_state = state
         operation = (order or {}).get("operation", "organize")
         action = "organize" if args.only_organize else getattr(args, "action", None) or (order or {}).get("action", "package")
@@ -275,6 +283,26 @@ def recent_task_records(directory, refresh, warnings):
     return records
 
 
+def status_catalog(sessions, *, pointer_only=False):
+    try:
+        if pointer_only:
+            path = sessions.workspace / "catalog-current.json"
+            value = load_json(path) if path.exists() else None
+            if value is not None:
+                require(isinstance(value, dict) and isinstance(value.get("version"), str), "默认报告版本记录无效")
+                sessions.catalog_public(value["version"])
+            version = value and value["version"]
+        else:
+            value = sessions.catalog_public()
+            version = value["version"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return {"catalog": None, "catalog_warning": f"默认商品报告暂时无法读取：{exc}"}
+    result = {"catalog": value}
+    if not version:
+        result["catalog_warning"] = "当前未启用默认商品报告"
+    return result
+
+
 def refresh_legacy_task(path, task):
     record_path = path.with_name("rename-record.json")
     if not record_path.is_file():
@@ -329,19 +357,62 @@ def uses_legacy_parser(argv):
     return False
 
 
-def require_frozen_preview_arguments(parser, args):
+def require_only_arguments(parser, args, allowed, message):
+    permitted = {"command", "workspace", *allowed}
     extras = ["--" + name.replace("_", "-") for name, value in vars(args).items()
-              if name not in {"command", "workspace", "preview_id"} and value != parser.get_default(name)]
-    require(not extras, "按预览编号执行不能同时指定 " + "、".join(extras))
+              if name not in permitted and value != parser.get_default(name)]
+    require(not extras, message + "、".join(extras))
 
 
-def check_open_and_output_arguments(parser, args):
+def require_frozen_preview_arguments(parser, args):
+    require_only_arguments(parser, args, {"preview_id"}, "按预览编号执行不能同时指定 ")
+
+
+DRAFT_PLAN_ARGUMENTS = {"root", "session", "order", "action", "only_organize", "output_root",
+                        "mapping", "sheet", "sku", "color", "all_colors", "slot"}
+
+# These commands stage or write files or change a saved selection. Each uses
+# only the arguments defining that operation, even when the shared parser
+# also knows another command's source directory, color or slot flags.
+FILE_COMMAND_ARGUMENTS = {
+    "merge-preview": {"folder", "output_root", "session"},
+    "suffix-preview": {"root", "suffix", "session"},
+    "open": {"root"},
+    "confirm-product": {"session", "revision", "sku"},
+    "report-preview": {"source", "sheet", "sku_column", "asin_column"},
+    "report-apply": {"preview_id"},
+    "switch-apply": {"session", "version", "revision"},
+    "preview": DRAFT_PLAN_ARGUMENTS,
+    "run": DRAFT_PLAN_ARGUMENTS,
+    "slot-preview": DRAFT_PLAN_ARGUMENTS,
+    "slot-run": DRAFT_PLAN_ARGUMENTS,
+    "export": {"session", "output"},
+    "output-preview": {"task"},
+    "catalog": {"source", "sheet", "sku_column", "asin_column", "incremental"},
+    "check": {"root", "order"},
+    "rename": {"root", "order"},
+    "package": {"root", "order", "sku", "mapping", "sheet", "slots", "mode"},
+    "page": {"output"},
+}
+
+
+def check_command_arguments(parser, args):
     if args.command == 'open':
         require(args.root, 'open 需要 --root')
         require(args.sku is None, 'open 不支持 --sku。请打开目录后使用最新版 confirm-product 确认本任务的款号')
     elif args.command == 'output-package':
         require_frozen_preview_arguments(parser, args)
         require(args.preview_id, 'output-package 需要 --preview-id 指定已确认的成品预览')
+    elif args.command in {'retry', 'undo', 'prep-undo'}:
+        allowed = {'task', 'record'} if args.command == 'undo' else {'task'}
+        require_only_arguments(parser, args, allowed, '此操作使用原批次的完整范围，不能同时指定 ')
+    if args.command in {'run', 'slot-run'} and getattr(args, 'preview_id', None) is not None:
+        return  # The frozen-preview handler checks every option against the original plan.
+    allowed = FILE_COMMAND_ARGUMENTS.get(args.command)
+    if args.command == 'settings' and args.output_root is not None:
+        allowed = {'output_root'}
+    if allowed is not None:
+        require_only_arguments(parser, args, allowed, args.command + ' 不支持这些选项：')
 
 
 def start_retained_preview(parser, args, pipeline, versions):
@@ -384,6 +455,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     workspace = Path(args.workspace).resolve()
     try:
+        check_command_arguments(parser, args)
         require(args.record is None or args.command == "undo", "--record 仅用于 undo")
         require(args.command == "catalog" or all(value is None for value in (args.sku_column, args.asin_column)),
                 "这些报告字段选项仅用于 catalog --incremental")
@@ -449,8 +521,6 @@ def main(argv=None):
 
             sessions = Sessions(workspace)
             pipeline = Pipeline(sessions)
-            current = load_json(workspace / "catalog-current.json") if (workspace / "catalog-current.json").exists() else None
-
             def refresh(job_id, task):
                 if not job_id.startswith("v3-"):
                     return refresh_legacy_task(pipeline.tasks / job_id / "task.json", task)
@@ -460,7 +530,7 @@ def main(argv=None):
 
             warnings = []
             recent_tasks = recent_task_records(pipeline.tasks, refresh, warnings)
-            result = {"catalog": current, "recent_tasks": recent_tasks, "recent_sessions": sessions.recent()}
+            result = {**status_catalog(sessions, pointer_only=True), "recent_tasks": recent_tasks, "recent_sessions": sessions.recent()}
             if warnings:
                 result["status_warnings"] = warnings
         else:

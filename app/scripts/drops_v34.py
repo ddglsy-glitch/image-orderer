@@ -32,7 +32,14 @@ def _inputs(values, workspace):
     result = {}
     for value in values:
         require(isinstance(value, str) and Path(value).is_absolute(), '请提供本地完整路径')
-        path = Path(value).resolve(strict=True)
+        supplied = Path(value)
+        path = supplied.resolve(strict=True)
+        if path.is_file():
+            # Keep the Explorer entry as the working file, including its link name.
+            # Following a leaf link here can register its target for a later rename.
+            selected = supplied.parent.resolve(strict=True) / supplied.name
+            require(path.is_relative_to(selected.parent), '图片链接指向所选图片目录之外：' + str(selected))
+            path = selected
         require(not workspace.is_relative_to(path), '请选择商品图片目录，不能包含工作流自身')
         require(path.is_dir() or path.is_file() and path.suffix.lower() in PHOTO_EXT, '不支持此拖入项目：' + path.name)
         _add_path(result, path)
@@ -221,7 +228,7 @@ def _plan_file(sessions, preview_id):
     return sessions.workspace / 'drop-previews-v34' / (preview_id + '.json')
 
 
-def _paths_for_copy(sessions, plan):
+def _paths_for_copy(sessions, plan, *, legacy=False):
     root, token = Path(plan['root']), plan['preview_id']
     final = Path(plan['copy_to'])
     if plan.get('new_copies'):
@@ -230,7 +237,8 @@ def _paths_for_copy(sessions, plan):
     else:
         require(final == root / ('补图-' + token[:10]), '补图目录记录不匹配')
     require(final.resolve() == final and root.resolve() == root, '补图目录指向其他位置')
-    stage = (final.parent if plan.get('new_copies') else root.parent) / ('.glassbox-drop-' + token)
+    parent = root.parent if legacy and not plan.get('new_copies') else final.parent
+    stage = parent / ('.glassbox-drop-' + token)
     require(stage.resolve() == stage, '临时补图目录指向其他位置')
     return stage, final
 
@@ -419,7 +427,8 @@ def _recover_pending(sessions, state, pending):
         track_drop(pending, plan['root'], plan['preview_id'], finished=True)
         pending.unlink()
         return
-    stage, final = _paths_for_copy(sessions, plan)
+    stage, final = _paths_for_copy(sessions, plan, legacy='stage' not in journal)
+    require(journal.get('stage', str(stage)) == str(stage), '补图暂存路径与本批不一致')
     committed = plan['preview_id'] in state.get('drop_receipts', [])
     if 'stage_file_id' not in journal:
         # Older versions may exit between creating the exact stage directory and writing its marker.
@@ -453,7 +462,7 @@ class Drops:
             require(not s.busy, '请等待当前任务完成')
             inputs = _inputs(paths, s.workspace)
             token = uuid.uuid4().hex
-            plan = dict(preview_id=token, paths=list(map(str, inputs)), session_id=session_id, root=None,
+            plan = dict(preview_id=token, paths=list(map(str, inputs)), input_path_version=2, session_id=session_id, root=None,
                         added_count=0, copy_count=0, duplicates=0, collision_count=0, conflicts=[], copy_to=None)
             if not session_id and len(inputs) >= 2 and all(p.is_dir() for p in inputs):
                 return {**plan, 'kind': 'merge'}
@@ -533,13 +542,15 @@ class Drops:
                 require(choice in {'new', 'resume'}, '请选择继续上次排图或重新按文件名排')
                 if choice == 'resume':
                     previous_id = plan['recent']['session_id']
+                    recent = s.find_folder(root, preferred=previous_id)
+                    require(recent and recent['session_id'] == previous_id, '原目录的待恢复草稿已变化，请重新拖入目录')
                     saved = read_draft_record(s.file(previous_id))
                     saved_folder = saved.get('root_file_id')
                     require(Path(saved['root']) == root and (saved_folder is None or saved_folder == identity(root)),
                             '原图目录与草稿记录不一致或已被替换')
                     state = s.load(previous_id)
                     photos = _photos([root])
-                    if state.get('drop_recovery_warning') or self.pending_job(state['session_id']):
+                    if state.get('drop_recovery_warning') or self.pending_job(state['session_id']) or recent.get('recovery_pending'):
                         return dict(session=state, added_count=0, duplicates=0,
                                     deferred_count=_deferred_count(photos, state))
                     if not photos:
@@ -556,6 +567,11 @@ class Drops:
                 recover_pending(s, {'session_id': sid, 'root': plan['root']})
             try:
                 inputs = _inputs(plan['paths'], s.workspace)
+                # Older direct-file previews discarded the leaf spelling. Do not register
+                # those paths as mutable originals without a fresh Explorer selection.
+                if kind == 'select' or (kind == 'append' and any(p.is_file() for p in inputs)
+                                        and any(not row['copy'] for row in plan['rows'])):
+                    require(plan.get('input_path_version') == 2, '旧选图预览未保留原拖入路径，请重新拖入图片')
                 photos = _photos(inputs)
             except (FileNotFoundError, NotADirectoryError) as exc:
                 raise InputError('拖入原路径已变化，请重新拖入') from exc
@@ -597,7 +613,7 @@ class Drops:
             final.parent.mkdir(parents=True, exist_ok=True)
             require(not stage.exists() and not final.exists(), '本批补图目录已被占用，请重新拖入')
             pending.parent.mkdir(parents=True, exist_ok=True)
-            journal = {'preview_id': plan['preview_id'], 'stage_file_id': None, 'copy_file_ids': {}}
+            journal = {'preview_id': plan['preview_id'], 'stage': str(stage), 'stage_file_id': None, 'copy_file_ids': {}}
             durable_json(pending, journal)
             track_drop(pending, root, plan['preview_id'])
 

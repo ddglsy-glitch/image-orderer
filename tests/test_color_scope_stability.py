@@ -65,6 +65,27 @@ class ColorScopeStabilityTests(unittest.TestCase):
     def change_scope(self, state, scope):
         return self.sessions.update(state['session_id'], {'revision': state['revision'], 'layout': state['files'], 'scope': scope})
 
+    def test_advanced_rename_counts_only_explicit_targets_including_old_previews(self):
+        state = self.draft(['Red', 'Blue'], ['Red-1.png', 'Red-2.png', 'Blue-1.png'])
+        by_name = {Path(row['source_path']).name: row for row in state['files']}
+        chosen = by_name['Red-2.png']['id']
+        plan = self.pipeline.prepare(state['session_id'], 'organize', operation='rename-only',
+                                     targets=[{'id': chosen, 'name': 'corrected.png'}])
+        self.assertEqual(plan['processed_ids'], [chosen])
+        self.assertEqual(set(plan['untouched_ids']), {by_name['Blue-1.png']['id'], by_name['Red-1.png']['id']})
+        self.assertEqual(plan['handled_colors'], ['Red'])
+        self.assertEqual(plan['untouched_colors'], ['Blue'])
+        # A previously saved preview retained the right targets but counted its whole color scope.
+        from rename_files import durable_json
+        plan.update(processed_ids=[row['id'] for row in state['files']], handled_colors=['Blue', 'Red'],
+                    untouched_ids=[], untouched_colors=[])
+        durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
+        job = self.command('run', '--preview-id', plan['preview_id'])
+        self.assertEqual((job['selected_images'], job['extra_images']), (1, 0))
+        self.assertEqual(job['handled_colors'], ['Red'])
+        self.assertEqual(job['untouched_colors'], ['Blue'])
+        self.assertEqual({p.name for p in self.root.iterdir()}, {'Blue-1.png', 'Red-1.png', 'corrected.png'})
+
     def test_filename_keeps_punctuation_and_accepts_same_name_aliases(self):
         self.assertEqual(infer_color_match('Blue-Green 3.jpg', ['BlueGreen', 'Blue-Green']), ('Blue-Green', []))
         self.assertEqual(infer_color_match('ＢＬＵＥ Ｇｒｅｅｎ.1.jpg', ['BlueGreen', 'blue green']), ('BlueGreen', []))

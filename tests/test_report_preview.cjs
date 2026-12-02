@@ -30,6 +30,7 @@ function dialogFixture(app) {
   const notices = [];
   const context = vm.createContext({
     $, S: {}, guarded: fn => fn, render() {}, notice: message => notices.push(message),
+    unavailableCatalog: error => ({products:{},reportError:error.message}),
     esc: value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;'),
     api(route, body) {
       return new Promise((resolve, reject) => calls.push({route, body, resolve, reject}));
@@ -214,4 +215,25 @@ test('a failed apply requires a fresh report preview', async fixture => {
   assert.equal($('report-preview').disabled, false);
   await assert.rejects($('report-apply').onclick(), /重新识别/);
   assert.equal(calls.length, 2);
+});
+
+
+test('mapping conflicts alone appear in the approval summary',async fixture=>{
+  const {$,calls}=fixture();$('report-button').onclick();
+  const pending=$('report-preview').onclick();
+  calls[0].resolve(report('conflicts',{changes:{added:0,removed:0,changed:0,mapping_conflicts_added:1,mapping_conflicts_removed:2},
+    change_details:{mapping_conflicts_added:[{product:'ME1',reason:'Synthetic'}]}}));
+  await pending;
+  assert.match($('report-summary').textContent,/款号映射冲突新增 1 条，解除 2 条/);
+  assert.match($('report-summary').textContent,/Synthetic/);
+});
+
+
+test('a failed catalog refresh preserves the receipt for an activated report',async fixture=>{
+  const {$,dialog,calls,notices}=fixture();$('report-button').onclick();
+  const preview=$('report-preview').onclick();calls[0].resolve(report('new'));await preview;
+  const apply=$('report-apply').onclick();calls[1].resolve({version:'new'});await new Promise(setImmediate);
+  calls[2].reject(Error('read failed'));await apply;
+  assert.equal(dialog.open,false);assert.equal($('report-apply').disabled,true);
+  assert.match(notices.at(-1),/新报告已启用.*read failed/);
 });

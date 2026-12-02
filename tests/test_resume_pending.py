@@ -63,6 +63,29 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(result['session'], self.state)
         self.assertEqual(self.state_path.read_bytes(), self.draft)
 
+    def test_legacy_recovery_hints_do_not_choose_between_two_owners_or_a_damaged_log(self):
+        other = self.sessions.open_root(self.root)
+        self.assertEqual(self.drops.preview([str(self.root)])['recent']['session_id'], other['session_id'])
+        self.journal()  # Old task with session ownership but no root or plan.
+        self.assertEqual(self.drops.preview([str(self.root)])['recent']['session_id'], self.sid)
+        retained = json.loads(self.job_path.read_bytes())
+        durable_json(self.job_path, {**retained, 'root': str(self.root).upper()})
+        self.assertEqual(self.drops.preview([str(self.root)])['recent']['session_id'], self.sid)
+        second_id = 'v3-' + '2' * 24
+        second = self.job_path.parent.parent / second_id / 'task.json'
+        second.parent.mkdir()
+        durable_json(second, {'task_id': second_id, 'session_id': other['session_id'], 'status': 'organize-failed',
+                              'recovery_status': 'needs-recovery'})
+        with self.assertRaisesRegex(InputError, '最近任务') as ambiguous:
+            self.drops.preview([str(self.root)])
+        self.assertIn(self.sid, str(ambiguous.exception))
+        self.assertIn(other['session_id'], str(ambiguous.exception))
+        self.journal(status='undone', recovery='undone')
+        second.write_bytes(b'unreadable')
+        durable_json(second.with_name('plan-v3.json'), {'job_id': second_id, 'session_id': other['session_id']})
+        with self.assertRaisesRegex(InputError, other['session_id']):
+            self.drops.preview([str(self.root)])
+
     def test_resume_without_new_images_surfaces_recovery(self):
         self.journal()
         self.assert_deferred(0)

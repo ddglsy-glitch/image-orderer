@@ -26,18 +26,18 @@ def _verify_legacy_preview(saved, source):
     except InputError as exc:
         raise InputError('旧报告预览的子 ASIN 列无法核验，请重新预览并选择对应列') from exc
     try:
-        rows, _ = base.report_rows_with_sheets(source, public.get('sheet'))
-        rows = iter(rows)
-        headers = base.report_header(rows)
-        records, issues = base.clean_selected_rows(headers, rows, public['sku_column'], public['asin_column'])
+        with base.open_report_rows(source, public.get('sheet')) as (rows, _):
+            headers = base.report_header(rows)
+            records, issues = base.clean_selected_rows(headers, rows, public['sku_column'], public['asin_column'])
     except InputError as exc:
         raise InputError('旧报告预览无法用当前解析规则核验，请重新预览') from exc
 
     fields = ('seller_sku', 'asin', 'spu', 'color', 'color_key', 'source_row', 'usable')
     data = saved['data']
     previous = [{key: row.get(key) for key in fields} for row in data['records']]
+    previous_index = {**data, 'all_colors': base.comparable_color_index(data['all_colors'])}
     require(records == previous and issues == data['issues']
-            and all(data[key] == value for key, value in base.build_index(records).items()),
+            and all(previous_index[key] == value for key, value in base.build_index(records).items()),
             '旧报告预览的 SKU、尺码或颜色解析已变化，请重新预览并确认实际映射')
 
 
@@ -52,32 +52,35 @@ class Reports:
         require(source.is_file() and source.suffix.lower() in REPORT_EXT, "请选择 TXT、TSV、CSV 或 XLSX 商品报告")
         _require_workbook_sheet(source, sheet)
         source_hash = sha256(source)
-        rows, sheets = base.report_rows_with_sheets(source, sheet)
-        rows = iter(rows)
-        headers = base.report_header(rows)
-        if sheets:
-            first_row = next((item for item in rows if any(cell.strip() for cell in item[1])), None)
-            if first_row is None:
-                chosen = sheet or sheets[0]
-                return {"source": str(source), "source_name": source.name, "headers": headers, "sheets": sheets,
-                        "sheet": chosen, "sku_column": None, "asin_column": None, "needs_columns": True,
-                        "empty_sheet": True, "message": f"工作表「{chosen}」没有数据行，请选择含商品数据的工作表后重新预览。"}
-            rows = chain((first_row,), rows)
-        require(headers, "报告为空")
-        sku_column, asin_column = base.report_columns(headers, sku_column, asin_column)
-        info = {"source": str(source), "source_name": source.name, "headers": headers, "sheets": sheets,
-                "sheet": sheet or (sheets[0] if sheets else None), "sku_column": sku_column, "asin_column": asin_column}
-        if sku_column is None or asin_column is None:
-            return {**info, "needs_columns": True}
-        try:
-            records, issues = base.clean_selected_rows(headers, rows, sku_column, asin_column)
-            index = base.build_index(records)
-            require(index["products"], "未识别到款号与颜色，请核对 SKU 列和内容")
-        except InputError as exc:
-            if not sheets:
+        with base.open_report_rows(source, sheet) as (rows, sheets):
+            headers = base.report_header(rows)
+            if sheets:
+                first_row = next((item for item in rows if any(cell.strip() for cell in item[1])), None)
+                if first_row is None:
+                    chosen = sheet or sheets[0]
+                    return {"source": str(source), "source_name": source.name, "headers": headers, "sheets": sheets,
+                            "sheet": chosen, "sku_column": None, "asin_column": None, "needs_columns": True,
+                            "empty_sheet": True, "message": f"工作表「{chosen}」没有数据行，请选择含商品数据的工作表后重新预览。"}
+                rows = chain((first_row,), rows)
+            require(headers, "报告为空")
+            automatic_columns = sku_column is None and asin_column is None
+            sku_column, asin_column = base.report_columns(headers, sku_column, asin_column)
+            info = {"source": str(source), "source_name": source.name, "headers": headers, "sheets": sheets,
+                    "sheet": sheet or (sheets[0] if sheets else None), "sku_column": sku_column, "asin_column": asin_column}
+            if sku_column is None or asin_column is None:
+                return {**info, "needs_columns": True}
+            try:
+                records, issues = base.clean_selected_rows(headers, rows, sku_column, asin_column)
+                index = base.build_index(records)
+                require(index["products"], "未识别到款号与颜色，请核对 SKU 列和内容")
+            except base.ReportReadError:
                 raise
-            return {**info, "needs_columns": True,
-                    "message": f"工作表「{info['sheet']}」：{exc}。请调整列或更换工作表后重新预览。"}
+            except InputError as exc:
+                if not sheets and not automatic_columns:
+                    raise
+                message = (f"工作表「{info['sheet']}」：{exc}。请调整列或更换工作表后重新预览。"
+                           if sheets else f"{exc}。请选择对应的 SKU 和子 ASIN 列后重新预览。")
+                return {**info, "needs_columns": True, "message": message}
         self.staging.mkdir(parents=True, exist_ok=True)
         preview_id = uuid.uuid4().hex
         require(sha256(source) == source_hash, "报告读取期间发生变化，请重新预览")
@@ -90,8 +93,8 @@ class Reports:
         data = {"format": "glassbox-product-catalog", "format_version": 1, "cleaner_schema": base.CLEANER_SCHEMA, "version": version,
                 "source": {"path": str(source), "name": source.name, "sha256": source_hash, "imported_at": base.now(),
                            "mode": "full", "selection": selection}, "records": records, "issues": issues, **index}
-        changes = base.diff_catalog(old, index)
         conflicts = base.report_conflicts(records, index['products'])
+        changes = base.diff_catalog(old, data, new_conflicts=conflicts)
         public = {**info, "needs_columns": False, "preview_id": preview_id, "version": version,
                   "records": len(records), "usable": sum(row["usable"] for row in records),
                   "usable_mappings": base.usable_mapping_count(records, index["products"]),
@@ -128,11 +131,15 @@ class Reports:
                     require(sha256(source) == source_hash, '报告在复核期间发生变化，请重新预览')
             directory = self.workspace / "catalogs" / data["version"]
             directory.mkdir(parents=True, exist_ok=True)
-            documents = {"catalog.json": data, "changes.json": saved["changes"], "issues.json": data["issues"],
-                         "mapping-conflicts.json": conflicts}
-            for name, document in documents.items():
-                if not (directory / name).exists():
-                    durable_json(directory / name, document)
-            durable_json(self.workspace / "catalog-current.json", {"version": data["version"], "catalog": str(directory / "catalog.json"), "activated_at": base.now()})
+            snapshot = directory / "catalog.json"
+            if not snapshot.exists():
+                durable_json(snapshot, data)
+            with base.verified_snapshot(snapshot, data):
+                documents = {"changes.json": saved["changes"], "issues.json": data["issues"],
+                             "mapping-conflicts.json": conflicts}
+                for name, document in documents.items():
+                    if not (directory / name).exists():
+                        durable_json(directory / name, document)
+                durable_json(self.workspace / "catalog-current.json", {"version": data["version"], "catalog": str(snapshot), "activated_at": base.now()})
             return {**saved["public"], "usable_mappings": usable_mappings,
                     "conflicts": len(conflicts), "conflict_details": conflicts}

@@ -178,6 +178,21 @@ test('selected empty colors stay available for editing without appearing in expo
   assert.doesNotMatch(h.$('scope-colors').innerHTML, /data-scope-color="Red"/);
 });
 
+test('scope offers empty draft and current-product colors while slot exports require images',()=>{
+  const h=fixture(async route=>assert.fail(route));
+  h.context.M.aliasKey=c=>String(c||'').toLowerCase();
+  h.context.M.sameColor=(a,b)=>h.context.M.aliasKey(a)===h.context.M.aliasKey(b);
+  vm.runInContext(section('function productColors()', 'function colorRows(')+section('function renderScope()', 'let scopeQueue='),h.context);
+  h.S.session={product:'DEMO'};
+  h.S.catalog={products:{DEMO:{colors:{Red:[],Blue:[]}},OTHER:{colors:{Silver:[]}}},all_colors:['Scarlet','Silver']};
+  h.S.files=[{color:'Red'}];h.S.extra=['Custom'];h.S.scope={mode:'colors',colors:['Red']};
+  h.context.renderScope();
+  for(const label of ['Red','Blue','Custom'])assert.ok(h.$('scope-colors').innerHTML.includes('data-scope-color="'+label+'"'),label);
+  assert.doesNotMatch(h.$('scope-colors').innerHTML,/Silver|Scarlet/);
+  assert.deepEqual([...h.context.actualColors()],['Red']);
+  assert.deepEqual([...h.context.layoutColors()],['Red']);
+});
+
 test('a revision conflict retains the layout, permits backup, and requires consent to leave', async () => {
   const requests = [];
   let latestAvailable = false;
@@ -1100,6 +1115,7 @@ test('a failure to list recent tasks leaves the previous list and independently 
 function installReportSwitch(h, state) {
   vm.runInContext('let switchPreview = null;\n' +
     section('async function catalogForVersion(', 'function setSession(') +
+    section('function reportMappingChanges(', 'function reportSelection(') +
     section("$('switch-catalog').onclick", 'async function inspectOutput('), h.context);
   h.context.showCatalog({version:state.catalog_version,products:{DEMO:{}}});
   h.context.setSession(state);
@@ -1140,6 +1156,21 @@ test('switching reports restores the separate naming undo behind the visible slo
   assert.equal(undoRequest,'rename-batch');
   assert.equal(h.S.job.task_id,'slot-batch');
   assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo-naming"/);
+});
+
+test('a report preview from a newer draft cannot authorize switching the visible layout',async()=>{
+  let requests=0;
+  const h=fixture(async route=>{
+    assert.equal(route,'/api/catalog-switch/preview');
+    requests++;
+    return {session_id:'draft',revision:2,version:'next',source:{name:'synthetic'},changes:{},change_details:{}};
+  });
+  installReportSwitch(h,{...draft('draft',1),catalog_version:'old-report'});
+  await assert.rejects(h.$('switch-catalog').onclick(),/过期/);
+  assert.notEqual(h.$('switch-dialog').open,true);
+  await h.$('switch-apply').onclick();
+  assert.equal(requests,1);
+  assert.equal(h.S.session.revision,1);
 });
 
 test('a late report switch cannot install the previous draft or its catalog', async () => {
@@ -1272,8 +1303,9 @@ test('desktop export uses the server download filename rather than the full sour
   h.context.setSession({...draft(), root:'C:/synthetic/' + 'x'.repeat(252)});
   h.context.BOOT = {token:'synthetic'};
   const filename = '合成-草稿.json';
-  h.context.fetch = async route => {
+  h.context.fetch = async (route, options) => {
     assert.equal(route, '/api/export');
+    assert.deepEqual(JSON.parse(options.body), {session_id:'draft', revision:1, kind:'draft'});
     return {ok:true, headers:new Map([['Content-Disposition', "attachment; filename*=UTF-8''" +
                                                      encodeURIComponent(filename)]]), blob:async () => new Blob(['{}'])};
   };
@@ -1678,4 +1710,41 @@ test('an unreadable pinned report clears the previous product mapping and keeps 
   assert.equal(h.S.catalog.version,'lost');
   assert.match(h.$('products').innerHTML,/DEMO/);
   assert.doesNotMatch(h.$('products').innerHTML,/OTHER|WRONG/);
+});
+
+
+test('3.2 and 3.3 expose the eligible failed output behind a more recent organizing batch',()=>{
+  const slotSource=asset('addons-v33.js');
+  const start=slotSource.indexOf('renderResult=function()');
+  for(const slot of [false,true]){
+    const h=fixture(async route=>assert.fail(route));
+    vm.runInContext(section('function renderResult()', 'async function preview('),h.context);
+    if(slot)vm.runInContext('const renderResult32=renderResult;\n'+slotSource.slice(start,slotSource.indexOf('function invalidatePrep',start)),h.context);
+    h.context.setSession({...draft(),retry_job:'failed'});
+    h.S.job={session_id:'draft',task_id:'latest',status:'organized',action:'organize'};
+    if(!slot){
+      h.context.renderResult();
+      assert.match(h.$('result').innerHTML,/data-job-action="retry-output"/);
+    }else Object.assign(h.S.job,{operation:'export-only',status:'packaged',colors:['Red'],slots:['MAIN']});
+    h.S.session.retry_job=null;h.context.renderResult();
+    assert.doesNotMatch(h.$('result').innerHTML,/data-job-action="retry/);
+    h.S.job.status='package-failed';h.context.renderResult();
+    assert.doesNotMatch(h.$('result').innerHTML,/data-job-action="retry/);
+    h.S.session.retry_job='latest';h.context.renderResult();
+    assert.match(h.$('result').innerHTML,/data-job-action="retry"/);
+    h.S.session.retry_status_unavailable=true;h.context.renderResult();
+    assert.doesNotMatch(h.$('result').innerHTML,/data-job-action="retry/);
+  }
+});
+
+
+test('returning home releases global buttons disabled by a conflicting or unsynchronized draft',()=>{
+  const h=fixture(async route=>assert.fail(route));
+  const controls=['import-button','open-folder','open-path','report-button','choose-output'];
+  for(const id of controls)h.$(id).disabled=true;
+  for(const id of ['mode-drag','mode-click'])h.$(id).classList={toggle(){}};
+  h.context.palette=()=>[];
+  vm.runInContext(section('function render(){','function renderResult(){'),h.context);
+  h.context.render();
+  for(const id of controls)assert.equal(h.$(id).disabled,false,id);
 });

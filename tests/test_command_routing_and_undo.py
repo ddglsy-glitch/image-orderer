@@ -28,6 +28,109 @@ from session_v34 import Sessions
 
 
 class CommandRoutingAndUndoTests(unittest.TestCase):
+    def test_preparation_previews_cannot_ignore_a_color_slot_or_additional_source(self):
+        blue = self.photos / 'Blue 20.png'
+        Image.new('RGB', (3, 2), 'blue').save(blue)
+        other = self.base / 'other'
+        output = self.base / 'output'
+        other.mkdir()
+        output.mkdir()
+        (other / blue.name).write_bytes(blue.read_bytes())
+        sid = self.sessions.open_root(self.photos)['session_id']
+        prefix = ('--workspace', self.workspace)
+        suffix = ('suffix-preview', '--root', self.photos, '--suffix=-x', '--session', sid)
+        merge = ('merge-preview', '--folder', self.photos, '--folder', other, '--output-root', output)
+        for script in ('workflow_v33.py', 'workflow_v34.py'):
+            for command, extra in ((suffix, ('--color', 'Red')), (suffix, ('--slot', 'PT01')),
+                                   (suffix, ('--folder', other)), (merge, ('--root', other)),
+                                   (merge, ('--all-colors',)), (merge, ('--only-organize',))):
+                with self.subTest(script=script, command=command[0], option=extra[0]):
+                    error = self.cli(*prefix, *command, *extra, script=script, expect=2)
+                    self.assertIn(extra[0], error['error'])
+                    self.assertFalse(list((self.workspace / 'prep-previews-v33').glob('*.json')))
+                    self.assertEqual({p.name for p in self.photos.iterdir()}, {blue.name, self.original.name})
+                    self.assertFalse(list(output.iterdir()))
+        for command in ('preview', 'run', 'slot-preview', 'slot-run'):
+            blocked = self.cli(*prefix, command, '--session', sid, '--folder', other, expect=2)
+            self.assertIn('--folder', blocked['error'])
+        self.assertIn('--color', self.cli(*prefix, 'open', '--root', self.photos, '--color', 'Red', expect=2)['error'])
+        exported = self.base / 'draft.json'
+        for args, option in ((('export', '--session', sid, '--output', exported, '--slot', 'MAIN'), '--slot'),
+                             (('rename', '--root', self.photos, '--order', exported, '--slots', exported), '--slots'),
+                             (('package', '--root', self.photos, '--order', exported, '--session', sid), '--session'),
+                             (('report-apply', '--preview-id', 'unused', '--color', 'Red'), '--color')):
+            self.assertIn(option, self.cli(*prefix, *args, expect=2)['error'])
+        self.assertFalse(exported.exists())
+        proper = self.cli(*prefix, *suffix)
+        task = self.cli(*prefix, 'suffix-run', '--preview-id', proper['preview_id'])
+        self.assertEqual(task['status'], 'renamed')
+        self.assertEqual({p.name for p in self.photos.iterdir()}, {'Blue 20-x.png', 'Red 20-x.png'})
+
+    def test_draft_commands_check_an_explicit_source_root_before_execution(self):
+        other = self.base / 'other product'
+        other.mkdir()
+        report = self.base / 'products.tsv'
+        report.write_text('SKU\tASIN\nME42-Red-M\tB000000091\n', encoding='utf8')
+        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        for script in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
+            with self.subTest(script=script):
+                parent = self.base / Path(script).stem
+                root = parent / 'ME42'
+                root.mkdir(parents=True)
+                output = parent / 'output'
+                output.mkdir()
+                photo = root / 'Red 20.png'
+                photo.write_bytes(self.original.read_bytes())
+                state = self.sessions.open_root(root)
+                order = parent / 'order.json'
+                order.write_text(json.dumps(self.sessions.export(state, confirmed=True)), encoding='utf8')
+                workspace = ('--workspace', self.workspace)
+                for binding in (('--session', state['session_id']), ('--order', order)):
+                    refused = self.cli('run', *workspace, *binding, '--only-organize', '--root', other,
+                                       script=script, expect=2)
+                    self.assertIn('--root', refused['error'])
+                    self.assertTrue(photo.is_file())
+                if script in ('workflow_v33.py', 'workflow_v34.py'):
+                    args = (*workspace, '--session', state['session_id'], '--output-root', output)
+                    self.assertIn('--root', self.cli('slot-run', *args, '--root', other, script=script,
+                                                     expect=2)['error'])
+                    self.assertFalse(list(output.iterdir()))
+                completed = self.cli('run', *workspace, '--session', state['session_id'], '--root', root,
+                                     '--only-organize', script=script)
+                self.assertEqual(completed['status'], 'organized')
+                self.assertEqual((root / 'Red-1.png').read_bytes(), self.original.read_bytes())
+
+    def test_batch_retry_and_undo_refuse_explicit_scope_changes(self):
+        blue = self.photos / 'Blue 20.png'
+        Image.new('RGB', (2, 3), 'blue').save(blue)
+        report = self.base / 'two-colors.tsv'
+        report.write_text('SKU\tASIN\nME42-Red-M\tB000000091\nME42-Blue-M\tB000000092\n', encoding='utf8')
+        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        state = self.sessions.open_root(self.photos)
+        output = self.base / 'output'
+        output.mkdir()
+        plan = self.pipeline.prepare(state['session_id'], 'package', output_root=output)
+        with patch('archive_stage.write_batch', side_effect=OSError('simulated write failure')):
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed')
+        args = ('--workspace', self.workspace, '--task', failed['task_id'])
+        journal = self.workspace / 'tasks' / failed['task_id'] / 'task.json'
+        before = journal.read_bytes()
+        for cmd in ('retry', 'undo'):
+            for script in ('workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
+                with self.subTest(cmd=cmd, script=script):
+                    refused = self.cli(cmd, *args, '--color', 'Red', script=script, expect=2)
+                    self.assertIn('--color', refused['error'])
+                    self.assertEqual(journal.read_bytes(), before)
+                    self.assertTrue((self.photos / 'Blue-1.png').is_file())
+                    self.assertFalse(list(output.rglob('*.zip')))
+        retried = self.cli('retry', *args)
+        with ZipFile(retried['zip_files'][0]) as archive:
+            self.assertEqual(set(archive.namelist()), {'B000000091.MAIN.png', 'B000000092.MAIN.png'})
+        self.cli('undo', *args)
+        self.assertTrue(blue.is_file())
+        self.assertTrue(self.original.is_file())
+
     def setUp(self):
         folder = TemporaryDirectory(prefix='image-orderer-route-undo-')
         self.addCleanup(folder.cleanup)
@@ -966,11 +1069,16 @@ runpy.run_path(str(entry), run_name='__main__')
         destination = self.photos / 'Red approved.png'
         order = self.base / 'legacy manifest.json'
         manifest = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
-                    'folder_name': self.photos.name, 'operation': 'rename-only',
+                    'folder_name': self.photos.name, 'operation': 'rename-only', 'product': 'ME42',
                     'files': [{'path': self.original.name, 'size': self.original.stat().st_size,
                                'sha256': sha256(self.original)}],
                     'renames': [{'source': self.original.name, 'target': destination.name}]}
         order.write_text(json.dumps(manifest), encoding='utf8')
+        for command in ('check', 'rename'):
+            rejected = self.cli('--workspace', self.workspace, command, '--root', self.photos, '--order', order,
+                                '--sku', 'ME99', expect=2)
+            self.assertIn('--sku', rejected['error'])
+            self.assertFalse(destination.exists())
         checked = self.cli('--workspace', self.workspace, 'check', '--root', self.photos, '--order', order)
         self.assertEqual(checked['status'], 'passed')
         for script in ('workflow_v34.py', 'workflow.py'):

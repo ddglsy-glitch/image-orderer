@@ -6,8 +6,10 @@ import hashlib
 import json
 import re
 from codecs import getincrementaldecoder
-from collections import defaultdict
+from collections import defaultdict, deque
+from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 from image_zip import (ASIN_HEADERS, CHILD_ASIN_HEADERS, InputError, ambiguous_color_variants, asin_color_conflicts,
@@ -15,6 +17,7 @@ from image_zip import (ASIN_HEADERS, CHILD_ASIN_HEADERS, InputError, ambiguous_c
                        header_key, load_json,
                        report_header, require, require_unambiguous_asins, sha256, sku_color, standard_sku_product, xlsx_workbook)
 from rename_files import atomic_text_writer, durable_json, protect_output
+from picture_move import open_stable_reader
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
@@ -23,10 +26,14 @@ IMPLICIT_SKU_COLUMNS_SCHEMA = 11
 CHILD_ASIN_SCHEMA = 5
 IMPLICIT_ASIN_COLUMNS_SCHEMA = 9
 XLSX_DIMENSIONS_SCHEMA = 10
-INCREMENTAL_SCHEMA = 2
+INCREMENTAL_SCHEMA = 3
 NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
 NO_USABLE_INCREMENTAL_MAPPINGS = "增量报告没有可用的款号颜色映射，请核对问题行或冲突。原有效报告保留"
 SKU_HEADERS = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
+
+
+class ReportReadError(InputError):
+    """The source itself cannot be decoded, independently of the chosen columns."""
 
 
 def now():
@@ -110,9 +117,9 @@ def numbered_report_rows(source):
                 yield number, cells
                 number = reader.line_num + 1
     except UnicodeDecodeError as exc:
-        raise InputError('无法识别报告的文本编码。请另存为 CSV UTF-8 或 XLSX。') from exc
+        raise ReportReadError('无法识别报告的文本编码。请另存为 CSV UTF-8 或 XLSX。') from exc
     except csv.Error as exc:
-        raise InputError(f'无法读取报告「{source.name}」的文本字段。请检查超长字段或分隔符后重新导入。') from exc
+        raise ReportReadError(f'无法读取报告「{source.name}」的文本字段。请检查超长字段或分隔符后重新导入。') from exc
 
 
 def report_rows(source):
@@ -120,14 +127,34 @@ def report_rows(source):
         yield cells
 
 
+@contextmanager
+def open_report_rows(source, sheet=None):
+    """Keep the reader open while consuming rows, including for a named XLSX sheet."""
+    with ExitStack() as resources:
+        if source.suffix.lower() == ".xlsx":
+            book = resources.enter_context(xlsx_workbook(source))
+            names = [worksheet.title for worksheet in book.worksheets]
+            require(sheet is None or sheet in names, "工作表不存在")
+            require(names, "报告没有可读取的工作表")
+            rows = sheet_rows(book[sheet or names[0]])
+        else:
+            names = []
+            rows = numbered_report_rows(source)
+        resources.enter_context(closing(rows))
+        try:
+            yield rows, names
+        except InputError:
+            # The previous reader reported malformed source rows before field-selection errors.
+            deque(rows, maxlen=0)
+            raise
+        # A sheet/column chooser can return early. Validate its tail without retaining it.
+        deque(rows, maxlen=0)
+
+
 def report_rows_with_sheets(source, sheet=None):
-    if source.suffix.lower() != ".xlsx":
-        return list(numbered_report_rows(source)), []
-    with xlsx_workbook(source) as book:
-        names = [worksheet.title for worksheet in book.worksheets]
-        require(sheet is None or sheet in names, "工作表不存在")
-        require(names, "报告没有可读取的工作表")
-        return list(sheet_rows(book[sheet or names[0]])), names
+    """Materialized compatibility API for callers that explicitly need the complete rows."""
+    with open_report_rows(source, sheet) as (rows, names):
+        return list(rows), names
 
 
 def report_columns(headers, sku_column=None, asin_column=None):
@@ -219,8 +246,8 @@ def clean_rows(headers, rows):
 
 def flag_catalog_row(row, issues, reason):
     row["usable"] = False
-    issues.append({"source_row": row["source_row"], "seller_sku": row["seller_sku"],
-                   "asin": row["asin"], "reasons": [reason]})
+    fields = ("source_row", "seller_sku", "asin", "source_sha256", "source_path", "source_sheet")
+    issues.append({**{key: row[key] for key in fields if key in row}, "reasons": [reason]})
 
 
 def flag_ambiguous_variants(records, issues):
@@ -228,6 +255,17 @@ def flag_ambiguous_variants(records, issues):
     for row in records:
         if row["usable"] and row["seller_sku"] in ambiguous:
             flag_catalog_row(row, issues, "ambiguous_color_variant")
+
+
+def catalog_color_order(label):
+    return label.casefold(), label
+
+
+def comparable_color_index(colors):
+    # Previously ties in this display index followed the interpreter's set iteration order.
+    require(isinstance(colors, list) and all(isinstance(color, str) for color in colors)
+            and colors == sorted(colors, key=str.casefold), "商品报告的颜色索引无效")
+    return sorted(colors, key=catalog_color_order)
 
 
 def build_index(records):
@@ -261,7 +299,7 @@ def build_index(records):
                 if asin in asins and asins[asin] != color:
                     product["blocked"].append(f"同一 ASIN 对应多个颜色：{asin}")
                 asins[asin] = color
-    return {"products": products, "sku_lookup": lookup, "all_colors": sorted(all_colors, key=str.casefold)}
+    return {"products": products, "sku_lookup": lookup, "all_colors": sorted(all_colors, key=catalog_color_order)}
 
 
 def _claim_key(row, source):
@@ -302,9 +340,10 @@ def catalog_asin_conflicts(records, *, historical_claims=(), source=None):
         if row['spu'] and (row['usable'] or row['seller_sku'] not in ambiguous))
 
 
-def report_conflicts(records, products):
+def report_conflicts(records, products, *, historical_claims=(), source=None):
     conflicts = {product: list(info['blocked']) for product, info in products.items() if info['blocked']}
-    for asin, pairs in sorted(catalog_asin_conflicts(records).items()):
+    for asin, pairs in sorted(catalog_asin_conflicts(records, historical_claims=historical_claims,
+                                                      source=source).items()):
         message = asin_conflict_message(asin, pairs)
         for product in {product for product, _ in pairs}:
             reasons = conflicts.setdefault(product, [])
@@ -340,16 +379,68 @@ def usable_mapping_count(records, products, *, selected_colors=None, conflict_cl
     return count
 
 
-def diff_catalog(old, new):
+def catalog_conflicts(catalog):
+    records = [*catalog.get("records", ()), *catalog.get("sku_conflict_asin_claims", ())]
+    return report_conflicts(records, catalog.get("products", {}),
+                            historical_claims=_recorded_sku_conflict_claims(catalog),
+                            source=catalog.get("source", {}).get("sha256"))
+
+
+def diff_catalog(old, new, *, new_conflicts=None):
     before, after = old.get("sku_lookup", {}), new["sku_lookup"]
-    return {"added": sorted(after.keys() - before.keys()), "removed": sorted(before.keys() - after.keys()),
-            "changed": [{"sku": k, "before": before[k], "after": after[k]} for k in sorted(before.keys() & after.keys()) if before[k] != after[k]]}
+    changes = {"added": sorted(after.keys() - before.keys()), "removed": sorted(before.keys() - after.keys()),
+               "changed": [{"sku": k, "before": before[k], "after": after[k]}
+                           for k in sorted(before.keys() & after.keys()) if before[k] != after[k]]}
+    previous_conflicts = catalog_conflicts(old)
+    if new_conflicts is None:
+        new_conflicts = catalog_conflicts(new)
+    previous = {(product, reason) for product, reasons in previous_conflicts.items() for reason in reasons}
+    current = {(product, reason) for product, reasons in new_conflicts.items() for reason in reasons}
+    for key, difference in (("mapping_conflicts_added", current - previous),
+                            ("mapping_conflicts_removed", previous - current)):
+        if difference:
+            changes[key] = [{"product": product, "reason": reason} for product, reason in sorted(difference)]
+    return changes
 
 
 def read_catalog_version(path, version):
     data = load_json(path)
     require(isinstance(data, dict) and data.get("version") == version, "商品数据与指定的版本记录不一致")
+    require(all(isinstance(data.get(key), kind) for key, kind in (
+        ("source", dict), ("products", dict), ("sku_lookup", dict), ("all_colors", list),
+        ("records", list), ("issues", list))), "商品数据快照字段不完整")
     return data
+
+
+def _comparable_snapshot(data, approved_path, saved_path):
+    source = data["source"]
+    copy_paths = {approved_path, saved_path}
+    require(isinstance(source["path"], str) and source["path"] and Path(source["path"]).name == source["name"]
+            and isinstance(source["imported_at"], str) and source["imported_at"], "缺少商品报告来源")
+    # An identical report can be imported from another folder or filename.
+    # Its hash, column selection and cleaning rules still bind the mapping.
+    comparable = {**data, "source": {key: val for key, val in source.items()
+                                     if key not in {"path", "name", "imported_at"}}}
+    comparable["all_colors"] = comparable_color_index(data["all_colors"])
+    for key in ("records", "issues", "sku_conflict_asin_claims"):
+        if key in data:
+            comparable[key] = [
+                {**row, "source_path": approved_path} if row.get("source_sha256") == source["sha256"]
+                and row.get("source_path") in copy_paths else row for row in data[key]]
+    return comparable
+
+
+@contextmanager
+def verified_snapshot(path, expected):
+    with open_stable_reader(path) as stream:
+        try:
+            saved = json.load(stream)
+            source_paths = expected["source"]["path"], saved["source"]["path"]
+            require(_comparable_snapshot(saved, *source_paths) == _comparable_snapshot(expected, *source_paths),
+                    "有效内容与本次导入不同")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise InputError(f"已有商品报告快照无法核验（{path}）：{exc}。请从可信备份恢复后重新导入") from exc
+        yield saved
 
 
 def current_catalog(workspace):
@@ -371,14 +462,13 @@ def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_colu
     selection = None
     if incremental:
         require(sheet is None or source.suffix.lower() == ".xlsx", "只有 XLSX 报告可以指定 --sheet")
-        rows, sheets = report_rows_with_sheets(source, sheet)
-        rows = iter(rows)
-        headers = report_header(rows)
-        require(headers, "报告为空")
-        sku_column, asin_column = report_columns(headers, sku_column, asin_column)
-        require(sku_column is not None, "无法唯一识别增量报告的 SKU 列，请用 --sku-column 指定列索引（从 0 开始）")
-        require(asin_column is not None, "无法唯一识别增量报告的子 ASIN 列，请用 --asin-column 指定列索引（从 0 开始）")
-        records, issues = clean_selected_rows(headers, rows, sku_column, asin_column)
+        with open_report_rows(source, sheet) as (rows, sheets):
+            headers = report_header(rows)
+            require(headers, "报告为空")
+            sku_column, asin_column = report_columns(headers, sku_column, asin_column)
+            require(sku_column is not None, "无法唯一识别增量报告的 SKU 列，请用 --sku-column 指定列索引（从 0 开始）")
+            require(asin_column is not None, "无法唯一识别增量报告的子 ASIN 列，请用 --asin-column 指定列索引（从 0 开始）")
+            records, issues = clean_selected_rows(headers, rows, sku_column, asin_column)
         selection = {"sheet": sheet or (sheets[0] if sheets else None), "sku_column": sku_column, "asin_column": asin_column}
     else:
         require(all(value is None for value in (sheet, sku_column, asin_column)), "请选择 report-preview 预览报告字段，或使用 catalog --incremental")
@@ -388,6 +478,31 @@ def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_colu
     with transaction(workspace / 'catalog-current.json'):
         return activate_catalog(source, workspace, source_hash, records, issues, incremental=incremental,
                                 selection=selection, return_changes=return_changes)
+
+
+def retained_row_issues(old, retained):
+    source = old["source"]
+    rows = {_claim_key(row, source["sha256"]): row for row in retained
+            if not row["usable"] or not row["spu"]}
+    diagnosed = set()
+    kept = []
+    for issue in old.get("issues", ()):
+        key = _claim_key(issue, source["sha256"])
+        if key in rows:
+            row = rows[key]
+            fields = {name: row[name] for name in ("source_path", "source_sha256", "source_sheet") if row.get(name)}
+            kept.append({**fields, **issue})
+            diagnosed.add(key)
+    for key, row in rows.items():
+        if key not in diagnosed:
+            # Old incremental snapshots could retain the row but omit its original diagnosis.
+            fields = ("source_row", "seller_sku", "asin", "source_sha256", "source_path", "source_sheet")
+            reason = "retained_invalid_row" if not row["usable"] else "unparsed_product_color"
+            if row.get("sku_conflict_asin_claim"):
+                reason = "sku_multiple_asins"
+            kept.append({**{name: row[name] for name in fields if row.get(name) is not None},
+                         "reasons": [reason]})
+    return kept
 
 
 def activate_catalog(source, workspace, source_hash, records, issues, *, incremental, selection=None, return_changes=False):
@@ -400,6 +515,11 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
     conflict_claims = []
     if incremental:
         require(old, "首次导入必须是完整报告")
+        origin = {"source_sha256": source_hash, "source_path": str(source)}
+        if selection and selection.get("sheet"):
+            origin["source_sheet"] = selection["sheet"]
+        for item in [*records, *issues]:
+            item.update(origin)
         incoming_colors = defaultdict(set)
         replacements = defaultdict(list)
         for row in records:
@@ -409,11 +529,10 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
         require(replacements, NO_USABLE_INCREMENTAL_MAPPINGS)
         # Invalid changes never replace a mapping. Their verified duplicate-SKU
         # claims can still change whether the ASIN is safe for another color.
-        unresolved = {(row["seller_sku"], row["asin"]): row for row in old.get("sku_conflict_asin_claims", ())
-                      if row["seller_sku"] not in replacements}
-        unresolved.update({(row["seller_sku"], row["asin"]): row for row in records
-                           if row.get("sku_conflict_asin_claim")})
-        conflict_claims = list(unresolved.values())
+        incoming_claims = {(row["seller_sku"], row["asin"]): row for row in records if row.get("sku_conflict_asin_claim")}
+        retained_claims = [row for row in old.get("sku_conflict_asin_claims", ())
+                           if row["seller_sku"] not in replacements and (row["seller_sku"], row["asin"]) not in incoming_claims]
+        conflict_claims = [*retained_claims, *incoming_claims.values()]
         combined = defaultdict(list)
         previous_source = old["source"]
         previous_claims = _recorded_sku_conflict_claims(old)
@@ -423,15 +542,22 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
                 inherited.setdefault("source_sha256", previous_source.get("sha256"))
                 inherited.setdefault("source_path", previous_source.get("path"))
                 inherited.setdefault("source_cleaner_schema", old.get("cleaner_schema", 0))
+                sheet = (previous_source.get("selection") or {}).get("sheet")
+                if sheet:
+                    inherited.setdefault("source_sheet", sheet)
                 if inherited["source_cleaner_schema"] < IMPLICIT_SKU_COLUMNS_SCHEMA:
                     inherited.setdefault("source_selection", previous_source.get("selection"))
                     inherited.setdefault("source_first_sheet", previous_source.get("mode") == "full")
                 if _claim_key(inherited, previous_source.get("sha256")) in previous_claims:
                     inherited["sku_conflict_asin_claim"] = True
             combined[row["seller_sku"]].append(inherited)
+        retained = (row for sku, group in combined.items() if sku not in replacements for row in group)
+        issues = retained_row_issues(old, chain(retained, retained_claims)) + issues
         combined.update(replacements)
         records = [row for group in combined.values() for row in group]
         flag_ambiguous_variants(records, issues)
+        issues = list({_claim_key(item, source_hash) + (item.get("source_sheet"), tuple(item["reasons"])): item
+                       for item in issues}.values())
     index = build_index(records)
     require(usable_mapping_count(records, index["products"], selected_colors=incoming_colors,
                                  conflict_claims=conflict_claims),
@@ -454,8 +580,6 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
         data["sku_conflict_asin_claims"] = conflict_claims
     snapshot = directory / "catalog.json"
     new_snapshot = not snapshot.exists()
-    if not new_snapshot:
-        data = load_json(snapshot)
     changes = diff_catalog(old, data) if new_snapshot or return_changes else None
     if new_snapshot:
         durable_json(directory / "changes.json", changes)
@@ -466,8 +590,9 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
             writer.writeheader()
             writer.writerows(records)
         durable_json(snapshot, data)
-    durable_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(snapshot), "activated_at": now()})
-    return (data, directory, changes) if return_changes else (data, directory)
+    with verified_snapshot(snapshot, data) as saved:
+        durable_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(snapshot), "activated_at": now()})
+    return (saved, directory, changes) if return_changes else (saved, directory)
 
 
 def _blocked_seller_skus(catalog):
@@ -513,9 +638,14 @@ def product_for_catalog_switch(previous, current, product):
 
 def _verify_legacy_asins(source, digest, selection, records, *, first_sheet=False, allow_partial=False, verify_sku=False):
     require(source and digest and sha256(source) == digest, "找不到可核对的原商品报告或内容已变化")
-    rows, worksheets = report_rows_with_sheets(Path(source), selection.get("sheet") if selection else None)
-    require(first_sheet or selection is not None or len(worksheets) <= 1, "旧报告没有记录具体工作表")
-    rows = iter(rows)
+    with open_report_rows(Path(source), selection.get("sheet") if selection else None) as (rows, worksheets):
+        require(first_sheet or selection is not None or len(worksheets) <= 1, "旧报告没有记录具体工作表")
+        verified = _verify_legacy_rows(rows, digest, selection, records, first_sheet, allow_partial, verify_sku)
+    require(sha256(source) == digest, "旧报告的子 ASIN 行无法核对")
+    return verified
+
+
+def _verify_legacy_rows(rows, digest, selection, records, first_sheet, allow_partial, verify_sku):
     headers = report_header(rows)
     keys = [header_key(header) for header in headers]
     child = [i for i, key in enumerate(keys) if key in CHILD_ASIN_HEADERS]
@@ -557,7 +687,7 @@ def _verify_legacy_asins(source, digest, selection, records, *, first_sheet=Fals
                 require(allow_partial, "原报告的 SKU 列有歧义或与旧映射不同")
                 continue
         verified.update((digest, number, sku, asin) for sku, asin in accepted)
-    require((not expected or allow_partial) and sha256(source) == digest, "旧报告的子 ASIN 行无法核对")
+    require(not expected or allow_partial, "旧报告的子 ASIN 行无法核对")
     return verified
 
 
@@ -576,16 +706,18 @@ def _legacy_xlsx_records_outside_dimensions(source, digest, selection, *, first_
             return ()  # Earlier readers also had no declared bound in this case.
         sheet.reset_dimensions()
         rows = sheet_rows(sheet)
-        headers = report_header(rows)
-        data = list(rows)
-        outside = {number for number, cells in data if any(cells) and (number > last_row or any(cells[last_column:]))}
-    if not outside:
-        require(sha256(source) == digest, source_error)
-        return ()
-    if selection:
-        records, _ = clean_selected_rows(headers, data, selection.get("sku_column"), selection.get("asin_column"))
-    else:
-        records, _ = clean_full_rows(headers, data)
+        report_header(rows)
+        outside = {number for number, cells in rows if any(cells) and (number > last_row or any(cells[last_column:]))}
+        if not outside:
+            require(sha256(source) == digest, source_error)
+            return ()
+        # Only a producer that understated its worksheet dimensions needs a second streaming pass.
+        data = sheet_rows(sheet)
+        headers = report_header(data)
+        if selection:
+            records, _ = clean_selected_rows(headers, data, selection.get("sku_column"), selection.get("asin_column"))
+        else:
+            records, _ = clean_full_rows(headers, data)
     require(sha256(source) == digest, source_error)
     return [row for row in records if row["source_row"] in outside
             and (row["usable"] or row.get("sku_conflict_asin_claim"))]
@@ -717,8 +849,8 @@ def publish_page(template, output, catalog, *, workspace):
     compact = {k: catalog[k] for k in ("version", "source", "products", "sku_lookup", "all_colors")}
     blocked = _blocked_seller_skus(catalog)
     folded = {sku.casefold() for sku in blocked}
-    # The standalone page matches lowercase keys. Also block a visible alias
-    # whose Unicode casefold collides with an invalid SKU in the full catalog.
+    # Keep lowercase aliases for previously generated pages as well as the
+    # full catalog's case-insensitive matches for invalid SKUs.
     aliases = {key.lower() for key in catalog["sku_lookup"].keys() | catalog["products"].keys()
                if key.casefold() in folded}
     compact["blocked_skus"] = {"exact": sorted(blocked), "fallback": sorted({sku.lower() for sku in blocked} | aliases)}

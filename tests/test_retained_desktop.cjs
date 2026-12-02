@@ -124,7 +124,7 @@ for (const version of ['v3','v31']) {
         rejectRun(Error('synthetic rejection'));
         await assert.rejects(executing,/synthetic rejection/);
       } else {
-        acceptRun({task_id:'batch'});
+        acceptRun({task_id:'batch',session_id:'draft'});
         await executing;
       }
       assert.equal(h.S.working,false);
@@ -207,7 +207,7 @@ for (const version of ['v3','v31']) {
             return {...h.S.session, files:h.S.files, task_id:'batch'};
           }
           assert.equal(route, '/api/task/batch');
-          return {task_id:'batch', status:'organized'};
+          return {task_id:'batch', session_id:'draft', status:'organized'};
         });
         h.S.dirty++;
         if (fail) await assert.rejects(h.action(action), /请重新载入任务/);
@@ -236,11 +236,11 @@ test('v31 opens the ZIP directory belonging to the batch visible in the window',
     {job_id:'batch', version:'ZIP-abcdef012345'}, {job_id:'batch', which:'images'}, {job_id:'batch'}]);
 });
 
-test('v31 binds the report returned by the first SKU save and only applies it to that draft', async () => {
+for(const version of ['v3','v31'])test(version+' binds the report returned by the first SKU save and only applies it to that draft', async () => {
   for(const switchDraft of [false,true]) {
     const calls=[];
     let deliver;
-    const h=fixture('v31',async(route,body)=>{
+    const h=fixture(version,async(route,body)=>{
       calls.push(route);
       if(route==='/api/save') {
         assert.equal(body.product,'known-sku');
@@ -489,3 +489,112 @@ for (const version of ['v3','v31']) {
     assert.throws(()=>h.view.requireOutputProduct('package'),/报告暂时无法读取/);
   });
 }
+
+
+test('v31 report switch keeps an in-flight preview or catalog from replacing a newer draft',async()=>{
+  for(const late of ['preview','catalog','none']){
+    let resolveLate;
+    const calls=[];
+    const h=fixture('v31',async(route,body)=>{
+      calls.push(route);
+      if(route==='/api/catalog-switch/preview'){
+        assert.equal(body.session_id,'draft');
+        const preview={session_id:'draft',revision:3,version:'new',source:{name:'new.csv'},changes:{}};
+        if(late==='preview')await new Promise(resolve=>{resolveLate=resolve;});
+        return preview;
+      }
+      if(route==='/api/catalog-switch/apply')return {session_id:'draft',revision:4,catalog_version:'new',files:[]};
+      if(route==='/api/catalog?version=new'){
+        if(late==='catalog')await new Promise(resolve=>{resolveLate=resolve;});
+        return {version:'new',products:{}};
+      }
+      assert.fail(route);
+    });
+    const source=readFileSync(path.join(__dirname,'../app/assets/app-v31.js'),'utf8');
+    const handlers=source.slice(source.indexOf('function reportMappingChanges('),source.indexOf('function reportSelection('))+source.slice(source.indexOf("$('switch-catalog').onclick"),source.indexOf('async function inspectOutput('));
+    vm.runInNewContext('let switchPreview=null;\n'+handlers,h.view);
+    const dialog=h.$('switch-dialog');dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;};
+    const next={session_id:'other',revision:1,files:[]};
+    const switching=h.$('switch-catalog').onclick();
+    if(late==='preview'){
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(h.$('busy').hidden,false);
+      await h.openRecent('unrelated');
+      h.view.setSession(next);resolveLate();await switching;
+      assert.equal(dialog.open,undefined);
+      assert.deepEqual(calls,['/api/catalog-switch/preview']);
+    }else{
+      await switching;
+      assert.equal(dialog.open,true);
+      const applying=h.$('switch-apply').onclick();
+      if(late==='catalog'){
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(h.$('busy').hidden,false);
+        await h.$('switch-apply').onclick();
+        h.view.setSession(next);h.S.catalog={version:'other'};resolveLate();
+      }
+      await applying;
+      assert.equal(h.S.session.session_id,late==='catalog'?'other':'draft');
+      assert.equal(h.S.catalog.version,late==='catalog'?'other':'new');
+      assert.deepEqual(calls,['/api/catalog-switch/preview','/api/catalog-switch/apply','/api/catalog?version=new']);
+    }
+    assert.equal(h.S.working,false);
+  }
+});
+
+
+for(const version of ['v3','v31']){
+  test(version+' rejects buttons linked to a different draft',async()=>{
+    const h=fixture(version,async route=>assert.fail('unexpected '+route));
+    h.S.job={task_id:'A',session_id:'A-session',status:'package-failed'};
+    for(const button of ['open','retry','undo',...(version==='v31'?['images','pack']:[])])await h.action(button);
+  });
+  test(version+' imports a same-directory draft with its own batch and ignores late batch lookups',async()=>{
+    for(const late of [false,true]){
+      let deliver;
+      const restored={session_id:'second',revision:8,files:[],product:'ME1',root:'C:/synthetic/ME1',last_job:'next'};
+      const job={task_id:'next',session_id:'second',status:'organized'};
+      const h=fixture(version,async(route)=>{
+        if(route==='/api/import'||route==='/api/session/second')return {...restored};
+        if(route==='/api/catalog')return {products:{}};
+        if(route==='/api/task/next'){
+          if(late)await new Promise(resolve=>{deliver=resolve;});
+          return job;
+        }
+        assert.fail('unexpected '+route);
+      });
+      const source=readFileSync(path.join(__dirname,'../app/assets/app-'+version+'.js'),'utf8');
+      h.view.apiJson=(route,body)=>h.view.api(route,JSON.parse(body));
+      vm.runInNewContext(source.slice(source.indexOf("$('import-file').onchange"),source.indexOf("$('recent').onclick")),h.view);
+      const target={files:[{text:async()=>'{"format_version":3}'}],value:'confirmed.json'};
+      const importing=h.$('import-file').onchange({target});
+      await new Promise(resolve=>setImmediate(resolve));
+      if(late){
+        assert.equal(typeof deliver,'function');
+        h.view.setSession({session_id:'third',revision:0,files:[]});h.S.job=null;deliver();
+      }
+      await importing;
+      assert.equal(h.S.session.session_id,late?'third':'second');
+      assert.equal(h.S.job,late?null:job);
+      assert.equal(target.value,'');
+    }
+  });
+}
+
+
+test('v3 keeps a newly bound report revision after the pinned lookup fails and retries it on the next save',async()=>{
+  const h=fixture('v3',async(route,body)=>{
+    if(route==='/api/save')return {revision:body.revision+1,product:'ME1',catalog_version:'first'};
+    if(route==='/api/catalog?version=first'){
+      if(!available)throw Error('synthetic read error');
+      return {version:'first',products:{ME1:{colors:{Blue:['B000000094']}}}};
+    }
+    assert.fail(route);
+  });
+  let available=false;
+  h.S.session.product='';h.S.catalog={version:'old',products:{OLD:{}}};h.$('sku-input').value='ME1';
+  await h.$('sku-button').onclick();assert.equal(h.S.session.revision,4);assert.equal(h.S.session.catalog_version,'first');
+  assert.match(h.S.catalog.reportError,/synthetic read error/);assert.equal(h.$('products').innerHTML,'');
+  assert.throws(()=>h.view.requireOutputProduct('package'),/报告暂时无法读取/);
+  available=true;await h.view.flush();assert.equal(h.S.catalog.version,'first');assert.ok(h.S.catalog.products.ME1.colors.Blue);
+});

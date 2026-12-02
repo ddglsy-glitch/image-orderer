@@ -33,7 +33,7 @@ def main():
     parser.add_argument("--only-organize", action="store_true")
     args = parser.parse_args(argv)
     try:
-        legacy.check_open_and_output_arguments(parser, args)
+        legacy.check_command_arguments(parser, args)
         legacy.require_mapping_sheet_option(args, 'report-preview', {'preview', 'run'})
         sessions = Sessions(args.workspace)
         pipeline, reports = Pipeline(sessions), Reports(sessions)
@@ -76,7 +76,7 @@ def main():
                 pipeline.tasks, lambda task_id, record: pipeline.task(task_id) if task_id.startswith("v3-")
                 else legacy.refresh_legacy_task(pipeline.tasks / task_id / "task.json", record), warnings
             )
-            result = {"catalog": sessions.catalog_public(), "settings": sessions.settings(), "recent_sessions": sessions.recent(),
+            result = {**legacy.status_catalog(sessions), "settings": sessions.settings(), "recent_sessions": sessions.recent(),
                       "recent_tasks": recent_tasks}
             if warnings:
                 result["status_warnings"] = warnings

@@ -757,6 +757,52 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assertEqual(archive.stat().st_ino, original.st_ino)
         self.assertEqual(archive.stat().st_mtime_ns, original.st_mtime_ns)
 
+    def test_ordinary_zip_rejects_modified_staging_before_publication_and_on_retry(self):
+        plan = self.plan()
+        original = self.pipeline._record_ordinary_delivery
+        changed = []
+
+        def sync_receipt(task, delivery, directory, **details):
+            original(task, delivery, directory, **details)
+            target, = directory.glob('*.zip')
+            with ZipFile(target, 'a') as package:
+                package.comment = b'external annotation'
+            changed.append((target, target.read_bytes()))
+
+        with patch.object(self.pipeline, '_record_ordinary_delivery', side_effect=sync_receipt):
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed', failed)
+        self.assertFalse(Path(plan['delivery_root']).exists())
+        staged, saved = changed[0]
+        retry = self.pipeline.retry_package(failed['task_id'], background=False)
+        self.assertEqual(retry['status'], 'package-failed', retry)
+        self.assertEqual(staged.read_bytes(), saved)
+        staged.rename(self.output / 'external.zip')
+        self.assert_zip(self.pipeline.retry_package(failed['task_id'], background=False))
+
+    def test_reviewed_zip_rechecks_staging_after_saving_the_publication_receipt(self):
+        task = self.run_plan('images')
+        preview = self.pipeline.preview_output(task['task_id'])
+        pid = preview['preview_id']
+        _, stage_plan = self.pipeline._reviewed_stage(task, pid)
+        changed = []
+
+        def sync_receipt(path, value):
+            durable_json(path, value)
+            if path.name == 'pack-' + pid + '.json':
+                staged, = stage_plan.payload.glob('*.zip')
+                with ZipFile(staged, 'a') as archive:
+                    archive.comment = b'external annotation'
+                changed.append((staged, staged.read_bytes()))
+
+        with patch('pipeline_v32.durable_json', side_effect=sync_receipt):
+            failed = self.pipeline.pack_output(pid, background=False)
+        self.assertEqual(failed['status'], 'review-pack-failed', failed)
+        self.assertFalse(self.pipeline._reviewed_destination(task, pid).exists())
+        self.assertEqual(changed[0][0].read_bytes(), changed[0][1])
+        fresh = self.pipeline.preview_output(task['task_id'])
+        self.assert_zip(self.pipeline.pack_output(fresh['preview_id'], background=False))
+
     def test_ordinary_retries_verified_stage_without_rebuilding(self):
         plan = self.plan()
         delivery = Path(plan['delivery_root'])

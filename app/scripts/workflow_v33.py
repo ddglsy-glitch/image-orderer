@@ -20,10 +20,12 @@ from session_v33 import Sessions
 
 
 def context(sessions, args, order=None):
+    requested_root = getattr(args, "root", None)
     if order is None and args.order:
         order = load_json(args.order)
     if order is not None:
         legacy.require_executable_order(sessions.workspace, args.order, order)
+        legacy.check_draft_root(requested_root, order.get("source_root"))
     operation = (order or {}).get("operation", "organize")
     default_action = "organize" if operation == "rename-only" else "package"
     action = "organize" if args.only_organize else args.action or (order or {}).get("action", default_action)
@@ -65,6 +67,7 @@ def context(sessions, args, order=None):
     else:
         require(args.session, "需要 --session 或 --order")
         state = sessions.load(args.session)
+        legacy.check_draft_root(requested_root, state["root"])
         require_draft_sku(sessions, state, args)
     return state, action, operation, targets, (order or {}).get("output_root"), scope if order else None, imported
 
@@ -122,7 +125,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
     parser.add_argument("--slot", action="append", help="只读输出槽位，例如 MAIN 或 PT03，可重复")
     args = parser.parse_args(argv)
     try:
-        legacy.check_open_and_output_arguments(parser, args)
+        legacy.check_command_arguments(parser, args)
         if args.command in {"merge-run", "suffix-run"}:
             legacy.require_frozen_preview_arguments(parser, args)
             require(args.preview_id, "需要 --preview-id 指定已确认的文件夹准备预览")
@@ -162,12 +165,14 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             require(not args.only_organize, "按位置输出不支持 --only-organize")
             if args.order:
                 require(not args.session, "按位置清单必须使用原任务")
+                legacy.check_draft_root(args.root, order.get("source_root"))
                 require(not (args.action or args.mapping or args.sku or args.color or args.all_colors or args.slot),
                         "按位置清单使用原确认的输出方式、映射、颜色和槽位，请重新预览以修改这些设置")
                 plan = pipeline.exports.from_manifest(order, output_root=args.output_root)
             else:
                 with sessions.lock, sessions.lock_session(args.session):
                     state = sessions.load(args.session)
+                    legacy.check_draft_root(args.root, state["root"])
                     require_draft_sku(sessions, state, args)
                     colors = None
                     if args.mapping and Path(args.mapping).suffix.lower() == '.xlsx':
@@ -249,7 +254,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                 pipeline.tasks, lambda task_id, record: pipeline.task(task_id) if task_id.startswith("v3-")
                 else legacy.refresh_legacy_task(pipeline.tasks / task_id / "task.json", record), warnings
             )
-            result = {"catalog": sessions.catalog_public(), "settings": sessions.settings(), "recent_sessions": sessions.recent(warnings=draft_warnings),
+            result = {**legacy.status_catalog(sessions), "settings": sessions.settings(), "recent_sessions": sessions.recent(warnings=draft_warnings),
                       "recent_preparations": recent_preparations, "recent_tasks": recent_tasks}
             if warnings:
                 result["status_warnings"] = warnings

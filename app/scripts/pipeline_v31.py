@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import copy
 import os
-import re
 from contextlib import ExitStack
 from functools import cached_property
 from pathlib import Path
@@ -12,7 +11,6 @@ import archive_stage
 import image_zip
 import task_journal
 from archive_stage import partial_file_identity
-from image_validation import require_image
 from image_zip import load_json, require, sha256
 from output_mapping import (OUTPUT_PREVIEW_REVISION, require_current_output_preview,
                             validate_previous_mapping)
@@ -427,7 +425,7 @@ class Pipeline(LegacyPipeline):
             require(receipt['directory_id'] == partial_file_identity(candidate.lstat())
                     and receipt['packages'] == packages, '现有 ZIP 与原交付回执不同，已保留')
             if candidate == stage.payload:
-                stage.publish(recorded, publication=publication)
+                stage.publish(recorded, publication=publication, packages=packages)
             return recorded, packages
         packages = None
         if delivery.exists():
@@ -450,7 +448,7 @@ class Pipeline(LegacyPipeline):
             packages = stage.build()
         self._output_pipeline._record_ordinary_delivery(task, delivery, stage.payload if publish else delivery, packages=packages)
         if publish:
-            stage.publish(delivery, publication=publication)
+            stage.publish(delivery, publication=publication, packages=packages)
         return delivery, packages
 
     def retry_package(self, job_id, *, background=True):
@@ -489,25 +487,7 @@ class Pipeline(LegacyPipeline):
             return self._start_retry_worker(plan, task, observed, run, background=background)
 
     def _inventory(self, folder, allowed_asins):
-        folder = Path(folder).resolve()
-        require(folder.is_dir(), "ASIN 图片目录不存在")
-        found, occupied = {}, set()
-        for path in sorted(folder.iterdir()):
-            if path.is_dir():
-                raise image_zip.InputError("ASIN 图片目录不能包含子文件夹：" + path.name)
-            if path.suffix.lower() not in image_zip.PHOTO_EXT:
-                continue
-            require(path.resolve().parent == folder, "图片指向成品目录之外")
-            match = re.fullmatch(r"([A-Za-z0-9]{10})\.(MAIN|PT0[1-8])\.(jpg|jpeg|png|bmp)", path.name, re.I)
-            require(match is not None, "图片命名无效：" + path.name)
-            require_image(path)
-            asin, position, extension = match[1].upper(), match[2].upper(), match[3].lower()
-            require(asin in allowed_asins, "图片不属于本批 ASIN：" + path.name)
-            require((asin, position) not in occupied, "同一 ASIN 位置有重复图片：" + path.name)
-            occupied.add((asin, position))
-            found[path.name] = {"source": path.name, "target": f"{asin}.{position}.{extension}", "size": path.stat().st_size, "sha256": sha256(path)}
-        require(found, "成品文件夹中没有可打包图片")
-        return found
+        return self._output_pipeline._inventory(folder, allowed_asins)
 
     def preview_output(self, job_id):
         return self._output_pipeline.preview_output(job_id)

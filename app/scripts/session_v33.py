@@ -11,7 +11,7 @@ import scope_v32
 import task_journal
 from image_zip import InputError, PHOTO_EXT, color_key, load_json, require
 from image_validation import LEGACY_ERROR, inspect_image
-from session_v3 import (CatalogUnavailable, DraftUnavailable, check_file, infer_product, is_drop_import_root, now, path_key, photo_inventory,
+from session_v3 import (CatalogUnavailable, DraftUnavailable, check_file, existing_directory, infer_product, is_drop_import_root, now, path_key, photo_inventory,
                         read_draft_record)
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions
@@ -1172,6 +1172,7 @@ class Sessions(BaseSessions):
 
     def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None,
                   merge_colors=None, merge_exact_catalog_version=None, **selection):
+        root = existing_directory(root, "原图目录不存在")
         with self.lock, self.lock_root(root):
             warning = None
             try:

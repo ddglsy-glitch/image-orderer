@@ -45,7 +45,7 @@ class ColorKeysApiTest(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
 
-    def request(self, path, body=None, *, authenticated=True, origin=None):
+    def request(self, path, body=None, *, authenticated=True, origin=None, method=None):
         headers = {"Content-Type": "application/json"}
         if authenticated:
             headers["X-Glassbox-Token"] = self.server.token
@@ -53,7 +53,7 @@ class ColorKeysApiTest(unittest.TestCase):
             headers["Origin"] = origin
         connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         try:
-            connection.request("GET" if body is None else "POST", path,
+            connection.request(method or ("GET" if body is None else "POST"), path,
                                body=json.dumps(body) if body is not None else None, headers=headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
@@ -94,12 +94,17 @@ class ColorKeysApiTest(unittest.TestCase):
                 self.assertEqual(result, {"color_keys": [[label, catalog_data.color_spelling(label), color_key(label)]]})
 
     def test_manual_label_endpoint_rejects_untrusted_origins_and_invalid_input(self):
-        status, _ = self.request("/api/color-key", {"label": "Purple"}, authenticated=False)
+        # The server rejects these headers before reading a body. Avoid leaving
+        # unread bytes when Windows closes the connection and check the exact rejection.
+        status, denied = self.request("/api/color-key", method="POST", authenticated=False)
         self.assertEqual(status, 400)
-        status, _ = self.request("/api/color-key", {"label": "Purple"}, origin="http://example.invalid")
+        self.assertIn("本机会话已失效", denied["error"])
+        status, denied = self.request("/api/color-key", method="POST", origin="http://example.invalid")
         self.assertEqual(status, 400)
-        status, _ = self.request("/api/color-key", {"label": ["Purple"]})
+        self.assertIn("不接受其他网页", denied["error"])
+        status, invalid = self.request("/api/color-key", {"label": ["Purple"]})
         self.assertEqual(status, 400)
+        self.assertIn("请输入颜色名", invalid["error"])
 
 
 if __name__ == "__main__":

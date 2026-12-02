@@ -1,6 +1,7 @@
 """Enumerate source files without silently dropping unreadable subdirectories."""
 
 import os
+import re
 from pathlib import Path
 from stat import S_ISREG
 
@@ -14,9 +15,21 @@ def legacy_bare_photo_name(name, extensions):
     return not Path(name).suffix and '.' + name.rsplit('.', 1)[-1].lower() in extensions
 
 
+def _drop_stage(folder, name):
+    match = re.fullmatch(r'\.glassbox-drop-([0-9a-f]{32})', name)
+    if not match:
+        return False
+    from root_journal import registered_drop_stage
+    return registered_drop_stage(folder.resolve() / name, match[1])
+
+
 def recursive_files(root, extensions=None, *, include_other=False, legacy_bare_only=False):
     """Yield files using the standard non-following directory walk."""
-    for directory, _, names in os.walk(root, onerror=_scan_error):
+    root = Path(root)
+    if _drop_stage(root.parent, root.name):
+        return
+    for directory, children, names in os.walk(root, onerror=_scan_error):
+        children[:] = [name for name in children if not _drop_stage(Path(directory), name)]
         for name in names:
             path = Path(directory) / name
             selected = (legacy_bare_photo_name(name, extensions) if legacy_bare_only

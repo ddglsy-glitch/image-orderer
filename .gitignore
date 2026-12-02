@@ -11,6 +11,8 @@ __pycache__/
 *.xls
 *.csv
 *.tsv
+*.[tT][xX][tT]
+!/requirements.txt
 *.jpg
 *.jpeg
 *.png

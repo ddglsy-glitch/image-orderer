@@ -313,7 +313,7 @@ def ensure_service(workspace, runtime_directory, version, *, replace_outdated=No
         stop_verified_service(runtime, info)
 
     executable = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
-    command = [str(executable), "-B", "-X", "utf8", str(Path(__file__).with_name("local_app_v34.py")),
+    command = [str(executable), "-E", "-s", "-B", "-X", "utf8", str(Path(__file__).with_name("local_app_v34.py")),
                "--workspace", str(workspace), "--runtime", str(runtime)]
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     log_path = runtime_directory / "server.log"

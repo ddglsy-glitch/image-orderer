@@ -106,6 +106,88 @@ class FileWorkflowRepairTests(unittest.TestCase):
         self.assertEqual(linked.read_bytes(), original_bytes)
         self.assertTrue(regular.is_file())
 
+    def test_direct_drop_rejects_external_file_link_for_selection_and_supplement(self):
+        folder = self.root / 'ME42 originals'
+        neighbor = self.image(folder, 'Blue-1.jpg', 'blue')
+        target = self.image(self.root / 'outside', 'Red (1).jpg')
+        link = folder / 'Red-1.jpg'
+        state = self.sessions.open_root(folder)
+        draft = self.sessions.file(state['session_id'])
+        saved_draft = draft.read_bytes()
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows account cannot create test symlinks')
+            raise
+        destination = link.readlink()
+        originals = [(p, p.stat().st_ino, sha256(p)) for p in (target, neighbor)]
+        for sid in (None, state['session_id']):
+            for paths in ([link], [neighbor, link]):
+                with self.subTest(sid=sid, count=len(paths)), self.assertRaisesRegex(InputError, '图片目录之外'):
+                    self.drops.preview(list(map(str, paths)), sid)
+        self.assertEqual(link.readlink(), destination)
+        for path, inode, digest in originals:
+            self.assertEqual((path.stat().st_ino, sha256(path)), (inode, digest))
+        self.assertEqual(draft.read_bytes(), saved_draft)
+        self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_inside_file_link_keeps_its_named_entry_for_selected_slots_and_append(self):
+        folder = self.root / 'ME42 photos'
+        neighbor = self.image(folder, 'Blue-1.jpg', 'blue')
+        target = self.image(folder, 'temporary.jpg').rename(folder / 'payload.bin')
+        link = folder / 'Red-1.jpg'
+        try:
+            link.symlink_to(target.name)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows account cannot create test symlinks')
+            raise
+        report = self.root / 'catalog.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000001\n', encoding='utf8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+        snapshots = {p: (p.stat().st_ino, sha256(p)) for p in (neighbor, target)}
+        selected = self.drops.apply(self.drops.preview([str(link), str(neighbor)])['preview_id'])['session']
+        sid = selected['session_id']
+        self.assertEqual(Path(selected['root']), folder)
+        self.assertEqual({Path(r['source_path']) for r in selected['files']}, {link, neighbor})
+        export = self.pipeline.exports.prepare(sid, 'package', colors=['Red'], slots=['MAIN'], output_root=self.output)
+        done = self.pipeline.start(export['preview_id'], background=False)
+        self.assertEqual(done['status'], 'packaged', done)
+        with ZipFile(done['zip_files'][0]) as archive:
+            self.assertEqual(archive.read('B000000001.MAIN.jpg'), target.read_bytes())
+        selected = self.sessions.load(sid)
+        alias = next(r for r in selected['files'] if Path(r['source_path']) == link)
+        with self.assertRaisesRegex(InputError, '图片符号链接'):
+            self.pipeline.prepare(sid, 'organize', operation='rename-only', targets=[{'id': alias['id'], 'name': 'changed.jpg'}])
+        single = self.drops.apply(self.drops.preview([str(neighbor)])['preview_id'])['session']
+        append = self.drops.preview([str(link)], single['session_id'])
+        self.assertEqual((append['added_count'], append['copy_count']), (1, 0))
+        added = self.drops.apply(append['preview_id'])['session']
+        self.assertEqual({Path(r['source_path']) for r in added['files']}, {link, neighbor})
+        self.assertEqual(link.readlink(), Path(target.name))
+        for path, fingerprint in snapshots.items():
+            self.assertEqual((path.stat().st_ino, sha256(path)), fingerprint)
+
+    def test_uncommitted_legacy_direct_selection_requires_redrop_but_can_replay_completed_selection(self):
+        target = self.image(self.root / 'outside', 'Red (1).jpg')
+        preview = self.drops.preview([str(target)])
+        file = self.sessions.workspace / 'drop-previews-v34' / (preview['preview_id'] + '.json')
+        old = load_json(file)
+        del old['input_path_version']
+        durable_json(file, old)
+        with self.assertRaisesRegex(InputError, '重新拖入'):
+            self.drops.apply(preview['preview_id'])
+        self.assertFalse(self.sessions.file(old['session_id']).exists())
+        self.assertTrue(target.exists())
+        fresh = self.drops.preview([str(target)])
+        complete = self.drops.apply(fresh['preview_id'])['session']
+        file = file.with_name(fresh['preview_id'] + '.json')
+        saved = load_json(file)
+        del saved['input_path_version']
+        durable_json(file, saved)
+        self.assertEqual(self.drops.apply(fresh['preview_id'])['session']['session_id'], complete['session_id'])
+
     def test_directory_link_move_uses_the_real_allowed_scope(self):
         root = self.root / 'scope'
         inside = self.image(root / 'real', 'Red-1.png')

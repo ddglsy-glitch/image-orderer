@@ -723,7 +723,7 @@ class Pipeline:
                     mapping = mapping_override
                 groups = [{"label": c, "order": [r["id"] for r in selected if r["color"] == c]}
                           for c in dict.fromkeys(f["color"] for f in selected)]
-                normalized = image_zip.normalize_mapping(mapping, groups)
+                normalized = scope_v32.normalize_mapping(mapping, groups, scope_v32.ALL)
                 asin_count = len({a for values in normalized.values() for a in values})
                 estimates = []
                 for row in selected:
@@ -935,10 +935,14 @@ class Pipeline:
                             '本批输出目录已变化或被占用，请重新预览')
                 if 'draft_before' in plan:
                     require(current['root'] == plan['root'], '预览之后原图目录已变更，请重新预览')
-                    before = dict(plan['before'])
-                    if 'last_output_job' in current:
-                        before['last_output_job'] = current['last_output_job']
-                    plan = {**plan, 'draft_before': current, 'before': before}
+                    plan = {**plan, 'draft_before': current}
+                # Slot-only output records its latest delivery without changing layout revision.
+                before = dict(plan['before'])
+                if 'last_output_job' in current:
+                    before['last_output_job'] = current['last_output_job']
+                else:
+                    before.pop('last_output_job', None)
+                plan = {**plan, 'before': before}
             except (OSError, ValueError) as exc:
                 self._fail_before_organizing(plan, task, exc)
                 return
@@ -1027,9 +1031,9 @@ class Pipeline:
                 record["status"] = "applied"
                 durable_json(record_path, record)
                 if 'selected_images' not in task:
-                    task['selected_images'] = sum(row['position'] is not None for row in state['files'])
+                    task['selected_images'] = sum(row['slot'] is not None for row in plan['summary'])
                 if 'extra_images' not in task:
-                    task['extra_images'] = sum(row['position'] is None for row in state['files'])
+                    task['extra_images'] = sum(row['slot'] is None for row in plan['summary'])
                 task.update(status="organized", stage="organized", revision_after=state["revision"],
                             archive_roots=state["archive_roots"],
                             order=str(job / "order-after-organize-v3.json"))

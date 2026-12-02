@@ -259,6 +259,16 @@ def direct_children(folder):
     return children
 
 
+def delivery_fingerprint(folder, image_directory=None):
+    files = direct_children(folder)
+    directories = [partial_file_identity(folder.lstat())]
+    if image_directory:
+        require([p.name for p in files] == [image_directory], '暂存图片目录内容已变化')
+        directories.append(partial_file_identity(files[0].lstat()))
+        files = direct_children(files[0])
+    return directories, {p.name: file_fingerprint(p) for p in files}
+
+
 def verified_delivery(folder, expected):
     actual = {path.name for path in direct_children(folder)}
     require(actual, '已有空目录无法确认归属，不能移动或覆盖')
@@ -394,11 +404,17 @@ class VerifiedStage:
         self._create()
         return False
 
-    def publish(self, folder, *, publication=nullcontext):
+    def publish(self, folder, *, publication=nullcontext, packages=None):
+        # Hash large files before taking the workspace-wide draft evidence lock.
+        approved = delivery_fingerprint(self.payload, self.payload_directory)
         require(self._inspect(self.stage).keys() == self.expected.keys(), '临时输出清单与本批不同，已保留')
         require(folder.resolve() == folder and not folder.is_symlink() and not folder.exists(),
                 '本批输出目录已存在，不能覆盖')
+        if packages is not None:
+            require(archive_report(self.payload, self.expected) == packages, '暂存 ZIP 与本次交付回执不同，已保留')
         with publication():
+            require(delivery_fingerprint(self.payload, self.payload_directory) == approved,
+                    '发布期间暂存成品已变化，已保留')
             self.payload.rename(folder)
 
 

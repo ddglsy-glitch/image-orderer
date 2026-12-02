@@ -79,6 +79,52 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertEqual(call.returncode, expect, call.stdout + call.stderr)
         return json.loads(call.stdout)
 
+    def test_preparation_rejects_blank_paths_without_selecting_the_working_directory(self):
+        from contextlib import chdir
+
+        cwd = self.sources[0]
+        (cwd / 'None').mkdir()
+        Image.new('RGB', (5, 4), 'red').save(cwd / 'None' / 'Red-6.png')
+        before = set(self.preparation.plans.iterdir())
+        with chdir(cwd):
+            for value in (None, '', '   ', '"   "', '""'):
+                with self.subTest(mode='suffix', path=value), self.assertRaisesRegex(InputError, '图片目录'):
+                    self.preparation.prepare('suffix', root=value)
+            with self.assertRaisesRegex(InputError, '图片目录'):
+                self.preparation.prepare('merge', sources=['', self.sources[1]], output_root=self.output)
+        with chdir(self.output), self.assertRaisesRegex(InputError, '保存位置'):
+            self.preparation.prepare('merge', sources=self.sources, output_root='""')
+        self.assertEqual(set(self.preparation.plans.iterdir()), before)
+        with chdir(cwd):
+            plan = self.preparation.prepare('suffix', root='.')
+        self.assertEqual(plan['sources'], [str(cwd)])
+
+    def test_equivalent_new_path_invalidates_merge_and_whole_folder_draft(self):
+        source = self.sources[0]
+        first = (source / 'Red-1.png').rename(source / 'Red Straße.png')
+        sid = self.command('open', '--root', source)['session_id']
+        args = ('--folder', source, '--folder', self.sources[1], '--output-root', self.output)
+        plan = self.command('merge-preview', *args)
+        extra = source / 'Red Strasse.png'
+        Image.new('RGB', (5, 4), 'gold').save(extra)
+        before = {p.name: p.read_bytes() for p in (first, extra)}
+        self.assertEqual(len({p.stat().st_ino for p in (first, extra)}), 2)
+        for command, options in (('merge-run', ('--preview-id', plan['preview_id'])),
+                                 ('merge-preview', args),
+                                 ('preview', ('--session', sid, '--only-organize'))):
+            with self.subTest(command=command):
+                refused = self.command(command, *options, expect=2)
+                self.assertIn('无法区分', refused['error'])
+                for name in before:
+                    self.assertIn(name, refused['error'])
+        self.assertFalse(Path(plan['destination']).exists())
+        self.assertEqual({p.name: p.read_bytes() for p in (first, extra)}, before)
+        extra.rename(source / 'Red alternate.png')
+        fresh = self.command('merge-preview', *args)
+        result = self.command('merge-run', '--preview-id', fresh['preview_id'])
+        self.assertEqual(result['status'], 'merge-ready', result)
+        self.assertEqual(len(list(Path(fresh['destination']).glob('*.png'))), 3)
+
     def test_failed_merge_cleanup_preserves_a_replaced_copy_and_retries_with_a_new_preview(self):
         import preparation_v33
 
@@ -404,6 +450,72 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertEqual(sha256(original), before)
         fresh = self.preparation.prepare('suffix', root=root, suffix='-copy')
         self.assertEqual(self.preparation.start(fresh['preview_id'], background=False)['status'], 'renamed')
+
+    def test_suffix_rejects_first_move_preflight_without_blocking_new_batches(self):
+        root = self.sources[0]
+        source = root / 'Red-1.png'
+        sid = self.sessions.open_root(root)['session_id']
+        draft = self.sessions.file(sid)
+        before_draft = draft.read_bytes()
+        plan = self.command('suffix-preview', '--root', root)
+
+        def editor_saves_before_first_move(path, record):
+            durable_json(path, record)
+            if path.name == 'rename-record.json' and record['status'] == 'prepared':
+                Image.new('RGB', (5, 4), 'green').save(source)
+
+        original_sha = sha256(source)
+        with patch('preparation_v33.durable_json', side_effect=editor_saves_before_first_move):
+            failed = self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'prepare-failed')
+        self.assertNotIn('recovery_status', failed)
+        self.assertNotEqual(sha256(source), original_sha)
+        self.assertEqual(draft.read_bytes(), before_draft)
+        self.assertEqual(list(root.iterdir()), [source])
+        record = self.preparation.task_dir(plan['task_id']) / 'rename-record.json'
+        self.assertEqual(load_json(record)['status'], 'prepared')
+
+        edited_sha = sha256(source)
+        fresh = self.command('suffix-preview', '--root', root)
+        renamed = self.command('suffix-run', '--preview-id', fresh['preview_id'])
+        self.assertEqual(renamed['status'], 'renamed')
+        self.assertEqual(sha256(root / 'Red-1-.png'), edited_sha)
+        self.assertEqual(self.command('prep-undo', '--task', fresh['task_id'])['status'], 'undone')
+        self.assertEqual(sha256(source), edited_sha)
+
+    def test_prep_undo_releases_old_unstaged_failure_but_preserves_real_recovery(self):
+        for staged, root in zip((False, True), self.sources):
+            with self.subTest(staged=staged):
+                original, = root.glob('*.png')
+                plan = self.command('suffix-preview', '--root', root)
+                job = self.preparation.task_dir(plan['task_id'])
+                record_file = job / 'rename-record.json'
+
+                def frozen_failure(path, record):
+                    durable_json(path, record)
+                    if path == record_file and record['status'] == 'prepared':
+                        if staged:
+                            with self.assertRaisesRegex(OSError, 'Injected'):
+                                transition(record, path, 'new', fault_after=1)
+                            Path(record['entries'][0]['temporary']).rename(self.base / 'displaced-original.png')
+                        Image.new('RGB', (5, 4), 'green').save(original)
+                        record.update(status='needs-recovery', error='original changed', recovery_error='original changed')
+                        durable_json(path, record)
+                        raise OSError('original changed')
+
+                with patch('preparation_v33.durable_json', side_effect=frozen_failure):
+                    failed = self.preparation.start(plan['preview_id'], background=False)
+                self.assertEqual(failed['recovery_status'], 'needs-recovery')
+                self.assertEqual(self.command('suffix-preview', '--root', root, expect=2)['status'], 'failed')
+                changed = identity(original), sha256(original)
+                if staged:
+                    self.assertEqual(self.command('prep-undo', '--task', plan['task_id'], expect=2)['status'], 'failed')
+                    self.assertEqual(self.command('suffix-preview', '--root', root, expect=2)['status'], 'failed')
+                else:
+                    undone = self.command('prep-undo', '--task', plan['task_id'])
+                    self.assertEqual((undone['status'], undone['affected_session_ids']), ('undone', []))
+                    self.assertEqual(self.command('suffix-preview', '--root', root)['mode'], 'suffix')
+                self.assertEqual((identity(original), sha256(original)), changed)
 
     def test_suffix_undo_reports_active_moves_then_allows_recovery_after_process_exit(self):
         worker = '''

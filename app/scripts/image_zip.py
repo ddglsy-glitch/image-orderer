@@ -313,21 +313,17 @@ def ambiguous_color_variants(sku_products):
 def xlsx_workbook(path, *, reset_dimensions=True):
     """Open a local workbook and translate corrupt workbook data into an input error."""
     try:
-        import openpyxl
         from openpyxl.utils.exceptions import InvalidFileException
+        from readonly_xlsx import open_workbook
     except (ImportError, OSError) as exc:
         raise InputError("无法载入 Excel 读取组件，请重新运行「安装图序.cmd」。") from exc
     try:
-        with Path(path).open("rb") as stream:
-            workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
-            try:
-                # Used-range metadata can be smaller than the actual sheet.
-                if reset_dimensions:
-                    for worksheet in workbook.worksheets:
-                        worksheet.reset_dimensions()
-                yield workbook
-            finally:
-                workbook.close()
+        with Path(path).open("rb") as stream, open_workbook(stream) as workbook:
+            # Used-range metadata can be smaller than the actual sheet.
+            if reset_dimensions:
+                for worksheet in workbook.worksheets:
+                    worksheet.reset_dimensions()
+            yield workbook
     except InputError:
         raise
     except (zipfile.BadZipFile, zlib.error, InvalidFileException, EOFError, IndexError, KeyError, RuntimeError,

@@ -26,11 +26,13 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app' / 'scripts'))
 
 import drops_v34
+from export_v33 import SLOT_WORKER
 from image_zip import load_json
 from local_app_v3 import copy_verified_snapshot, open_image_source
 from local_app_v34 import Handler, LocalServer
 from rename_files import durable_json
 from session_v34 import Sessions
+from task_journal import worker_active
 
 
 class DesktopApiRecoveryTests(unittest.TestCase):
@@ -71,6 +73,27 @@ class DesktopApiRecoveryTests(unittest.TestCase):
         photo = folder / name
         Image.new('RGB', (2, 2), color).save(photo)
         return photo
+
+    def test_draft_export_rejects_a_revision_the_window_never_loaded(self):
+        photo = self.photo('DEMO42', 'Red-1.png')
+        state = self.server.sessions.open_root(photo.parent)
+        sid, before = state['session_id'], state['revision']
+        status, saved = self.request('/api/save', {
+            'session_id': sid, 'revision': before,
+            'layout': [{**row, 'position': 3} for row in state['files']],
+        })
+        self.assertEqual(status, 200, saved)
+        self.assertGreater(saved['revision'], before)
+        for stale in (before, True, None):
+            with self.subTest(stale=stale):
+                status, response = self.request('/api/export', {'session_id': sid, 'revision': stale})
+                self.assertEqual(status, 400, response)
+                self.assertIn('过期', response['error'])
+        for payload in ({'revision': saved['revision']}, {}):
+            status, order = self.request('/api/export', {'session_id': sid, **payload})
+            self.assertEqual(status, 200, order)
+            self.assertEqual(order['revision'], saved['revision'])
+            self.assertEqual(order['files'][0]['position'], 3)
 
     def test_missing_catalog_keeps_old_case_variants_readable_and_allows_undo(self):
         self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'locks')))
@@ -914,6 +937,16 @@ class DesktopApiRecoveryTests(unittest.TestCase):
         self.assertEqual(Path(preview['delivery_root']).parent, approved)
         self.assertEqual([item['target'] for item in preview['entries']], ['B000000002.MAIN.png'])
         self.assertFalse(Path(preview['delivery_root']).exists())
+
+        # The worker publishes images-ready before saving the draft's last_output_job.
+        journal = self.server.pipeline.task_path(preview['job_id']) / 'task.json'
+        def wait_for_slot_worker():
+            deadline = time.monotonic() + 5
+            while journal.is_file() and worker_active(journal, SLOT_WORKER):
+                if time.monotonic() >= deadline:
+                    self.fail('Slot worker still holds its batch lock during fixture cleanup')
+                time.sleep(.02)
+        self.addCleanup(wait_for_slot_worker)
 
         st, task = self.request('/api/run', {'preview_id': preview['preview_id']})
         self.assertEqual(st, 200, task)

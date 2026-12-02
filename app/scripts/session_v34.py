@@ -8,9 +8,9 @@ from draft_moves import rebind_shared_paths, shared_archive_files
 from image_zip import InputError, load_json, require
 from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
 from root_journal import require_no_registered_drops
-from session_v3 import CatalogUnavailable, DraftUnavailable, path_key, read_draft_record, slot
+from session_v3 import CatalogUnavailable, DraftUnavailable, existing_directory, path_key, read_draft_record, slot
 from session_v33 import Sessions as PreviousSessions
-from task_journal import planned_session
+from task_journal import PENDING_RENAME_STATES, planned_session
 
 VERSION = '3.4.9'
 IMAGE_DRAFT_CACHE_SIZE = 4
@@ -88,7 +88,77 @@ class Sessions(PreviousSessions):
     def session_paths(self):
         return self.product_evidence_paths()
 
-    def find_folder(self, root):
+    def _folder_recovery_owner(self, root, drafts):
+        """Prefer an actual file transaction over a stale running-task indication."""
+        moving, reported, unreadable = set(), set(), set()
+        root_key = path_key(root)
+
+        def matches_root(record, default=None):
+            path = record.get('root', default)
+            return isinstance(path, str) and bool(path) and path_key(path) == root_key
+
+        for sid in drafts:
+            pending = self.file(sid).with_name('drop-pending.json')
+            if pending.is_file():
+                from drops_v34 import _pending_records
+                try:
+                    journal, plan = _pending_records(self, pending)
+                    require(plan['session_id'] == sid and plan['preview_id'] == journal['preview_id']
+                            and path_key(plan['root']) == root_key, '补图记录与草稿不一致')
+                    if not journal.get('cleanup_complete'):
+                        moving.add(sid)
+                except (OSError, ValueError, KeyError, TypeError):
+                    unreadable.add(sid)
+        for job in (self.workspace / 'tasks').glob('v3-*'):
+            try:
+                task = load_json(job / 'task.json')
+                sid = task['session_id']
+                require(isinstance(sid, str) and task['task_id'] == job.name and isinstance(task['status'], str),
+                        '批次记录不匹配')
+            except (OSError, ValueError, KeyError, TypeError):
+                sid = planned_session(job)
+                unreadable.update(key for key, draft in drafts.items() if key == sid or job.name in
+                                  [*(draft.get('history') or []), draft.get('last_job'), draft.get('last_output_job')])
+                task = {}
+            if task.get('operation') == 'export-only':
+                continue
+            if task and sid not in drafts and not matches_root(task):
+                continue
+            if sid in drafts and (task.get('status') != 'undone' and task.get('recovery_status') == 'needs-recovery'
+                                  or undo_blocks_edits(task)):
+                if not matches_root(task, str(root)) or planned_session(job) not in (None, sid):
+                    unreadable.add(sid)
+                else:
+                    reported.add(sid)
+            for name in ('organize-record.json', 'name-undo-v31.json'):
+                try:
+                    record = load_json(job / name)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError):
+                    if sid in reported:
+                        unreadable.add(sid)
+                    continue
+                if not isinstance(record, dict) or record.get('status') not in PENDING_RENAME_STATES:
+                    continue
+                owner = record.get('session_id', sid)
+                if (sid not in drafts and not (isinstance(owner, str) and owner in drafts)
+                        and not matches_root(record, task.get('root'))):
+                    continue
+                if not isinstance(owner, str):
+                    raise DraftUnavailable(f'改名批次 {job.name} 未能确定草稿，请从最近任务核对')
+                if (owner not in drafts or sid not in (None, owner) or record.get('job_id', job.name) != job.name
+                        or not matches_root(record, str(root)) or not matches_root(task, str(root))
+                        or planned_session(job) not in (None, owner)):
+                    raise DraftUnavailable(f'改名批次 {job.name} 的草稿归属无法核对，请从最近任务按编号继续')
+                moving.add(owner)
+        owners = moving or reported
+        if len(owners) > 1 or not owners and unreadable:
+            ids = '、'.join(sorted(owners or unreadable))
+            raise DraftUnavailable('无法唯一核对该目录的待恢复草稿，请从最近任务按任务编号继续：' + ids)
+        return next(iter(owners), None)
+
+    def find_folder(self, root, *, preferred=None):
         key = path_key(root)
         def matching_record(path):
             try:
@@ -107,15 +177,23 @@ class Sessions(PreviousSessions):
             except OSError as exc:
                 if matching_record(path) is not None:
                     raise DraftUnavailable(f'暂时无法核对当前目录的草稿 {path.parent.name}，请重新读取') from exc
+        drafts = {}
         for _, path in sorted(dated, key=lambda item: item[0], reverse=True):
             state = matching_record(path)
-            if state is None:
-                continue
-            if (state.get('session_id') != path.parent.name or not isinstance(state.get('files'), list)
-                    or 'product' not in state or 'updated_at' not in state):
-                raise DraftUnavailable(f'当前目录的草稿 {path.parent.name} 记录不完整，请恢复草稿记录后重试')
-            return {k: state[k] for k in ('session_id', 'product', 'updated_at')}
-        return None
+            if state is not None:
+                drafts[path.parent.name] = state
+        if not drafts:
+            return None
+        owner = self._folder_recovery_owner(root, drafts) if len(drafts) > 1 else None
+        sid = owner or (preferred if preferred in drafts else next(iter(drafts)))
+        state = drafts[sid]
+        if (state.get('session_id') != sid or not isinstance(state.get('files'), list)
+                or 'product' not in state or 'updated_at' not in state):
+            raise DraftUnavailable(f'当前目录的草稿 {sid} 记录不完整，请恢复草稿记录后重试')
+        recent = {k: state[k] for k in ('session_id', 'product', 'updated_at')}
+        if owner:
+            recent['recovery_pending'] = True
+        return recent
 
     def verify_recorded_files(self, state):
         if state.get('input_mode') == 'selected-files':
@@ -134,7 +212,7 @@ class Sessions(PreviousSessions):
         return allowed + shared_archive_files(self, state, allowed)
 
     def open_root(self, root, **options):
-        root = Path(root).resolve()
+        root = existing_directory(root, "原图目录不存在")
         with self.lock, self.lock_root(root):
             from drops_v34 import recover_pending_for_roots
             # A new imported-copy draft is the operation committing the

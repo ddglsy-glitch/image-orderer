@@ -29,7 +29,7 @@ ASSETS = Path(__file__).resolve().parent.parent / "assets"
 def native_picker(kind="images"):
     executable = Path(sys.executable).with_name("python.exe") if os.name == "nt" else Path(sys.executable)
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    result = subprocess.run([str(executable), "-X", "utf8", str(Path(__file__).with_name("picker_v31.py")), kind],
+    result = subprocess.run([str(executable), "-I", "-B", "-X", "utf8", str(Path(__file__).with_name("picker_v31.py")), kind],
                             capture_output=True, text=True, encoding="utf-8", creationflags=flags)
     require(result.returncode == 0, "选择文件或目录失败：" + result.stderr[-500:])
     return json.loads(result.stdout)["path"]
@@ -200,7 +200,7 @@ class Handler(legacy.Handler):
                 result["delivery_root"] = plan.get("delivery_root")
                 result["asin_by_color"] = plan.get("asin_by_color", {})
             elif path == "/api/export":
-                state = self.server.sessions.load(data["session_id"])
+                state = self.draft_for_export(data)
                 confirmed = data.get("kind") == "confirmed"
                 plan = self.server.pipeline.preview(data["preview_id"]) if confirmed else None
                 if confirmed:

@@ -464,6 +464,55 @@ with patch.object(rename_files, 'durable_json', interrupt):
         self.assertEqual((restored.read_bytes(), task_path.read_bytes(), restored.stat().st_mtime_ns,
                           task_path.stat().st_mtime_ns), metadata)
 
+    def test_v1_draft_recovers_only_verified_punctuation_prefixes(self):
+        for name in ('_-1.jpg', '_-2.jpg'):
+            Image.new('RGB', (7, 5)).save(self.root / name)
+        sessions = Sessions(self.workspace)
+        state = sessions.open_root(self.root)
+        sid = state['session_id']
+        files = [{'path': p.name, 'size': p.stat().st_size, 'sha256': sha256(p)} for p in self.root.glob('*.jpg')]
+        common = {'format': 'glassbox-image-order', 'kind': 'draft', 'folder_name': self.root.name, 'files': files}
+        older = {**common, 'format_version': 1, 'tool_version': '1.0.0', 'unassigned': [],
+                 'groups': [{'id': 'bad', 'parent': '', 'label': '_', 'order': ['_-1.jpg'], 'excluded': ['_-2.jpg']},
+                            {'id': 'good', 'parent': '', 'label': 'Blue', 'order': ['Blue.jpg', 'Red.jpg'], 'excluded': []}],
+                 'membership': {'_-1.jpg': 'bad', '_-2.jpg': 'bad', 'Blue.jpg': 'good', 'Red.jpg': 'good'}}
+        result = sessions.import_order(sid, older)
+        self.assertIn('2 张', result['restore_warning'])
+        layout = {f['origin_relative']: (f['color'], f['position']) for f in result['files']}
+        self.assertEqual(layout, {'_-1.jpg': (None, None), '_-2.jpg': (None, None),
+                                  'Blue.jpg': ('Blue', 1), 'Red.jpg': ('Blue', 2)})
+        for altered in (dict(older, kind='confirmed'), dict(older, tool_version='other'),
+                        dict(older, groups=[dict(older['groups'][0], parent='other'), older['groups'][1]])):
+            before = sessions.file(sid).read_bytes()
+            with self.assertRaises(InputError):
+                sessions.import_order(sid, altered)
+            self.assertEqual(sessions.file(sid).read_bytes(), before)
+
+    def test_v2_draft_recovers_only_corroborated_sequence_overflow(self):
+        sessions = Sessions(self.workspace)
+        state = sessions.open_root(self.root)
+        sid = state['session_id']
+        files = [{'path': p.name, 'size': p.stat().st_size, 'sha256': sha256(p)} for p in self.root.glob('*.jpg')]
+        common = {'format': 'glassbox-image-order', 'kind': 'draft', 'folder_name': self.root.name, 'files': files}
+        group = {'id': 'blue', 'label': 'Blue', 'order': ['Blue.jpg', 'Red.jpg'],
+                 'slots': {'Blue.jpg': 'PT02', 'Red.jpg': 'PT100'}}
+        mark = {'color': 'Blue', 'position': 101, 'method': 'sequence'}
+        draft = {**common, 'format_version': 2, 'tool_version': '2.0.0', 'groups': [group],
+                 'ui': {'marks': [['Red.jpg', mark]]}}
+        result = sessions.import_order(sid, draft)
+        by_name = {f['origin_relative']: (f['color'], f['position']) for f in result['files']}
+        self.assertEqual((by_name['Blue.jpg'], by_name['Red.jpg']), (('Blue', 3), ('Blue', None)))
+        self.assertIn('1 张图片超出九格', result['restore_warning'])
+        for altered in (dict(draft, kind='confirmed'), dict(draft, ui={}),
+                        *(dict(draft, ui={'marks': [['Red.jpg', altered_mark]]}) for altered_mark in
+                          (dict(mark, color='Red'), dict(mark, method='fixed'), dict(mark, position=102))),
+                        dict(draft, ui={'marks': [['Red.jpg', mark], ['Red.jpg', mark]]}),
+                        dict(draft, groups=[dict(group, slots={**group['slots'], 'Red.jpg': 'PT0100'})])):
+            before = sessions.file(sid).read_bytes()
+            with self.assertRaises(InputError):
+                sessions.import_order(sid, altered)
+            self.assertEqual(sessions.file(sid).read_bytes(), before)
+
     def test_v1_draft_restores_waiting_excluded_and_unassigned_colors(self):
         for name in ('Green.jpg', 'White.jpg'):
             Image.new('RGB', (7, 5)).save(self.root / name)
@@ -511,6 +560,23 @@ with patch.object(rename_files, 'durable_json', interrupt):
         with ZipFile(result['zip_files'][0]) as package:
             self.assertEqual(package.namelist(), ['B012345672.PT02.jpg'])
             self.assertEqual(package.read(package.namelist()[0]), Path(blue['source_path']).read_bytes())
+
+    def test_legacy_manifest_defaults_to_insert_without_changing_ordinary_save_or_explicit_swap(self):
+        from session_v3 import Sessions as V30
+
+        sessions = Sessions(self.workspace)
+        state = sessions.load(self.session)
+        old = V30(self.workspace).export(state)
+        self.assertNotIn('drag_behavior', old['ui'])
+        state = sessions.update(self.session, {'revision': state['revision'], 'layout': state['files'],
+                                               'drag_behavior': 'swap'})
+        state = sessions.update(self.session, {'revision': state['revision'], 'layout': state['files']})
+        self.assertEqual(state['drag_behavior'], 'swap')
+        restored = sessions.restore_order(self.session, old, state['revision'])
+        self.assertEqual(sessions.load(self.session)['drag_behavior'], 'insert')
+        old['ui']['drag_behavior'] = 'swap'
+        explicit = sessions.restore_order(self.session, old, restored['revision'])
+        self.assertEqual(explicit['drag_behavior'], 'swap')
 
     def test_v2_draft_restores_custom_palette_and_active_color(self):
         sessions = Sessions(self.workspace)

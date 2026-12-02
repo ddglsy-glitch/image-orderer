@@ -217,6 +217,41 @@ class SlotPublicationTests(unittest.TestCase):
                 server.shutdown()
                 worker.join(timeout=5)
 
+    def test_slot_publication_rechecks_staged_images_and_zip_after_the_receipt(self):
+        for action, success in [('images', 'images-ready'), ('package', 'packaged')]:
+            with self.subTest(action=action):
+                plan = self.plan(action)
+                record = self.pipeline.exports._record_completion
+                preserved = []
+
+                def synchronize_after_receipt(plan, task, folder):
+                    record(plan, task, folder)
+                    if action == 'images':
+                        target = folder / 'ASIN图片' / plan['entries'][0]['target']
+                        Image.new('RGB', (4, 3), 'green').save(target)
+                    else:
+                        target, = folder.glob('*.zip')
+                        with ZipFile(target, 'a') as archive:
+                            archive.comment = b'synthetic external annotation'
+                    preserved.append((target, target.read_bytes()))
+
+                with patch.object(self.pipeline.exports, '_record_completion', side_effect=synchronize_after_receipt):
+                    failed = self.pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(failed['status'], 'package-failed', failed)
+                self.assertFalse(Path(plan['delivery_root']).exists())
+                target, changed = preserved[0]
+                self.assertEqual(target.read_bytes(), changed)
+                self.assertFalse(failed['zip_files'])
+                self.assertNotIn('images_dir', failed)
+                # A user can set aside the modified temporary file and retry the same batch.
+                target.rename(self.output / ('external-' + target.name))
+                done = self.retry(plan, success)
+                if action == 'images':
+                    self.assertEqual({p.name: sha256(p) for p in Path(done['images_dir']).iterdir()},
+                                     {row['target']: row['sha256'] for row in plan['entries']})
+                else:
+                    self.assert_zip_matches(done, plan)
+
     def test_failed_publication_has_no_delivery_fields_but_committed_output_can_recover(self):
         hidden = {'images_dir', 'generated_inventory', 'allowed_asins', 'zip_output', 'packages'}
         for action, success in (('images', 'images-ready'), ('package', 'packaged')):
