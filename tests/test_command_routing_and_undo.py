@@ -200,6 +200,174 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         pinned = self.cli(*command, '--sku', 'ME42-Red-M', '--mapping', workbook)
         self.assertEqual(pinned['product'], 'ME42')
 
+    def test_legacy_undo_checks_the_companion_before_moving_or_replaying(self):
+        import copy
+
+        order = {
+            'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed', 'operation': 'rename-only',
+            'folder_name': self.photos.name,
+            'files': [{'path': self.original.name, 'size': self.original.stat().st_size, 'sha256': sha256(self.original)}],
+            'renames': [{'source': self.original.name, 'target': 'chosen.png'}],
+        }
+        manifest = self.base / 'legacy.json'
+        manifest.write_text(json.dumps(order), encoding='utf8')
+        task = self.cli('rename', '--workspace', self.workspace, '--root', self.photos, '--order', manifest)
+        journal = Path(task['rename_record'])
+        companion = journal.with_name('input-order.json')
+        original_bytes = companion.read_bytes()
+        receipt = json.loads(journal.read_bytes())
+        renamed = self.photos / 'chosen.png'
+        approved = renamed.stat().st_ino, sha256(renamed)
+        args = ('undo', '--workspace', self.workspace, '--record', journal)
+
+        for has_digest in (True, False):
+            if not has_digest:
+                receipt.pop('input_order_sha256', None)  # 3.4.0-era journals only bind paths and fingerprints.
+                journal.write_text(json.dumps(receipt), encoding='utf8')
+            before = journal.read_bytes()
+            for change in ('missing', 'source', 'target', 'fingerprint', 'operation', 'folder', 'kind'):
+                damaged = copy.deepcopy(order)
+                if change == 'missing':
+                    companion.unlink(missing_ok=True)
+                else:
+                    if change == 'source':
+                        damaged['renames'][0]['source'] = 'other.png'
+                    elif change == 'target':
+                        damaged['renames'][0]['target'] = 'different.png'
+                    elif change == 'fingerprint':
+                        damaged['files'][0]['sha256'] = '0' * 64
+                    elif change == 'folder':
+                        damaged['folder_name'] = 'another folder'
+                    else:
+                        damaged[change] = 'draft' if change == 'kind' else 'order-and-rename'
+                    companion.write_text(json.dumps(damaged), encoding='utf8')
+                with self.subTest(digest=has_digest, change=change):
+                    self.assertIn('配套确认清单', self.cli(*args, expect=2)['error'])
+                    self.assertEqual((renamed.stat().st_ino, sha256(renamed)), approved)
+                    self.assertFalse(self.original.exists())
+                    self.assertEqual(journal.read_bytes(), before)
+        companion.write_bytes(original_bytes)
+        self.assertEqual(self.cli(*args)['status'], 'undone')
+        self.assertEqual((self.original.stat().st_ino, sha256(self.original)), approved)
+        self.original.rename(self.photos / 'later-work.png')
+        self.assertEqual(self.cli(*args)['status'], 'undone')
+        self.assertFalse(self.original.exists())
+
+    def test_legacy_failed_preflight_does_not_block_a_fresh_verified_batch(self):
+        import rename_files
+
+        for point in ('preflight', 'first-move', 'after-staging'):
+            with self.subTest(point=point):
+                root = self.base / point
+                root.mkdir()
+                photos = [root / 'first.png', root / 'second.png']
+                for photo in photos:
+                    photo.write_bytes(self.original.read_bytes())
+                order = {
+                    'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                    'operation': 'rename-only', 'folder_name': root.name,
+                    'files': [{'path': p.name, 'size': p.stat().st_size, 'sha256': sha256(p)} for p in photos],
+                    'renames': [{'source': p.name, 'target': 'chosen-' + p.name} for p in photos],
+                }
+                job = self.workspace / 'tasks' / ('legacy-' + point)
+                held = self.base / ('held-' + point + '.png')
+                save, move = rename_files.durable_json, rename_files.move_picture_verified
+                def replace(photo):
+                    photo.rename(held)
+                    photo.write_bytes(held.read_bytes())
+
+                def before_preflight(path, value):
+                    save(path, value)
+                    if path.name == 'rename-record.json' and value.get('status') == 'prepared' and point == 'preflight':
+                        replace(photos[0])
+
+                def before_move(source, target, entry):
+                    victim = photos[0] if point == 'first-move' else photos[1]
+                    if point != 'preflight' and source == victim and not held.exists():
+                        replace(victim)
+                    return move(source, target, entry)
+
+                with patch.object(rename_files, 'durable_json', side_effect=before_preflight), patch.object(
+                        rename_files, 'move_picture_verified', side_effect=before_move):
+                    with self.assertRaises(InputError):
+                        rename_files.apply_plan(root, order, job)
+                journal = job / 'rename-record.json'
+                expected = 'needs-recovery' if point == 'after-staging' else 'rolled-back'
+                self.assertEqual(json.loads(journal.read_bytes())['status'], expected)
+                if point == 'after-staging':
+                    self.assertTrue(photos[0].is_file())  # The independently restorable original is back.
+                    with self.assertRaises(InputError):
+                        self.sessions.open_root(root)
+                    photos[1].rename(self.base / 'foreign.png')
+                    held.rename(photos[1])
+                    self.assertEqual(rename_files.undo(journal)['status'], 'undone')
+                self.assertTrue(self.sessions.open_root(root)['session_id'])
+
+    def test_manifest_rename_targets_require_a_unique_original_identity(self):
+        blue = self.photos / 'Blue 20.png'
+        Image.new('RGB', (2, 3), 'blue').save(blue)
+        for script, scoped, selected in (('workflow.py', False, False), ('workflow_v31.py', False, False),
+                                         ('workflow_v32.py', True, False), ('workflow_v33.py', True, False),
+                                         ('workflow_v34.py', True, False), ('workflow_v34.py', False, True)):
+            state = (Drops(self.sessions).apply(Drops(self.sessions).preview(
+                [str(self.original), str(blue)])['preview_id'])['session']
+                     if selected else self.sessions.open_root(self.photos))
+            if scoped:
+                state['scope'] = {'mode': 'colors', 'colors': ['Red']}
+            order = self.sessions.export(state, confirmed=True)
+            red_row = next(row for row in order['files'] if row['color'] == 'Red')
+            blue_row = next(row for row in order['files'] if row['color'] == 'Blue')
+            order.update(operation='rename-only', action='organize', rename_targets=[{'id': red_row['id'], 'name': 'changed.png'}])
+            path = self.base / 'advanced.json'
+            draft = self.sessions.file(state['session_id'])
+            original = self.original.read_bytes(), blue.read_bytes(), draft.read_bytes()
+            args = ('--workspace', self.workspace, '--order', path, '--only-organize')
+            path.write_text(json.dumps(order), encoding='utf8')
+            self.assertEqual(Path(self.cli('preview', *args, script=script)['entries'][0]['old']), self.original)
+            old_id = blue_row['id']
+            for defect in ('duplicate', 'swapped', 'missing'):
+                red_row['id'], blue_row['id'] = order['rename_targets'][0]['id'], old_id
+                if defect == 'duplicate':
+                    blue_row['id'] = red_row['id']
+                elif defect == 'swapped':
+                    red_row['id'], blue_row['id'] = blue_row['id'], red_row['id']
+                else:
+                    order['rename_targets'][0]['id'] = 'missing-id'
+                path.write_text(json.dumps(order), encoding='utf8')
+                with self.subTest(script=script, selected=selected, defect=defect):
+                    self.assertIn('标识', self.cli('run', *args, script=script, expect=2)['error'])
+                    self.assertEqual((self.original.read_bytes(), blue.read_bytes(), draft.read_bytes()), original)
+                    self.assertFalse((self.photos / 'changed.png').exists())
+
+    def test_legacy_json_mapping_resolves_explicit_seller_sku_against_confirmed_sources(self):
+        report = self.base / 'products.tsv'
+        report.write_text('SKU\tASIN\nME42-Red-M\tB000000091\nME43-Red-M\tB000000092\n', encoding='utf8')
+        accepted = self.cli('report-preview', '--workspace', self.workspace, '--source', report)
+        self.cli('report-apply', '--workspace', self.workspace, '--preview-id', accepted['preview_id'])
+        draft = self.sessions.open_root(self.photos)
+        self.sessions.confirm_product(draft['session_id'], 'ME42')
+        name = self.original.name
+        order = {
+            'format': 'glassbox-image-order', 'kind': 'confirmed', 'folder_name': self.photos.name,
+            'files': [{'path': name, 'size': self.original.stat().st_size, 'sha256': sha256(self.original)}],
+            'groups': [{'id': 'red', 'label': 'Red', 'order': [name], 'excluded': [],
+                        'confirmed': True, 'confirmed_at': '2026-01-01T00:00:00Z'}],
+        }
+        manifest, mapping = self.base / 'order.json', self.base / 'mapping.json'
+        mapping.write_text(json.dumps({'Red': 'B000000095'}), encoding='utf8')
+        args = ('package', '--workspace', self.workspace, '--root', self.photos, '--order', manifest,
+                '--mapping', mapping)
+        for version, fields in ((1, {'unassigned': []}), (2, {'untouched': [], 'unmarked_policy': 'keep'})):
+            with self.subTest(version=version):
+                manifest.write_text(json.dumps({**order, 'format_version': version, **fields}), encoding='utf8')
+                result = self.cli(*args, '--sku', 'me42-red-m')
+                self.assertEqual(result['product'], 'ME42')
+                with ZipFile(Path(result['zip_output']) / result['packages'][0]['name']) as archive:
+                    self.assertEqual(archive.namelist(), ['B000000095.MAIN.png'])
+                    self.assertEqual(archive.read('B000000095.MAIN.png'), self.original.read_bytes())
+                failed = self.cli(*args, '--sku', 'me43-red-m', expect=2)
+                self.assertIn('入包图片已确认属于其他款号（ME42）', failed['error'])
+
     def test_output_package_rejects_overrides_before_publishing_the_reviewed_zip(self):
         report = self.base / 'two-colors.tsv'
         report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000091\nME42-Blue-S\tB000000092\n',

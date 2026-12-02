@@ -166,7 +166,17 @@ function inferColor(path){const stem=path.split("/").pop().replace(/\.[^.]+$/,""
 function applyFixed(){if(!state.checked.size){notice("请先勾选图片。",true);return}const changes=[];for(const path of state.checked){const f=state.files.get(path);if(!f.valid){notice(`图片无法标记：${path}`,true);return}const color=$("batch-color").value==="active"?state.active:(state.marks.get(path)?.color||inferColor(path));if(!color){notice(`无法确定颜色：${path}。请先点选标记，或选择“统一使用当前选中颜色”。`,true);return}changes.push([path,{color,position:position($("fixed-slot").value),method:"fixed"}])}const proposed=new Map(state.marks);for(const [p,m] of changes)proposed.set(p,m);const seen=new Set();for(const m of proposed.values()){const id=`${key(m.color)}:${m.position}`;if(seen.has(id)){notice(`同一颜色的同一位置只能有一张图：${m.color} ${slot(m.position)}。未修改。`,true);return}seen.add(id)}remember();for(const [p,m] of changes)state.marks.set(p,m);render();notice(`已将 ${changes.length} 张图片统一设为 ${$("fixed-slot").value}。`)}
 function targetName(path,color,n){const slash=path.lastIndexOf("/"),name=path.slice(slash+1),ext=name.slice(name.lastIndexOf("."));return path.slice(0,slash+1)+`${color}-${n}${ext}`}
 function validName(name){if(!name||name!==name.trim()||/[<>:"/\\|?*\x00-\x1f]/.test(name)||/[. ]$/.test(name)||/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i.test(name)||name.length>255)throw Error(`非法文件名：${name}`)}
-function validateRenames(rows){const sources=new Set(rows.map(r=>r.source)),targets=new Set();for(const row of rows){const name=row.target.split("/").pop();validName(name);const canonical=caseFold(row.target);if(targets.has(canonical))throw Error(`多个图片将同名：${row.target}`);targets.add(canonical);for(const p of state.files.keys())if(caseFold(p)===canonical&&!sources.has(p))throw Error(`目标名被未选中图片占用：${row.target}`)}}
+function validateRenames(rows){
+ const sources=new Set(rows.map(row=>row.source)),occupied=new Set(),targets=new Set();
+ for(const path of state.files.keys())if(!sources.has(path))occupied.add(caseFold(path));
+ for(const row of rows){
+  validName(row.target.split("/").pop());
+  const target=caseFold(row.target);
+  if(targets.has(target))throw Error(`多个图片将同名：${row.target}`);
+  if(occupied.has(target))throw Error(`目标名被未选中图片占用：${row.target}`);
+  targets.add(target);
+ }
+}
 function requireDistinctMarkedColors(){
   const labels=new Map();
   for(const {color} of state.marks.values()){
@@ -216,6 +226,23 @@ function restoreInventory(data, allowed){
   }else if(data.inventory_policy!=="photo-suffix")throw Error("未知的图片清单规则。");
   return photos;
 }
+function verifyInferredSlots(data,inferred){
+  if(!inferred.size)return;
+  const conflict=path=>{throw Error("第 2 版确认单缺少槽位，顺排结果与原标记不一致。请重新导出清单："+path);};
+  for(const rename of data.renames||[]){
+    const mark=inferred.get(rename.source);
+    if(!mark)continue;
+    if(data.operation!=="order-and-rename"&&!Object.hasOwn(rename,"color")&&!Object.hasOwn(rename,"slot"))continue;
+    if((Object.hasOwn(rename,"color")&&rename.color!==mark.color)||
+       (Object.hasOwn(rename,"slot")&&rename.slot!==slot(mark.position))||
+       rename.target!==targetName(rename.source,mark.color,mark.position))conflict(rename.source);
+  }
+  for(const item of data.ui?.marks||[]){
+    if(!Array.isArray(item)||item.length!==2||!inferred.has(item[0]))continue;
+    const [path,saved]=item,mark=inferred.get(path);
+    if(saved?.color!==mark.color||saved.position!==mark.position)conflict(path);
+  }
+}
 async function importFile(file){
   if(!file||state.busy)return;
   if(!state.files.size&&!state.legacyFiles.size){notice("先选择原图片文件夹，再导入清单。",true);return;}
@@ -234,7 +261,7 @@ async function importFile(file){
         throw Error(`图片缺失、重复或内容变化：${row?.path??"未知路径"}`);
       paths.add(row.path);
     }
-    const marks=new Map(),unmarkedLegacy=new Set();
+    const marks=new Map(),unmarkedLegacy=new Set(),inferred=new Map();
     const savedMarks=data.format_version===2&&Array.isArray(data.ui?.marks)?new Map(data.ui.marks):new Map();
     let needsSlotRepair=false;
     for(const group of data.groups||[]){
@@ -252,8 +279,12 @@ async function importFile(file){
         }
         continue;
       }
+      if(data.format_version===2&&Object.hasOwn(group,"slots")&&
+         (!group.slots||typeof group.slots!=="object"||Array.isArray(group.slots)))throw Error("槽位记录无效。");
       for(const [i,path] of group.order.entries()){
-        const s=group.slots?.[path]||slot(i+1);
+        const explicit=group.slots&&Object.hasOwn(group.slots,path);
+        const s=explicit?group.slots[path]:slot(i+1);
+        if(!explicit&&data.kind==="confirmed"&&data.format_version===2)inferred.set(path,{color:group.label,position:i+1});
         const entry=inventory.get(path);
         if(entry?.legacy&&entry.valid===null)await decode(entry);
         const saved=savedMarks.get(path);
@@ -266,6 +297,7 @@ async function importFile(file){
         marks.set(path,{color:group.label,position:position(s),method:"fixed"});
       }
     }
+    verifyInferredSlots(data,inferred);
     for(const path of unmarkedLegacy)if(marks.has(path))throw Error("草稿图片分组冲突："+path);
     for(const [path,saved] of savedMarks){
       const mark=marks.get(path);

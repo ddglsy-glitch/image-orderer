@@ -40,6 +40,36 @@ def includes(scope, color):
             and catalog_data.color_spelling(color) in {catalog_data.color_spelling(c) for c in scope['colors']})
 
 
+def untouched_ids(files, scope):
+    if scope['mode'] == 'all':
+        return []
+    colors = {catalog_data.color_spelling(c) for c in scope['colors']}
+    return [row['id'] for row in files if not row['color'] or catalog_data.color_spelling(row['color']) not in colors]
+
+
+def manifest_scope(data):
+    version = data.get('format_version')
+    declared = data.get('scope')
+    if version in {4, 6}:
+        require(isinstance(declared, dict) and 'colors' in declared, '清单缺少明确的处理范围，请重新导出')
+    scope = normalize(declared, nonempty=data.get('kind') == 'confirmed')
+    require(version in {4, 6} or scope['mode'] == 'all', '局部清单必须使用第4版格式，旧格式不能声明局部范围')
+    if version == 4:
+        require(scope['mode'] == 'colors', '第4版清单必须明确指定颜色范围')
+    if version in {4, 6}:
+        files, untouched = data.get('files'), data.get('untouched_files')
+        require(isinstance(files, list) and all(isinstance(row, dict) and isinstance(row.get('id'), str)
+                and row['id'] and 'color' in row and (row['color'] is None or isinstance(row['color'], str))
+                for row in files), '清单图片标识或颜色无效')
+        require(len({row['id'] for row in files}) == len(files), '清单图片标识重复')
+        require(isinstance(untouched, list) and all(isinstance(uid, str) for uid in untouched)
+                and len(set(untouched)) == len(untouched) and set(untouched) == set(untouched_ids(files, scope)),
+                '清单的范围外图片与处理范围不一致，请核对图片标识后重新导出')
+    elif version == 3 and 'untouched_files' in data:
+        require(data['untouched_files'] == [], '全量清单的范围外图片与处理范围不一致')
+    return scope
+
+
 def check_layout(before, rows, scope):
     original = {r['id']: r for r in before}
     for row in rows:

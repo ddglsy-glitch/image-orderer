@@ -7,10 +7,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+import venv
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import Workbook
 from PIL import Image
@@ -75,13 +78,39 @@ def installed_host(project):
     return candidates[0]
 
 
+def install_with_shadowed_python(project):
+    # Use real CPython launchers with local probe markers. Keep the machine's py.exe off PATH.
+    fixtures = project.parent / "Python lookup"
+    alias_env = fixtures / "Microsoft"
+    rejected_env = fixtures / "without Tk"
+    for folder in (alias_env, rejected_env):
+        venv.create(folder, with_pip=False)
+        (folder / "Lib/site-packages/probe.pth").write_text(
+            f"import pathlib, sys; pathlib.Path({str(folder)!r}, 'used' if '-m' in sys.orig_argv else 'probed').touch(); "
+            "sys.modules['tkinter'] = None\n",
+            encoding="utf-8",
+        )
+    alias = alias_env / "WindowsApps"
+    (alias_env / "Scripts").rename(alias)
+    rejected = rejected_env / "Scripts/python.exe"
+    powershell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0"
+    path = os.pathsep.join(map(str, (alias, rejected.parent, Path(sys.executable).parent, powershell)))
+    with patch.dict(os.environ, PATH=path):
+        run_entry(project, INSTALL, "-NonInteractive")
+        check(not (alias_env / "probed").exists(), "Setup launched the WindowsApps alias")
+        check((rejected_env / "probed").is_file() and not (rejected_env / "used").exists(),
+              "Setup should test the interpreter without Tk, then use the later working CPython")
+        explicit = run_entry(project, INSTALL, "-PythonPath", rejected, "-NonInteractive", expect=None)
+        check("Tcl/Tk" in explicit.stdout + explicit.stderr, "An explicit Python without Tk must fail")
+
+
 def install_twice(project):
     missing = run_entry(project, INSTALL, "-PythonPath", project / "missing Python.exe",
                         "-NonInteractive", expect=None)
     check("CPython" in missing.stdout + missing.stderr or "Python" in missing.stdout + missing.stderr,
           "Setup should explain the missing Python dependency")
     check(not (project / ".venv").exists(), "Missing prerequisite should not create a partial environment")
-    run_entry(project, INSTALL, "-NonInteractive")
+    install_with_shadowed_python(project)
     venv = project / ".venv"
     check((venv / "Scripts/python.exe").is_file(), "Setup did not create project-local Python")
     host = installed_host(project)

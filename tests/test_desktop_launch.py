@@ -244,6 +244,24 @@ class DesktopLaunchTests(unittest.TestCase):
                     spawn.assert_not_called()
                 self.assertEqual(self.runtime.read_bytes(), content)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows registration sharing')
+    def test_transient_registration_sharing_preserves_identity_checks(self):
+        _, info = self.existing_backend()
+        text = self.runtime.read_text(encoding='utf8')
+        denied = PermissionError(13, 'Permission denied')
+        # Built-in text open reports errno 13 without winerror during atomic replacement.
+        with (patch.object(Path, 'read_text', side_effect=[denied, text]),
+              patch('launch_support.subprocess.Popen') as spawn):
+            self.assertEqual(ensure_service(self.workspace, self.runtime_directory, VERSION), info)
+            spawn.assert_not_called()
+        updated = json.dumps({**info, 'token': 'f' * 64})
+        with (patch.object(Path, 'read_text', side_effect=[text, denied, updated]),
+              patch('launch_support.registered_process_exited', return_value=True),
+              patch('launch_support.service_request') as request):
+            with self.assertRaisesRegex(InputError, '登记已变化'):
+                read_runtime(self.runtime, self.workspace)
+            request.assert_not_called()
+
     def test_unreadable_registration_blocks_startup_and_exit(self):
         _, info = self.existing_backend()
         original_read = Path.read_text

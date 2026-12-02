@@ -16,6 +16,8 @@ import catalog_data
 import image_zip
 import scope_v32
 from archive_stage import file_fingerprint
+from path_identity import in_named_tree, inside_any, named_path
+from picture_move import hold_directory
 from image_validation import inspect_image
 from image_zip import InputError, color_key, load_json, require, sha256
 from rename_files import durable_json, valid_name
@@ -51,6 +53,10 @@ class DraftUnavailable(InputError):
 
 class CatalogUnavailable(InputError):
     pass
+
+
+def empty_catalog():
+    return {"version": None, "source": {}, "products": {}, "sku_lookup": {}, "all_colors": []}
 
 
 def read_snapshot(path, version, stamp):
@@ -106,11 +112,15 @@ def archive_directory(root):
     return root.parent / generated_component(root.name, suffix)
 
 
+def new_archive_root(root, job_id):
+    archive = archive_directory(root) / job_id
+    require(archive.resolve() == archive, '备用目录指向其他位置，请核对后重新预览')
+    return archive
+
+
 def require_output_outside_sources(output, root, allowed=()):
     root = Path(root)
-    output = Path(output).resolve()
-    require(not any(output.is_relative_to(Path(path).resolve())
-                    for path in (root, archive_directory(root), *allowed)),
+    require(not inside_any(output, (root, archive_directory(root), *allowed)),
             "输出目录必须位于原图和备用目录之外")
 
 
@@ -171,7 +181,7 @@ def infer_product(catalog, folder_name):
 
 
 def is_drop_import_root(root, workspace):
-    return Path(root).resolve().parent == workspace / 'drop-imports-v34'
+    return named_path(Path(root).resolve().parent) == named_path(workspace / 'drop-imports-v34')
 
 
 def infer_color_match(filename, colors):
@@ -200,8 +210,23 @@ def identity(path):
     return [stat.st_dev, stat.st_ino]
 
 
+def draft_root_id(state):
+    root = Path(state['root'])
+    require(root.is_dir() and root.resolve() == root, '原图目录已变化，请重新打开目录')
+    current = identity(root)
+    recorded = state.get('root_file_id')
+    require(recorded is None or recorded == current, '原图目录已被替换，请恢复原目录或重新打开目录')
+    return current
+
+
+def hold_draft_root(state, approved_id=None):
+    current = draft_root_id(state)
+    require(approved_id is None or approved_id == current, '预览后原图目录已被替换，请重新打开目录')
+    return hold_directory(Path(state['root']), current, '原图目录已变化，请重新打开目录')
+
+
 def path_key(path):
-    return os.path.normcase(str(Path(path).absolute())).casefold()
+    return os.path.normcase(str(named_path(Path(path).absolute()))).casefold()
 
 
 def index_photo_paths(rows, path_field='source_path'):
@@ -277,7 +302,7 @@ def restore_v1_membership(data, actual, assignments, inventory_only, save):
 def check_file(row, allowed):
     path = Path(row["source_path"])
     resolved = path.resolve()
-    require(any(resolved.is_relative_to(root) for root in allowed), f"图片超出已选择目录：{path}")
+    require(any(in_named_tree(resolved, root) for root in allowed), f"图片超出已选择目录：{path}")
     require(path.is_file() and identity(path) == row["file_id"] and path.stat().st_size == row["size"]
             and sha256(path) == row["sha256"], f"图片缺失或已改动：{path.name}")
     return path
@@ -398,8 +423,12 @@ class Sessions:
         if version is None:
             pointer = self.workspace / "catalog-current.json"
             if not pointer.exists():
-                return {"version": None, "source": {}, "products": {}, "sku_lookup": {}, "all_colors": []}
-            version = load_json(pointer)["version"]
+                return empty_catalog()
+            try:
+                version = load_json(pointer)["version"]
+                require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise CatalogUnavailable(f"无法读取当前商品报告索引：{exc}") from exc
         require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
         path = self.workspace / "catalogs" / version / "catalog.json"
         try:
@@ -437,11 +466,15 @@ class Sessions:
     def session_paths(self):
         return self.directory.glob("*/session.json")
 
+    def source_directory(self, root):
+        root = existing_directory(root, "原图目录不存在")
+        require(not inside_any(self.workspace, [root]), "请选择商品图片目录，不能选择包含工作流自身的目录")
+        return root
+
     def open_root(self, root, **options):
         from task_journal import require_recovered_sources
 
-        root = existing_directory(root, "原图目录不存在")
-        require(not self.workspace.is_relative_to(root), "请选择商品图片目录，不能选择包含工作流自身的目录")
+        root = self.source_directory(root)
         committing_drop = options.get('initial_rows') is not None and bool(options.get('receipt'))
         with self.lock, self.lock_root(root):
             require_recovered_sources(self.workspace, [root], allow_own_drops=committing_drop)
@@ -449,9 +482,9 @@ class Sessions:
 
     def _open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
                    product_override=None, catalog_version=None, product_inventory=None, product_proof=None,
-                   file_snapshot=None, finalize=None):
+                   file_snapshot=None, finalize=None, opening_catalog=None):
         root_file_id = identity(root)
-        catalog = self.catalog(catalog_version)
+        catalog = self.catalog(catalog_version) if opening_catalog is None else opening_catalog
         product = product_override
         if product is None:
             # The copied folder name can come from just the first of several source products.
@@ -459,7 +492,8 @@ class Sessions:
         colors = list(catalog["products"].get(product, {}).get("colors", {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + catalog["all_colors"]))
         files, counters = [], {}
-        candidates = recursive_files(root, image_zip.PHOTO_EXT) if paths is None else paths
+        candidates = recursive_files(root, image_zip.PHOTO_EXT) if paths is None else (
+            root / named_path(path).relative_to(named_path(root)) for path in paths)
         for path in sorted(candidates, key=lambda p: natural(p.relative_to(root).as_posix())):
             if path.suffix.lower() not in image_zip.PHOTO_EXT or paths is not None and not path.is_file():
                 continue
@@ -517,7 +551,7 @@ class Sessions:
         self.verify_recorded_files(state)
         root = Path(state["root"]).resolve()
         actual = index_photo_paths(recursive_files(root, image_zip.PHOTO_EXT), path_field=None)
-        expected = index_photo_paths(f for f in state["files"] if Path(f["source_path"]).resolve().is_relative_to(root))
+        expected = index_photo_paths(f for f in state["files"] if in_named_tree(Path(f["source_path"]).resolve(), root))
         require(actual.keys() == expected.keys(), "原目录图片清单变化，请重新读取目录或恢复对应草稿")
 
     @staticmethod
@@ -665,6 +699,8 @@ class Sessions:
                 for row in records:
                     f = actual.get(row["path"])
                     require(f and row["path"] not in seen and f["sha256"] == row.get("sha256") and f["size"] == row.get("size"), "旧清单图片缺失或内容变化")
+                    require("file_id" not in row or row["file_id"] == f["file_id"],
+                            f"旧清单中的图片身份已变化，请重新核对：{row['path']}")
                     seen.add(row["path"])
                 restored_ids = {row['id'] for row in actual.values()}
                 assignments = {uid: {'id': uid, 'color': row['color'],
@@ -672,6 +708,7 @@ class Sessions:
                                for uid, row in by_id.items()}
                 chosen = set()
                 sequence_marks = legacy_sequence_marks(data, save)
+                inferred = {}
                 for group in data.get("groups", []):
                     slots = group.get("slots", {})
                     require(isinstance(slots, dict), "旧清单槽位记录无效")
@@ -684,6 +721,8 @@ class Sessions:
                         else:
                             require(legacy_v1 or rank <= 100, f"旧清单缺少可核实的槽位：{path}")
                             n = rank
+                            if not legacy_v1:
+                                inferred[path] = (group["label"], n)
                         require(n not in occupied, f"旧清单中颜色 {group['label']} 的槽位重复")
                         occupied.add(n)
                         f = actual[path]
@@ -692,6 +731,7 @@ class Sessions:
                             overflow.append(f["id"])
                             n = None
                         assignments[f["id"]] = {"id": f["id"], "color": group["label"], "position": n}
+                image_zip.verify_v2_fallback(data, inferred)
                 if data["format_version"] == 1:
                     unassigned = restore_v1_membership(data, actual, assignments, inventory_only, save)
                     if unassigned:

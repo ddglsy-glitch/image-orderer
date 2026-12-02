@@ -1037,6 +1037,42 @@ with patch.object(rename_files, 'durable_json', interrupt):
         with ZipFile(result['zip_files'][0]) as package:
             self.assertEqual(sorted(package.namelist()), ['B012345671.MAIN.jpg', 'B012345672.MAIN.jpg'])
 
+    def test_selected_manifest_requires_consistent_scope_for_execution_and_restore(self):
+        sessions = Sessions(self.workspace)
+        drops = Drops(sessions)
+        chosen = drops.preview([str(self.red), str(self.blue)])
+        state = drops.apply(chosen['preview_id'])['session']
+        sid = state['session_id']
+        scope = {'mode': 'colors', 'colors': ['Red']}
+        order = sessions.export({**state, 'scope': scope}, confirmed=True)
+        self.assertEqual(order['format_version'], 6)
+        manifest = self.root.parent / 'selected-colors.json'
+        blue, = order['untouched_files']
+        before = sessions.file(sid).read_bytes(), self.source_inventory()
+        for changes in ({'scope':None}, {'scope':{'mode':'all','colors':[]}}, {'untouched_files':None}, {'untouched_files':[]},
+                        {'untouched_files':[blue,blue]}, {'untouched_files':['unknown member']},
+                        {'scope':{}}, {'scope':{'mode':'colors','colors':[]}}):
+            with self.subTest(changes=changes):
+                invalid = {**order, **changes}
+                if changes.get('scope', 1) is None:
+                    invalid.pop('scope')
+                if changes.get('untouched_files', 1) is None:
+                    invalid.pop('untouched_files')
+                manifest.write_text(json.dumps(invalid),encoding='utf8')
+                self.command('run', '--order', manifest, '--only-organize', expect=2)
+                with self.assertRaises(InputError):
+                    sessions.restore_order(sid, invalid, state['revision'])
+                self.assertEqual((sessions.file(sid).read_bytes(), self.source_inventory()), before)
+        manifest.write_text(json.dumps(order), encoding='utf8')
+        plan = self.command('preview', '--order', manifest, '--only-organize')
+        self.assertEqual(plan['handled_colors'], ['Red'])
+        self.assertEqual(plan['untouched_ids'], [blue])
+        restored = sessions.restore_order(sid, order, state['revision'])
+        self.assertEqual(restored['scope'], scope)
+        all_files = sessions.export({**restored, 'scope': {'mode': 'all', 'colors': []}}, confirmed=True)
+        self.assertEqual(all_files['untouched_files'], [])
+        self.assertEqual(sessions.restore_order(sid, all_files, restored['revision'])['scope']['mode'], 'all')
+
     def test_same_existing_selected_manifest_can_organize_with_stale_sku(self):
         sessions = Sessions(self.workspace)
         pipeline = Pipeline(sessions)

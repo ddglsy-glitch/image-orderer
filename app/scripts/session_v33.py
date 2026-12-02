@@ -11,7 +11,8 @@ import scope_v32
 import task_journal
 from image_zip import InputError, PHOTO_EXT, color_key, load_json, require
 from image_validation import LEGACY_ERROR, inspect_image
-from session_v3 import (CatalogUnavailable, DraftUnavailable, check_file, existing_directory, infer_product, is_drop_import_root, now, path_key, photo_inventory,
+from path_identity import in_named_tree, named_path, same_named_location
+from session_v3 import (CatalogUnavailable, DraftUnavailable, check_file, empty_catalog, infer_product, is_drop_import_root, now, path_key, photo_inventory,
                         read_draft_record)
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions
@@ -79,7 +80,7 @@ def _proof_covers(state, proof, allowed):
             if key in expected:
                 return False
             expected.add(key)
-            if path.resolve().is_relative_to(root):
+            if in_named_tree(path.resolve(), root):
                 inside.add(key)
         if not current.keys() <= expected:
             return False
@@ -333,9 +334,8 @@ class Sessions(BaseSessions):
         return None
 
     def _root_drafts(self, root, *, include_selections=False, ignore_unavailable=False):
-        key = path_key(root)
         for state in self.product_evidence_records(ignore_unavailable=ignore_unavailable):
-            if path_key(state['root']) == key and (include_selections or state.get('input_mode') != 'selected-files'):
+            if same_named_location(state['root'], root) and (include_selections or state.get('input_mode') != 'selected-files'):
                 yield state
 
     def _manual_root_drafts(self, root):
@@ -377,7 +377,7 @@ class Sessions(BaseSessions):
         if automatic_state is not None:
             return None if self.same_product(automatic_state, product, version) else ([], [], None)
         root = Path(root).resolve()
-        files = [row for row in latest['files'] if Path(row['source_path']).resolve().is_relative_to(root)]
+        files = [row for row in latest['files'] if in_named_tree(Path(row['source_path']).resolve(), root)]
         return [product], _evidence_rows(files), version
 
     def _resolved_merge_origin(self, root):
@@ -427,7 +427,7 @@ class Sessions(BaseSessions):
             relative = row.get('origin_relative')
             discovered = (target / relative if relative else Path(row['source_path'])).resolve()
             image = _fingerprint(row)
-            if discovered.is_relative_to(target):
+            if discovered.is_relative_to(target) and (nested_ids is None or row['id'] in nested_ids):
                 links_by_source.setdefault(target_key, []).append((image, image, 'selected', ''))
             for parent in discovered.parents:
                 if parent == target or not parent.is_relative_to(target):
@@ -448,7 +448,8 @@ class Sessions(BaseSessions):
                             fingerprint = _fingerprint(row)
                             if fingerprint in selected and not selected[fingerprint]:
                                 selected[fingerprint] = row['drop_origin']
-                    if candidate and candidate['kind'] == 'manual' and not candidate['full_root']:
+                    if (candidate and candidate['kind'] == 'manual'
+                            and (not candidate['full_root'] or proof and proof['kind'] == 'manual')):
                         source_proofs.append((key, candidate, self.product_evidence(draft, candidate['product'])))
                 if (not proof or proof['kind'] != 'manual') and candidate and candidate['kind'] == 'manual' and candidate['full_root']:
                     if (not destination_proof or candidate['confirmed_at'] > destination_proof['confirmed_at']):
@@ -498,7 +499,8 @@ class Sessions(BaseSessions):
                     continue
                 previous = claims.get(image)
                 if previous is None or candidate['confirmed_at'] > previous[0]['confirmed_at']:
-                    claims[image] = candidate, kind, evidence
+                    source_kind = 'whole' if kind == 'selected' and candidate['full_root'] else kind
+                    claims[image] = candidate, source_kind, evidence
         conflicts = set()
         kinds = set()
         for image, (candidate, kind, evidence) in claims.items():
@@ -513,6 +515,8 @@ class Sessions(BaseSessions):
             products = '、'.join(sorted(conflicts, key=str.casefold))
             if 'nested' in kinds:
                 source = '子目录中有图片已确认属于'
+            elif 'whole' in kinds:
+                source = '同目录整夹草稿中有图片已确认属于'
             elif 'selected' in kinds:
                 source = '同目录选图中有图片已确认属于'
             elif 'merge' in kinds:
@@ -562,13 +566,13 @@ class Sessions(BaseSessions):
         """Find the closest catalog-backed subdirectory for each exact source photo."""
         if not locations:
             return {}
-        root = Path(root).resolve()
+        root = named_path(Path(root).resolve())
 
         # A verified spelling from an already opened, genuine source folder can
         # survive switching the parent to a report that no longer lists it.
         preserved = {}
         for draft in sorted(drafts, key=lambda record: record.get('created_at', ''), reverse=True):
-            child = Path(draft['root']).resolve()
+            child = named_path(Path(draft['root']).resolve())
             if (child == root or not child.is_relative_to(root) or not draft['product']
                     or draft.get('input_mode') == 'selected-files' or draft.get('product_proof')):
                 continue
@@ -588,6 +592,7 @@ class Sessions(BaseSessions):
         found = {}
         folder_products = {}
         for key, path in locations.items():
+            path = named_path(path)
             if not path.is_relative_to(root):
                 continue
             for parent in path.parents:
@@ -607,13 +612,17 @@ class Sessions(BaseSessions):
     def _source_identity(path, row):
         return path_key(path), _fingerprint(row)
 
-    def _recorded_source_links(self, registered):
+    def _recorded_source_links(self, registered, allowed_by_draft):
         archived, copied = set(), set()
         for draft, row in registered:
             current = Path(row['source_path'])
             if not current.is_absolute() or current.resolve() != current:
                 continue
-            root, *archives = self.allowed(draft)
+            key = id(draft)
+            if key not in allowed_by_draft:
+                root, *archives = self.allowed(draft)
+                allowed_by_draft[key] = root, archives
+            root, archives = allowed_by_draft[key]
             fingerprint = _fingerprint(row)
             if not current.is_relative_to(root):
                 relative = Path(row.get('origin_relative') or '')
@@ -669,7 +678,7 @@ class Sessions(BaseSessions):
             require(len(found) <= 1, '合并图片来源记录不一致，请重新确认款号')
             return found
 
-        edges, origins = {}, {}
+        edges, origins, allowed_by_draft = {}, {}, {}
         for source in sources:
             pending = [(source, '')]
             earliest = {source: ''}
@@ -680,7 +689,7 @@ class Sessions(BaseSessions):
                     continue
                 if current not in edges:
                     registered = records.get(current, ())
-                    moves_and_drops = {(*origin, '', None) for origin in self._recorded_source_links(registered)}
+                    moves_and_drops = {(*origin, '', None) for origin in self._recorded_source_links(registered, allowed_by_draft)}
                     edges[current] = moves_and_drops | merged_originals(current, registered)
                 for path, fingerprint, merged_at, context in edges[current]:
                     # The closest merge to the original already accounted for earlier evidence.
@@ -713,10 +722,10 @@ class Sessions(BaseSessions):
             evidence = self.product_evidence(draft, proof['product'])
             for row in proof['files']:
                 matches = by_fingerprint.get(_fingerprint(row))
-                if not matches or not Path(row['source_path']).resolve().is_relative_to(root):
+                if not matches or not in_named_tree(Path(row['source_path']).resolve(), root):
                     continue
                 for key, source, after in matches:
-                    if not source.is_relative_to(root):
+                    if not in_named_tree(source, root):
                         continue
                     if proof['confirmed_at'] <= after and not include_pre_merge and not (
                             include_catalog_version and self._distinct_source_spelling(*evidence)):
@@ -882,7 +891,7 @@ class Sessions(BaseSessions):
             for draft in candidates:
                 matched = {path_key(row['source_path']) for row in draft['files']
                            if pending.get(path_key(row['source_path'])) == _fingerprint(row)
-                           and Path(row['source_path']).is_relative_to(root)}
+                           and in_named_tree(row['source_path'], root)}
                 if not matched or self.has_unfinished_batch(draft['session_id']):
                     continue
                 try:
@@ -993,6 +1002,13 @@ class Sessions(BaseSessions):
             return {'kind': 'inherited', 'files': [], 'full_root': True, 'drop_product_conflicts': conflicts}
         return None
 
+    def preparation_catalog(self, version=None):
+        """File preparation may continue with verified file evidence when a report is unreadable."""
+        try:
+            return self.catalog(version), None
+        except CatalogUnavailable as exc:
+            return empty_catalog(), str(exc)
+
     def _opening_product(self, root, merge_products, merge_catalog_version, merge_output_files, catalog_version,
                          merge_exact_catalog_version=None):
         files = [] if merge_output_files is None else _evidence_rows(merge_output_files)
@@ -1001,8 +1017,12 @@ class Sessions(BaseSessions):
         if origin is not None:
             merge_products, files, source_version = origin
         if merge_products is not None:
-            catalog = self.catalog(merge_catalog_version)
-            return dict(product_override=self._resolve_inherited_product(catalog, merge_products, source_version),
+            catalog, error = self.preparation_catalog(merge_catalog_version)
+            if error and merge_catalog_version:
+                # Preserve the frozen report reference even if recovery happens during an outage.
+                catalog = {**catalog, 'version': merge_catalog_version}
+            product = self._resolve_inherited_product(catalog, merge_products, source_version) if not error else ''
+            return dict(product_override=product, opening_catalog=catalog,
                         catalog_version=catalog['version'], product_inventory=photo_inventory(files),
                         product_proof={'kind': 'merge', 'files': files, 'full_root': True,
                                        'confirmed_product': merge_products[0] if len(merge_products) == 1 else '',
@@ -1012,7 +1032,7 @@ class Sessions(BaseSessions):
             product = self._confirmed_whole_product(manual)
             root_path = Path(root).resolve()
             files = _evidence_rows(row for row in manual['files']
-                                   if Path(row['source_path']).resolve().is_relative_to(root_path))
+                                   if in_named_tree(Path(row['source_path']).resolve(), root_path))
             catalog = self.catalog(catalog_version)
             product, source_version = self.product_evidence(manual, product)
             return dict(product_override=self._resolve_inherited_product(catalog, [product], source_version) if product else '',
@@ -1172,7 +1192,7 @@ class Sessions(BaseSessions):
 
     def open_root(self, root, *, merge_products=None, merge_catalog_version=None, merge_output_files=None,
                   merge_colors=None, merge_exact_catalog_version=None, **selection):
-        root = existing_directory(root, "原图目录不存在")
+        root = self.source_directory(root)
         with self.lock, self.lock_root(root):
             warning = None
             try:

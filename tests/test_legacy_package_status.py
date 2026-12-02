@@ -78,6 +78,26 @@ class LegacyPackageStatusTests(unittest.TestCase):
         durable_json(mapping, {'Red': ['SYNTH00001']})
         return photo, order_path, mapping
 
+    def test_preflight_rejects_a_byte_identical_replacement_of_a_bound_photo(self):
+        for version in (1, 2):
+            photo, manifest, mapping = self.inputs(version)
+            flags = ('--root', photo.parent, '--order', manifest, '--mapping', mapping)
+            order = load_json(manifest)
+            info = photo.stat()
+            order['files'][0]['file_id'] = [info.st_dev, info.st_ino]
+            durable_json(manifest, order)
+            self.run_command('image_zip.py', 'check', *flags, '--workspace', self.workspace)
+            held = photo.rename(self.base / f'held-{version}.png')
+            photo.write_bytes(held.read_bytes())
+            self.assertNotEqual(held.stat().st_ino, photo.stat().st_ino)
+            for program, command in (('image_zip.py', 'check'), ('workflow_v34.py', 'package')):
+                refused = self.run_command(program, command, *flags, '--workspace', self.workspace, expect=2)
+                self.assertIn('身份已变化', refused['error'])
+            self.assertFalse(list((self.workspace / 'tasks').glob('*/task.json')))
+            order['files'][0].pop('file_id')
+            durable_json(manifest, order)
+            self.run_command('image_zip.py', 'check', *flags, '--workspace', self.workspace)
+
     def test_legacy_package_records_the_selected_temporary_workbook_sheet(self):
         from image_zip import recover_legacy_package
 
@@ -211,6 +231,58 @@ class LegacyPackageStatusTests(unittest.TestCase):
         return self.run_command('workflow_v34.py', 'report-apply', '--workspace', self.workspace,
                                 '--preview-id', preview['preview_id'])['version']
 
+    def test_rename_handoff_keeps_only_journal_identities_after_rename_and_undo(self):
+        photo, path, mapping = self.inputs(2)
+        retained = photo.parent / 'unselected.png'
+        retained.write_bytes(photo.read_bytes())
+        order = load_json(path)
+        order['files'].append({'path': retained.name, 'sha256': sha256(retained), 'size': retained.stat().st_size})
+        order['groups'][0]['slots'] = {photo.name: 'PT08'}
+        order.update(untouched=[retained.name], operation='order-and-rename',
+                     renames=[{'source': photo.name, 'target': 'Red-9.png', 'color': 'Red', 'slot': 'PT08'}])
+        durable_json(path, order)
+        stat = photo.stat()
+        saved_id = [stat.st_dev, stat.st_ino]
+        task = self.run_command('workflow_v34.py', 'rename', '--workspace', self.workspace, '--root', photo.parent, '--order', path)
+        handoff = Path(task['order'])
+        journal = Path(task['rename_record'])
+        def check_handoff(manifest):
+            rows = load_json(manifest)['files']
+            self.assertEqual(rows[0]['file_id'], saved_id)
+            self.assertNotIn('file_id', rows[1])
+        check_handoff(handoff)
+        # A real pre-upgrade handoff can be updated from this same verified journal.
+        older = load_json(handoff)
+        older['files'][0].pop('file_id')
+        durable_json(handoff, older)
+        self.run_command('workflow_v34.py', 'status', '--workspace', self.workspace)
+        check_handoff(handoff)
+        renamed = photo.with_name('Red-9.png')
+        held = renamed.rename(self.base / 'held.png')
+        renamed.write_bytes(held.read_bytes())
+        options = ('--workspace', self.workspace, '--root', photo.parent, '--order', handoff, '--mapping', mapping)
+        self.assertIn('身份已变化', self.run_command('workflow_v34.py', 'package', *options, expect=2)['error'])
+        from session_v34 import Sessions
+        sessions = Sessions(self.workspace)
+        draft = sessions.open_root(photo.parent)
+        with self.assertRaisesRegex(ValueError, '身份已变化'):
+            sessions.restore_order(draft['session_id'], load_json(handoff), draft['revision'])
+        renamed.rename(self.base / 'other.png')
+        held.rename(renamed)
+        packed = self.run_command('workflow_v34.py', 'package', *options)
+        with ZipFile(Path(packed['zip_output']) / packed['packages'][0]['name']) as archive:
+            self.assertEqual(archive.read('SYNTH00001.PT08.png'), renamed.read_bytes())
+        undo = ('undo', '--workspace', self.workspace, '--record', journal)
+        self.run_command('workflow_v34.py', *undo)
+        restored = journal.with_name('order-restored.json')
+        check_handoff(restored)
+        old = load_json(restored)
+        old['files'][0].pop('file_id')
+        durable_json(restored, old)
+        self.run_command('workflow_v34.py', *undo)
+        check_handoff(restored)
+        self.assertEqual(photo.stat().st_ino, saved_id[1])
+
     def test_standalone_package_uses_the_default_workspace_product_confirmation(self):
         from drops_v34 import Drops
         from session_v34 import Sessions
@@ -235,6 +307,40 @@ class LegacyPackageStatusTests(unittest.TestCase):
             self.assertIn('入包图片已确认属于其他款号（ME43）', failure['error'])
         self.assertEqual(list(output.rglob('*.zip')), [previous])
         self.assertEqual(previous.read_bytes(), receipt)
+
+    def test_missing_v2_slots_can_only_fall_back_to_a_consistent_sequence(self):
+        from session_v34 import Sessions
+
+        photo, manifest, mapping = self.inputs(2)
+        order = load_json(manifest)
+        order.update(operation='order-and-rename', renames=[{
+            'source': photo.name, 'target': 'Red-9.png', 'color': 'Red', 'slot': 'PT08'}])
+        source = ('--workspace', self.workspace, '--root', photo.parent, '--order', manifest, '--mapping', mapping)
+        explicit = self.base / 'slots.json'
+        durable_json(explicit, {'Red': {photo.name: 'PT08'}})
+        self.activate_product_report()
+        sessions = Sessions(self.workspace)
+        state = sessions.open_root(photo.parent)
+        for evidence in ('rename-slot', 'target', 'ui'):
+            with self.subTest(evidence=evidence):
+                if evidence == 'target':
+                    order['renames'][0].pop('slot')
+                elif evidence == 'ui':
+                    order.update(operation='pack-only', renames=[], ui={'marks': [
+                        [photo.name, {'color': 'Red', 'position': 9, 'method': 'fixed'}]]})
+                durable_json(manifest, order)
+                refused = self.run_command('workflow_v34.py', 'package', *source, expect=2)
+                self.assertIn('--slots', refused['error'])
+                with self.assertRaisesRegex(ValueError, '顺排'):
+                    sessions.restore_order(state['session_id'], order, state['revision'])
+                packed = self.run_command('workflow_v34.py', 'package', *source, '--slots', explicit)
+                with ZipFile(Path(packed['zip_output']) / packed['packages'][0]['name']) as archive:
+                    self.assertEqual(archive.namelist(), ['SYNTH00001.PT08.png'])
+        order['ui']['marks'][0][1]['position'] = 1
+        durable_json(manifest, order)
+        packed = self.run_command('workflow_v34.py', 'package', *source)
+        with ZipFile(Path(packed['zip_output']) / packed['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
 
     def test_compound_color_after_underscore_cannot_disappear_from_slot_output(self):
         report = self.base / 'products.tsv'
@@ -264,6 +370,32 @@ class LegacyPackageStatusTests(unittest.TestCase):
         task = cli('slot-run', *args)
         with ZipFile(task['zip_files'][0]) as archive:
             self.assertEqual(set(archive.namelist()), {'SYNTH00001.MAIN.png', 'SYNTH00002.MAIN.png'})
+
+    def test_offline_normal_rename_decodes_selected_photos_and_preserves_advanced_rename(self):
+        photo, manifest, _ = self.inputs(2)
+        other = photo.parent / 'other.png'
+        other.write_bytes(b'not an image')
+        order = load_json(manifest)
+        order['operation'] = 'order-and-rename'
+        order['files'].append({'path': other.name, 'size': other.stat().st_size, 'sha256': sha256(other)})
+        group = order['groups'][0]
+        for chosen, extra in ((other, photo), (photo, other)):
+            group.update(order=[chosen.name], slots={chosen.name: 'PT08'})
+            order.update(untouched=[extra.name], renames=[{'source': chosen.name, 'target': 'Red-9.png'}])
+            durable_json(manifest, order)
+            for command in ('check', 'rename'):
+                result = self.run_command('workflow_v34.py', command, '--root', photo.parent, '--order', manifest,
+                                          '--workspace', self.workspace, expect=2 if chosen == other else 0)
+                if chosen == other:
+                    self.assertIn(other.name, result['error'])
+                    self.assertFalse((photo.parent / 'Red-9.png').exists())
+        self.assertTrue((photo.parent / 'Red-9.png').is_file())
+        self.assertEqual(other.read_bytes(), b'not an image')
+        self.run_command('workflow_v34.py', 'undo', '--record', result['rename_record'], '--workspace', self.workspace)
+        order.update(operation='rename-only', renames=[{'source': other.name, 'target': 'renamed.png'}])
+        durable_json(manifest, order)
+        self.run_command('workflow_v34.py', 'rename', '--root', photo.parent, '--order', manifest, '--workspace', self.workspace)
+        self.assertEqual((photo.parent / 'renamed.png').read_bytes(), b'not an image')
 
     def test_legacy_package_checks_only_published_photos_against_saved_product_evidence(self):
         from drops_v34 import Drops
@@ -526,6 +658,65 @@ raise SystemExit(main(sys.argv[3:]))
         self.assertEqual((report_path.parent / 'unrelated.partial').read_bytes(), b'outside this task')
         self.assertEqual(list(report_path.parent.glob('*.zip')), [])
         self.assertTrue(photo.is_file())
+
+    def test_failed_multi_zip_retains_only_changed_or_replaced_completed_archives(self):
+        import image_zip
+
+        photo, order_path, mapping_path = self.inputs(version=2)
+        second = photo.parent / 'Red-2.png'
+        Image.new('RGB', (6, 7), 'blue').save(second)
+        order = load_json(order_path)
+        order['files'].append({'path': second.name, 'size': second.stat().st_size, 'sha256': sha256(second)})
+        order['groups'][0]['order'].append(second.name)
+        mapping = load_json(mapping_path)
+        for change in ('unchanged', 'edited', 'replaced', 'after-build'):
+            with self.subTest(change=change):
+                destination = self.base / ('packages-' + change)
+                observed = {}
+                original_open = image_zip.open_source
+                original_write = image_zip.write_archives
+                def alter_completed_part():
+                    first, = destination.glob('*/images-001.zip')
+                    if change in {'edited', 'after-build'}:
+                        identity = first.stat().st_ino
+                        with first.open('r+b') as stream:
+                            stream.write(b'XX')  # Same file identity and size as the verified ZIP.
+                        self.assertEqual(first.stat().st_ino, identity)
+                    elif change == 'replaced':
+                        held = first.rename(self.base / 'parked.zip')
+                        first.write_bytes(held.read_bytes())  # Same bytes, different file identity.
+                        self.assertNotEqual(first.stat().st_ino, held.stat().st_ino)
+                    observed.update(path=first, identity=first.stat().st_ino, content=first.read_bytes())
+
+                def fail_second(path, row):
+                    if change != 'after-build' and row.get('slot') == 'PT01':
+                        alter_completed_part()
+                        raise OSError('second archive failed')
+                    return original_open(path, row)
+
+                def fail_after_return(*args, **kwargs):
+                    result = original_write(*args, **kwargs)
+                    if change == 'after-build':
+                        alter_completed_part()
+                        raise OSError('final publication failed')
+                    return result
+
+                with patch.object(image_zip, 'open_source', side_effect=fail_second), patch.object(
+                        image_zip, 'write_archives', side_effect=fail_after_return):
+                    with self.assertRaises((image_zip.InputError, OSError)) as caught:
+                        image_zip.build(photo.parent, order, mapping, destination, max_files=1)
+                first = observed['path']
+                report = load_json(first.parent / 'report.json')
+                self.assertEqual(report['status'], 'failed')
+                self.assertFalse(list(first.parent.glob('*.partial')))
+                self.assertFalse((first.parent / 'images-002.zip').exists())
+                if change == 'unchanged':
+                    self.assertIn('second archive failed', str(caught.exception))
+                    self.assertFalse(first.exists())
+                else:
+                    self.assertIn(str(first), str(caught.exception))
+                    self.assertIn(str(first), report['error'])
+                    self.assertEqual((first.stat().st_ino, first.read_bytes()), (observed['identity'], observed['content']))
 
     def test_legacy_zip_exclusive_creation_preserves_a_late_occupant(self):
         photo, _, _ = self.inputs(version=2)

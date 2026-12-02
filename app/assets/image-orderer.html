@@ -111,7 +111,24 @@ function toggle(path){const f=state.files.get(path),g=state.groups.find(g=>g.id=
 function exclude(path){const f=state.files.get(path),g=state.groups.find(g=>g.id===f.group);if(!g){notice("请先为这张图指定颜色分组。",true);return}remember();invalidate(g);g.order=g.order.filter(p=>p!==path);const i=g.excluded.indexOf(path);if(i>=0)g.excluded.splice(i,1);else g.excluded.push(path);render()}
 function zoom(path){const f=state.files.get(path);if(!f.valid){notice("图片无法预览。",true);return}$("zoom-name").textContent=f.path;$("zoom-image").src=getUrl(f);$("zoom-dialog").showModal()}
 function openAssign(path){state.assignPath=path;const f=state.files.get(path);$("assign-name").textContent=path;$("assign-label").value=state.groups.find(g=>g.id===f.group)?.label||"";$("known-colors").innerHTML=state.groups.map(g=>`<option value="${esc(g.label)}"></option>`).join("");$("assign-dialog").showModal();$("assign-label").focus()}
-function assign(){const label=$("assign-label").value.trim();if(!key(label)){notice("请输入有效颜色名称。",true);return}const f=state.files.get(state.assignPath),old=state.groups.find(g=>g.id===f.group);let target=state.groups.find(g=>spelling(g.label)===spelling(label));if(old&&old===target){$("assign-dialog").close();return}remember();if(old){old.order=old.order.filter(p=>p!==f.path);old.excluded=old.excluded.filter(p=>p!==f.path);invalidate(old)}if(!target)target=createGroup(label);f.group=target.id;invalidate(target);state.groups=state.groups.filter(g=>members(g).length);state.active=target.id;state.view="number";$("assign-dialog").close();render()}
+function assign(){
+ const label=$("assign-label").value.trim();
+ if(!key(label)){notice("请输入有效颜色名称。",true);return;}
+ const file=state.files.get(state.assignPath),old=state.groups.find(g=>g.id===file.group);
+ const color=spelling(label);
+ if(old&&spelling(old.label)===color){$("assign-dialog").close();return;}
+ const matches=state.groups.filter(g=>spelling(g.label)===color);
+ const parent=file.path.slice(0,Math.max(0,file.path.lastIndexOf("/")));
+ const candidates=matches.length>1?matches.filter(g=>g.parent===parent):matches;
+ if(matches.length>1&&candidates.length!==1){
+  notice("多个子目录都有这个颜色，无法确定目标分组。请输入其他颜色名称。",true);return;
+ }
+ remember();
+ if(old){old.order=old.order.filter(p=>p!==file.path);old.excluded=old.excluded.filter(p=>p!==file.path);invalidate(old);}
+ const target=candidates[0]||createGroup(label);
+ file.group=target.id;invalidate(target);state.groups=state.groups.filter(g=>members(g).length);
+ state.active=target.id;state.view="number";$("assign-dialog").close();render();
+}
 function numberMap(g){const map=new Map(),duplicates=[];for(const f of members(g)){if(!Number.isSafeInteger(f.source_number)||f.source_number<1)return {error:"存在无法识别原编号的图片"};if(map.has(f.source_number))duplicates.push(f.source_number);map.set(f.source_number,f.path)}return duplicates.length?{error:`原编号重复：${duplicates.join("、")}`}:{map}}
 function template(){const g=active();$("template-result").hidden=true;$("template-targets").innerHTML=state.groups.filter(x=>x.id!==g.id).map(x=>`<label class="target-row"><input type="checkbox" value="${esc(x.id)}">${esc(x.label)} <small>（${members(x).length} 张${x.confirmed?"，已确认":""}）</small></label>`).join("")||"没有其他颜色可套用。";$("template-dialog").showModal()}
 function applyTemplate(){const source=active(),s=numberMap(source),chosen=[...$("template-targets").querySelectorAll("input:checked")].map(x=>state.groups.find(g=>g.id===x.value));if(!chosen.length){notice("请先勾选目标颜色。",true);return}if(s.error){$("template-result").textContent=`${source.label}：${s.error}，未套用。`;$("template-result").hidden=false;return}const result=[],eligible=[];for(const target of chosen){const t=numberMap(target);if(t.error){result.push(`${target.label}：${t.error}，未修改。`);continue}const missing=[...s.map.keys()].filter(n=>!t.map.has(n)),extra=[...t.map.keys()].filter(n=>!s.map.has(n));if(missing.length||extra.length){result.push(`${target.label}：缺少编号 ${missing.join("、")||"无"}；多出编号 ${extra.join("、")||"无"}。未修改。`);continue}eligible.push({target,map:t.map})}if(eligible.length){remember();for(const {target,map} of eligible){target.order=source.order.map(p=>map.get(state.files.get(p).source_number));target.excluded=source.excluded.map(p=>map.get(state.files.get(p).source_number));invalidate(target);result.push(`${target.label}：已套用顺序和排除项，请单独检查并确认。`)}}$("template-result").textContent=result.join("\n");$("template-result").hidden=false;render()}

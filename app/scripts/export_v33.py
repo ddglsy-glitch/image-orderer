@@ -20,6 +20,7 @@ import task_journal
 import scope_v32 as scopes
 from image_zip import color_key, load_json, require, sha256
 from image_validation import require_image
+from output_mapping import hold_output_directory, output_directory_id
 from picture_move import remove_empty_directory_verified, remove_file_verified
 from rename_files import durable_json, valid_name
 from session_v3 import check_file, identity, now, path_key, position, require_output_outside_sources, slot
@@ -123,6 +124,7 @@ class SlotExport:
                 archive_stage.split_entries(entries)
             output = Path(str(output_root or self.sessions.settings()['output_root'] or '')).resolve()
             require((output_root or self.sessions.settings()['output_root']) and output.is_dir(), '请先选择已有输出目录')
+            output_id = identity(output)
             require_output_outside_sources(output, state['root'], allowed)
             valid_name(state['product'])
             job_id = 'v3-' + uuid.uuid4().hex[:24]
@@ -137,7 +139,7 @@ class SlotExport:
                     'output_mode': 'images' if action == 'images' else 'zip', 'action': action, 'missing': missing,
                     'source_files': copy.deepcopy(rows), 'entries': entries, 'allowed_roots': [str(p) for p in allowed],
                     'mapping': mapping, 'catalog_file': str(catalog_file), 'mapping_sha256': mapping_sha256,
-                    'output_root': str(output), 'delivery_root': str(delivery), 'created_at': now(),
+                    'output_root': str(output), 'output_root_id': output_id, 'delivery_root': str(delivery), 'created_at': now(),
                     'output_count': len(entries), 'asin_count': len({e['asin'] for e in entries}),
                     'partial_receipt_format': PARTIAL_RECEIPT_FORMAT,
                     'completion_receipt_format': COMPLETION_RECEIPT_FORMAT,
@@ -179,6 +181,7 @@ class SlotExport:
             self.pipeline.validate_previous_mapping(plan, state)
         else:
             self.pipeline.require_current_output_preview(plan)
+        output_directory_id(plan, allow_legacy=retry)
         return state
 
     def manifest(self, plan, confirmed=True):
@@ -213,6 +216,8 @@ class SlotExport:
                             mapping_path=original['catalog_file'], expected_mapping_sha256=original['mapping_sha256'],
                             mapping_sheet=original.get('mapping_sheet'))
         require(plan['signature'] == data['selection_signature'], '确认清单与当前所选图片不一致，请重新预览')
+        if output_root is None and 'output_root_id' in original:
+            require(original['output_root_id'] == plan['output_root_id'], '输出目录已变化，请重新预览')
         if older_preview:
             expected = {(row['id'], row['target']) for row in original['entries']}
             actual = {(row['id'], row['target']) for row in plan['entries']}
@@ -263,8 +268,11 @@ class SlotExport:
                 'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
                 'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid(),
                 'slot_worker_claim': True, 'started_at': now()}
+        if 'output_root_id' in plan:
+            task['output_root_id'] = plan['output_root_id']
         job.mkdir(exist_ok=True)
         with ExitStack() as lease:
+            lease.enter_context(hold_output_directory(plan, allow_legacy=retry))
             if not lease.enter_context(task_journal.worker_claim(journal, SLOT_WORKER)):
                 require(not retry and journal.is_file(), '本批正在输出，请稍后查看')
                 return self.pipeline.task(plan['job_id'])

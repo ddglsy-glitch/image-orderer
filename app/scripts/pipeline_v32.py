@@ -15,8 +15,8 @@ import image_zip
 import task_journal
 from image_validation import require_image
 from image_zip import load_json, require, sha256
-from picture_move import remove_file_verified
-from output_mapping import (OUTPUT_PREVIEW_REVISION, current_output_preview, require_current_output_preview,
+from picture_move import hold_directory, remove_file_verified
+from output_mapping import (OUTPUT_PREVIEW_REVISION, current_output_preview, output_directory_id, require_current_output_preview,
                             validate_previous_mapping, validate_reviewed_mapping)
 from pipeline_v3 import Pipeline as LegacyPipeline, legacy_worker_active, transition, undo_work_running
 from pipeline_v31 import (Pipeline as OldPipeline, apply_naming_undo, committed_output_signature, discover_naming_undo,
@@ -24,7 +24,7 @@ from pipeline_v31 import (Pipeline as OldPipeline, apply_naming_undo, committed_
 from plan_v32 import batch_members, prepare as prepare_scoped, package_order
 import scope_v32 as scopes
 from rename_files import durable_json, valid_name
-from session_v3 import path_key, now, require_output_outside_sources
+from session_v3 import hold_draft_root, identity, path_key, now, require_output_outside_sources
 from scope_v32 import signature as content_signature
 
 
@@ -745,10 +745,20 @@ class Pipeline(LegacyPipeline):
     def _validate_reviewed_mapping(self, task):
         validate_reviewed_mapping(self, task)
 
+    @staticmethod
+    def _pin_reviewed_directories(lease, task, images, expected=None):
+        paths = (Path(task['output_root']), batch_delivery(task), images)
+        identities = [output_directory_id(task, allow_legacy=True), identity(paths[1]), identity(images)]
+        require(expected is None or expected == identities, '成品目录已变化，请重新检查')
+        for path, file_id in zip(paths, identities):
+            lease.enter_context(hold_directory(path, file_id, '成品目录已变化，请重新检查'))
+        return identities
+
     def preview_output(self, job_id):
-        with self.guard:
+        with self.guard, ExitStack() as lease:
             task = self.task(job_id)
             folder = self._reviewed_images(task)
+            directory_ids = self._pin_reviewed_directories(lease, task, folder)
             require_output_outside_sources(task['output_root'], task['root'])
             self._validate_reviewed_mapping(task)
             current = self._inventory(folder, set(task["allowed_asins"]))
@@ -757,7 +767,7 @@ class Pipeline(LegacyPipeline):
                        "changed": sorted(k for k in current.keys() & old.keys() if current[k]["sha256"] != old[k]["sha256"])}
             archive_stage.split_entries(list(current.values()))
             value = {"preview_id": uuid.uuid4().hex, "task_id": job_id, "images_dir": str(folder),
-                     "files": current, "changes": changes, "image_count": len(current)}
+                     "files": current, "changes": changes, "image_count": len(current), "directory_ids": directory_ids}
             durable_json(self.previews / (value["preview_id"] + "-output.json"), value)
             return value
 
@@ -880,7 +890,7 @@ class Pipeline(LegacyPipeline):
 
     def pack_output(self, preview_id, *, background=True):
         require(isinstance(preview_id, str) and re.fullmatch(r"[0-9a-f]{32}", preview_id), "成品预览标识无效")
-        with self.guard:
+        with self.guard, ExitStack() as admission:
             preview = load_json(self.previews / (preview_id + "-output.json"))
             require(preview['preview_id'] == preview_id, '成品预览与本批不一致')
             job = self.task_path(preview['task_id'])
@@ -906,6 +916,8 @@ class Pipeline(LegacyPipeline):
             require(not undo_work_running(task), '本批正在恢复命名')
             observed = dict(task)
             images = self._reviewed_images(task)
+            require(preview.get('directory_ids'), '旧成品预览没有目录身份，请重新检查成品再打包')
+            self._pin_reviewed_directories(admission, task, images, preview['directory_ids'])
             require_output_outside_sources(task['output_root'], task['root'])
             self._validate_reviewed_mapping(task)
             current = self._inventory(images, set(task['allowed_asins']))
@@ -951,10 +963,9 @@ class Pipeline(LegacyPipeline):
                 if task['status'] == 'packaged':
                     self._resume_zip_cleanup(task, stage)
 
-            with ExitStack() as admission:
-                require(admission.enter_context(task_journal.worker_claim(journal, 'reviewed')), '本批正在打包成品')
-                task_journal.claim_transition(journal, observed, task, durable_json)
-                return self._start_reviewed_pack_worker(task, run, background=background, lease=admission.pop_all())
+            require(admission.enter_context(task_journal.worker_claim(journal, 'reviewed')), '本批正在打包成品')
+            task_journal.claim_transition(journal, observed, task, durable_json)
+            return self._start_reviewed_pack_worker(task, run, background=background, lease=admission.pop_all())
 
     def undo(self, job_id):
         """Best-effort filename undo; never move archives or remove outputs."""
@@ -968,6 +979,7 @@ class Pipeline(LegacyPipeline):
             if record.is_file():
                 for root in load_json(record)['allowed_roots']:
                     leases.enter_context(self.sessions.lock_root(root))
+            leases.enter_context(hold_draft_root(state))
             return self._undo_with_lock(job_id)
 
     def _undo_with_lock(self, job_id):

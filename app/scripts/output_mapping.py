@@ -5,12 +5,30 @@ from pathlib import Path
 import image_zip
 import scope_v32 as scopes
 from image_zip import InputError, load_json, require, sha256
-from session_v3 import DraftUnavailable, read_draft_record
+from picture_move import hold_directory
+from session_v3 import DraftUnavailable, identity, read_draft_record
 from session_v33 import Sessions as ProvenanceSessions
 
 
-OUTPUT_PREVIEW_REVISION = 12
+OUTPUT_PREVIEW_REVISION = 13
 RETAINED_OUTPUT_VERSIONS = {'3.1.0', '3.2.1'}
+
+
+def output_directory_id(plan, *, allow_legacy=False):
+    root = Path(plan['output_root'])
+    require(root.is_dir() and root.resolve() == root, '输出目录已变化，请重新预览')
+    current = identity(root)
+    if 'output_root_id' in plan:
+        require(plan['output_root_id'] == current, '输出目录已变化，请重新预览')
+    else:
+        require(allow_legacy and (plan.get('output_preview_revision') or 0) < 13,
+                '旧输出预览没有目录身份，请重新预览')
+    return current
+
+
+def hold_output_directory(plan, *, allow_legacy=False):
+    return hold_directory(Path(plan['output_root']), output_directory_id(plan, allow_legacy=allow_legacy),
+                          '输出目录已变化，请重新预览')
 
 
 def current_output_preview(pipeline, plan):

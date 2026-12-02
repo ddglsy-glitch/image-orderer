@@ -6,6 +6,7 @@ import re
 from stat import S_ISREG
 
 from image_zip import PHOTO_EXT, _relative_source_path, load_json, require
+from path_identity import in_named_tree, in_namespace_of
 from session_v3 import archive_directory, check_file
 
 
@@ -31,7 +32,7 @@ def _committed_records(workspace, root):
             owner = Path(record['root'])
             if not owner.is_absolute():
                 continue
-            related = root.is_relative_to(owner) or owner.is_relative_to(root)
+            related = in_named_tree(root, owner) or in_named_tree(owner, root)
             if not related:
                 archive_owner = _parent_archive_path(root, owner)
                 # An archive draft can also observe an exact rename approved by a child draft.
@@ -86,7 +87,7 @@ def _committed_records(workspace, root):
                     or task['destination'] != str(owner) or not owner.is_absolute()
                     or plan['sources'] != record['allowed_roots'] or plan['sources'] != [str(owner)]):
                 continue
-            if not (root.is_relative_to(owner) or owner.is_relative_to(root) or _parent_archive_path(root, owner)):
+            if not (in_named_tree(root, owner) or in_named_tree(owner, root) or _parent_archive_path(root, owner)):
                 continue
             recorded = [(entry['old'], entry['new'], _fingerprint(entry)) for entry in record['entries']]
             expected = [(row['source'], row['destination'], _fingerprint(row)) for row in plan['rows']]
@@ -126,7 +127,7 @@ def _confirmed_archive_moves(path, owner, record, *, archive_owner, shared_root)
             continue
         shared_rename = (shared_root is not None and shared.get(row['id']) == row['new']
                          and row['old'] in exact and row['new'] in exact
-                         and old.is_relative_to(shared_root) and old.suffix == new.suffix)
+                         and in_named_tree(old, shared_root) and old.suffix == new.suffix)
         inside_owner = archive_owner and any(old.is_relative_to(base) for base in [owner, *prior_archives])
         if old.parent == new.parent and (inside_owner or shared_rename):
             moves.append(row)
@@ -158,7 +159,7 @@ def _legacy_rename_record(path, root):
             or record['status'] not in {'applied', 'undone'}):
         return None
     owner = Path(record['root'])
-    related = root.is_relative_to(owner) or owner.is_relative_to(root)
+    related = in_named_tree(root, owner) or in_named_tree(owner, root)
     if not owner.is_absolute() or not (related or _parent_archive_path(root, owner, include_container=True)):
         return None
     task = load_json(path.with_name('task.json'))
@@ -194,6 +195,7 @@ def _legacy_rename_record(path, root):
 
 
 def _parent_archive_path(root, path, *, include_container=False):
+    path = in_namespace_of(path, root)
     for ancestor in (root, *root.parents):
         if not ancestor.name:
             continue
@@ -215,12 +217,13 @@ def _move_index(sessions, root, fingerprints):
     links, archive_roots = defaultdict(set), set()
     for owner, record in _committed_records(sessions.workspace, root):
         try:
-            boundaries = [Path(value) for value in record['allowed_roots']]
+            owner = in_namespace_of(owner, root)
+            boundaries = [in_namespace_of(value, root) for value in record['allowed_roots']]
             for entry in record['entries']:
                 fingerprint = _fingerprint(entry)
                 if fingerprint not in fingerprints:
                     continue
-                old, new = Path(entry['old']), Path(entry['new'])
+                old, new = (in_namespace_of(entry[field], root) for field in ('old', 'new'))
                 if not all(path.is_absolute() and any(path.is_relative_to(base) for base in boundaries)
                            for path in (old, new)):
                     continue

@@ -703,6 +703,62 @@ class MergeProvenanceTests(unittest.TestCase):
         self.assertEqual(record.read_text(encoding='utf8'), '{incomplete synthetic selected evidence')
         record.write_bytes(before)
 
+    def test_newer_whole_folder_choice_supersedes_only_overlapping_selected_originals(self):
+        folder = self.root / 'A1 originals'
+        main = self.write_image(folder / 'Red-1.png', 43)
+        extra = self.write_image(folder / 'Red-2.png', 43)
+        self.assertEqual(sha256(main), sha256(extra))
+        self.assertNotEqual(identity(main), identity(extra))
+        chosen = self.drops.apply(self.drops.preview([str(main)])['preview_id'])['session']
+        chosen = self.sessions.confirm_product(chosen['session_id'], 'A1')
+        old_slot = self.slot_plan(chosen)
+        old_ordinary = self.pipeline.prepare(chosen['session_id'], 'package', output_root=self.output)
+        with patch('export_v33.SlotExport._write_archives', side_effect=OSError('synthetic output failure')):
+            failed = self.start(self.slot_plan(chosen))
+        self.assertEqual(failed['status'], 'package-failed')
+        whole = self.sessions.open_root(folder)
+        whole = self.sessions.confirm_product(whole['session_id'], 'B2')
+        for operation in (lambda: self.slot_plan(chosen), lambda: self.start(old_slot),
+                          lambda: self.start(old_ordinary),
+                          lambda: self.pipeline.retry_package(failed['task_id'], background=False)):
+            with self.subTest(operation=operation), self.assertRaisesRegex(InputError, '同目录整夹.*B2'):
+                operation()
+        self.assertFalse(Path(old_slot['delivery_root']).exists())
+        self.assertFalse(Path(old_ordinary['delivery_root']).exists())
+        self.assert_zip(self.start(self.slot_plan(whole)), {'B012345672.MAIN.png': main})
+
+        chosen = self.sessions.confirm_product(chosen['session_id'], 'A1')
+        self.assert_zip(self.start(self.slot_plan(chosen)), {'B012345671.MAIN.png': main})
+        with self.assertRaisesRegex(InputError, '同目录选图.*A1'):
+            self.slot_plan(whole)
+        # The second picture has the same bytes but a different physical identity.
+        self.assert_zip(self.start(self.slot_plan(whole, 'PT01')), {'B012345672.PT01.png': extra})
+        whole = self.sessions.confirm_product(whole['session_id'], 'B2')
+        self.assert_zip(self.start(self.slot_plan(whole)), {'B012345672.MAIN.png': main})
+
+    def test_source_lineage_validates_allowed_paths_once_per_draft_per_call(self):
+        main = self.write_image(self.root / 'A1 main' / 'Red-1.png', 11)
+        external = [self.write_image(self.root / 'A1 extras' / f'Red {i}.png', 80+i) for i in range(4)]
+        state = self.sessions.open_root(main.parent)
+        added = self.drops.preview(list(map(str, external)), state['session_id'])
+        state = self.drops.apply(added['preview_id'])['session']
+        rows = [row for row in state['files'] if row.get('drop_origin')]
+        self.assertEqual(len(rows), len(external))
+        sources = {self.sessions._source_identity(row['source_path'], row) for row in rows}
+        with patch.object(self.sessions, 'allowed', wraps=self.sessions.allowed) as allowed:
+            lineage = self.sessions._registered_source_lineage([state], sources)
+            self.assertEqual(allowed.call_count, 1)
+            for row in rows:
+                origin = row['drop_origin']
+                key = self.sessions._source_identity(row['source_path'], row)
+                expected = tuple(origin['file_id']), origin['size'], origin['sha256']
+                self.assertIn((Path(origin['source_path']), expected, '', None), lineage[key])
+            # A later validation must not reuse an earlier successful ownership check.
+            allowed.side_effect = InputError('synthetic invalid draft ownership')
+            with self.assertRaisesRegex(InputError, 'ownership'):
+                self.sessions._registered_source_lineage([state], sources)
+            self.assertEqual(allowed.call_count, 2)
+
     def test_automatic_whole_folder_respects_exact_selected_photo_in_same_directory(self):
         photo = self.write_image(self.root / 'A1 photographs' / 'Red-1.png', 43)
         chosen = self.drops.apply(self.drops.preview([str(photo)])['preview_id'])['session']

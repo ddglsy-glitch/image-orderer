@@ -120,6 +120,35 @@ def check_draft_root(requested, recorded):
                 "--root 与清单或草稿的原图目录不同，请核对要处理的任务")
 
 
+def confirmed_rename_targets(order, state):
+    requested = order.get("rename_targets")
+    if requested is None:
+        return None
+    from session_v3 import index_photo_paths, path_key
+
+    files = order.get("files")
+    require(isinstance(files, list) and isinstance(requested, list), "确认清单的文件或改名目标无效")
+    local = index_photo_paths(state["files"])
+    source_ids = {}
+    for row in files:
+        require(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]
+                and isinstance(row.get("source_path"), str) and row["source_path"], "确认清单中的原图标识或路径无效")
+        uid, path = row["id"], path_key(row["source_path"])
+        require(uid not in source_ids, "确认清单中的原图标识重复，无法确定改名目标")
+        source_ids[uid] = path
+    require(len(source_ids) == len(set(source_ids.values())), "确认清单中的原图路径重复，无法确定改名目标")
+    targets, seen = [], set()
+    for target in requested:
+        uid = target.get("id") if isinstance(target, dict) else None
+        require(isinstance(uid, str) and uid in source_ids and uid not in seen, "确认清单中的改名目标标识重复或不存在")
+        seen.add(uid)
+        photo = local.get(source_ids[uid])
+        require(photo is not None and (order.get("task_id") != state["session_id"] or photo["id"] == uid),
+                "确认清单中的改名目标标识与原图路径不符")
+        targets.append({"id": photo["id"], "name": target["name"]})
+    return targets or None
+
+
 def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
     from session_v3 import path_key
 
@@ -167,10 +196,10 @@ def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
                 require(mapping_state["product"] == state["product"]
                         and mapping_state["catalog_version"] == state["catalog_version"],
                         "确认清单的款号或商品报告与当前草稿不同，请重新核对")
-            old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
+            targets = confirmed_rename_targets(order, state)
             preserve_scope = 'scope' in options
             if preserve_scope:
-                declared = scope_rules.normalize(order.get('scope'))
+                declared = scope_rules.manifest_scope(order)
                 override = options['scope']
                 if override is None:
                     options['scope'] = declared
@@ -186,10 +215,9 @@ def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
                         order = {**order, 'format_version': 4, 'scope': override,
                                  'files': [dict(row) for row in order['files']]}
                         retain_unselected_layout(order, state, override)
+                        order['untouched_files'] = scope_rules.untouched_ids(order['files'], override)
             state = sessions.import_order(state["session_id"], order, preserve_scope=preserve_scope, save=False)
             options['approved_state'] = state
-            ids = {path_key(row["source_path"]): row["id"] for row in state["files"]}
-            targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
         else:
             state = sessions.load(args.session)
             check_draft_root(args.root, state["root"])
@@ -563,12 +591,13 @@ def main(argv=None):
                     mapping_path = Path(args.mapping)
                     exact_product = bool((order.get('product') or '').strip() or order.get('catalog_version'))
                     known_products = ()
-                    if product and mapping_path.suffix.lower() == '.xlsx':
+                    unbound = not (order.get('product') or '').strip()
+                    if product and (mapping_path.suffix.lower() == '.xlsx' or unbound):
                         catalog, _, _ = pinned_catalog(workspace, order, optional=True)
                         if catalog is not None:
                             known_products = catalog['products']
-                            if not (order.get('product') or '').strip():
-                                product = catalog_data.workbook_product_selector(catalog, product)
+                            if unbound:
+                                product = catalog_data.temporary_mapping_product_selector(catalog, product)
                             if order.get('catalog_version'):
                                 exact_product = False
                     mapping, mapping_sha256 = image_zip.read_verified_input(

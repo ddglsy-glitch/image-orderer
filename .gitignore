@@ -34,3 +34,5 @@ __pycache__/
 *.psd
 *.raw
 *.dng
+*.svg
+*.ico

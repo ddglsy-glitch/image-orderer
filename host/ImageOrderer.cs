@@ -37,6 +37,7 @@ namespace GlassBox.ImageOrderer
         private string closeRequest;
         private ClosePhase closePhase;
         private bool closePromptOpen;
+        private bool closePageUnavailable;
         private bool closeApproved;
 
         public OrderWindow(Uri entryPoint, string profileDirectory, string windowsDirectory = null,
@@ -161,6 +162,12 @@ namespace GlassBox.ImageOrderer
                 args.Cancel = true;
                 return;
             }
+            if (closePageUnavailable)
+            {
+                args.Cancel = true;
+                QueueWindowClose(null, true);
+                return;
+            }
             var core = mainCore;
             if (core == null || !IsHome(core.Source))
             {
@@ -190,6 +197,13 @@ namespace GlassBox.ImageOrderer
         private void PostCloseMessage(CoreWebView2 core, string kind, string request)
         {
             core.PostWebMessageAsJson(json.Serialize(new { kind, request_id = request }));
+        }
+
+        private void CloseDocumentChanged(bool unavailable)
+        {
+            closePageUnavailable = unavailable;
+            if (closeRequest != null)
+                CloseCheckUnavailable();
         }
 
         private void CloseCheckUnavailable()
@@ -337,7 +351,7 @@ namespace GlassBox.ImageOrderer
         private bool HasOutstandingZipDownload()
         {
             ForgetExpiredZipRequests();
-            if (requestedZipDownloads.Count > 0)
+            if (requestedZipDownloads.Count > 0 || (closePageUnavailable && zipDownloads.Count > 0))
                 return true;
             foreach (var download in zipDownloads)
                 if (download.State == CoreWebView2DownloadState.InProgress)
@@ -364,6 +378,13 @@ namespace GlassBox.ImageOrderer
                 core.NavigationStarting += (s, e) => {
                     if (!IsLocal(e.Uri) && !e.Uri.StartsWith("blob:" + entry.GetLeftPart(UriPartial.Authority) + "/", StringComparison.Ordinal))
                         e.Cancel = true;
+                };
+                // ContentLoading identifies a new document, including reload, without canceling a choice on a fragment change.
+                core.ContentLoading += (s, e) => CloseDocumentChanged(e.IsErrorPage);
+                core.ProcessFailed += (s, e) => {
+                    if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
+                        e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                        CloseDocumentChanged(true);
                 };
                 core.FrameNavigationStarting += (s, e) => e.Cancel = true;
                 core.NewWindowRequested += (s, e) => e.Handled = true;

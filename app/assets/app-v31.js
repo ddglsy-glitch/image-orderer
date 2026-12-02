@@ -59,7 +59,7 @@ async function recent(){const values=await api('/api/recent');$('recent').innerH
 async function syncCatalog(state,current=()=>true){const catalog=await api('/api/catalog'+(state.catalog_version?'?version='+encodeURIComponent(state.catalog_version):'')).catch(unavailableCatalog);if(!current())return;S.catalog=catalog;$('products').innerHTML=Object.keys(catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');}
 function setSession(state){
   if(S.job&&S.job.session_id!==state.session_id){S.job=null;renderResult();}
-  S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;$('save-state').textContent='草稿自动保存到本机';try{localStorage.setItem('glassbox-v31-last',state.session_id);}catch{}render();}
+  S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;$('save-state').textContent='草稿自动保存到本机';try{window.desktopDraft?.opened(state.session_id);localStorage.setItem('glassbox-v31-last',state.session_id);}catch{}render();}
 async function loadSession(id,explicit=false){
   if(S.working||(explicit&&!$('busy').hidden))return;
   const previous=S.session;
@@ -354,7 +354,7 @@ $('result').onclick=guarded(async e=>{
   }finally{S.working=false;busy(false);render();}
 });
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'&&!document.querySelector('dialog[open]')&&!/INPUT|TEXTAREA/.test(e.target.tagName)){e.preventDefault();$('undo-layout').click();}});window.addEventListener('beforeunload',e=>{if(S.dirty!==S.saved||S.working){e.preventDefault();e.returnValue='';}});
-(async()=>{busy(true,'正在载入本机工具…');try{history.replaceState(null,'',location.pathname);S.output_root=(await api('/api/settings')).output_root;S.latestCatalog=await api('/api/catalog').catch(unavailableCatalog);S.catalog=S.latestCatalog;await recent();let last=null;try{last=localStorage.getItem('glassbox-v31-last');}catch{}if(last)await loadSession(last);render();}finally{busy(false);}})().catch(e=>notice(e.message,true));
+(async()=>{busy(true,'正在载入本机工具…');try{history.replaceState(null,'',location.pathname);S.output_root=(await api('/api/settings')).output_root;S.latestCatalog=await api('/api/catalog').catch(unavailableCatalog);S.catalog=S.latestCatalog;await recent();let last=null;try{last = window.desktopDraft ? window.desktopDraft.last('glassbox-v31-last') : localStorage.getItem('glassbox-v31-last');}catch{}if(last)await loadSession(last);render();if(BOOT.resumeWarning)notice(BOOT.resumeWarning,true);}finally{busy(false);}})().catch(e=>notice(e.message,true));
 
 $('boards').addEventListener('error',e=>{
   if(e.target.tagName!=='IMG')return;

@@ -17,7 +17,7 @@ from output_mapping import (OUTPUT_PREVIEW_REVISION, require_current_output_prev
 from pipeline_v3 import (Pipeline as LegacyPipeline, clear_undo_claim, package_order, transition,
                          undo_claim, undo_work_running)
 from rename_files import durable_json, valid_name
-from session_v3 import check_file, path_key, now, require_output_outside_sources
+from session_v3 import check_file, hold_draft_root, identity, path_key, now, require_output_outside_sources
 from session_v31 import content_signature
 
 
@@ -294,6 +294,7 @@ class Pipeline(LegacyPipeline):
             require(selected, "请先选择输出目录")
             root = Path(selected).resolve()
             require(root.is_dir(), "输出目录不存在，请重新选择")
+            output_id = identity(root)
             require_output_outside_sources(root, state['root'], self.sessions.allowed(state))
         plan = self._prepare(session_id, "package" if action == "images" else action,
                              zip_split=archive_stage.split_entries if action == "package" else None, **kwargs)
@@ -303,7 +304,7 @@ class Pipeline(LegacyPipeline):
             target = root / (state["product"] + "_" + plan["job_id"])
             valid_name(target.name)
             require(not target.exists(), "本批输出目录已存在，请重新预览")
-            plan.update(output_root=str(root), delivery_root=str(target))
+            plan.update(output_root=str(root), output_root_id=output_id, delivery_root=str(target))
             if mapping_sheet is not None:
                 plan['mapping_sheet'] = mapping_sheet
             validate_previous_mapping(self, plan, plan['before'])
@@ -513,6 +514,7 @@ class Pipeline(LegacyPipeline):
             allowed = self.sessions.allowed(state)
             for root in allowed:
                 leases.enter_context(self.sessions.lock_root(root))
+            leases.enter_context(hold_draft_root(state))
             if task.get('naming_undo_status') == 'needs-recovery':
                 saved = load_json(job / 'name-undo-v31.json')
                 return apply_naming_undo(self, task, state, record, saved, durable_json, resume=True)

@@ -188,6 +188,60 @@ class FileWorkflowRepairTests(unittest.TestCase):
         durable_json(file, saved)
         self.assertEqual(self.drops.apply(fresh['preview_id'])['session']['session_id'], complete['session_id'])
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows directory junctions')
+    def test_recursive_inventory_prunes_junctions_and_can_open_an_explicit_junction_root(self):
+        import _winapi
+        from source_scan import recursive_files
+
+        root = self.root / 'scan'
+        inside = self.image(root / 'child', 'Red-1.png')
+        outside = self.image(self.root / 'external', 'Blue-1.png', 'blue')
+        external = root / 'other'
+        loop = root / 'back'
+        _winapi.CreateJunction(str(outside.parent), str(external))
+        _winapi.CreateJunction(str(root), str(loop))
+        try:
+            from itertools import islice
+            self.assertEqual(list(islice(recursive_files(root, {'.png'}), 3)), [inside])
+            state = self.sessions.open_root(root)
+            self.assertEqual([Path(row['source_path']) for row in state['files']], [inside])
+            selected = self.sessions.open_root(external)
+            self.assertEqual(Path(selected['root']), outside.parent)
+            self.assertEqual([Path(row['source_path']) for row in selected['files']], [outside])
+        finally:
+            loop.rmdir()
+            external.rmdir()
+
+    def test_ordinary_preview_checks_the_complete_utf16_component_before_writing_a_plan(self):
+        from pipeline_v3 import Pipeline as OriginalPipeline
+        from pipeline_v31 import Pipeline as LegacyPipeline
+
+        root = self.root / 'originals'
+        source = self.image(root, 'Red-1.png')
+        state = self.sessions.open_root(root)
+        sid = state['session_id']
+        maximum = '𠮷' * 123 + 'ABC'
+        engines = (self.pipeline, LegacyPipeline(self.sessions), OriginalPipeline(self.sessions))
+        for label in (maximum + 'D', maximum):
+            state = self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+                {**state['files'][0], 'color': label, 'position': 1}]})
+            for engine in engines:
+                with self.subTest(engine=type(engine).__module__, full_units=len(label.encode('utf-16le'))//2 + 6):
+                    previous = set(engine.previews.glob('*.json'))
+                    if label != maximum:
+                        with self.assertRaisesRegex(InputError, '文件名过长'):
+                            engine.prepare(sid, 'organize')
+                        self.assertEqual(set(engine.previews.glob('*.json')), previous)
+                    else:
+                        plan = engine.prepare(sid, 'organize')
+                        self.assertEqual(Path(plan['entries'][0]['new']).name, label + '-1.png')
+                    self.assertTrue(source.is_file())
+        original = source.read_bytes()
+        plan = self.pipeline.prepare(sid, 'organize')
+        task = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'organized', task)
+        self.assertEqual((root / (maximum + '-1.png')).read_bytes(), original)
+
     def test_directory_link_move_uses_the_real_allowed_scope(self):
         root = self.root / 'scope'
         inside = self.image(root / 'real', 'Red-1.png')
@@ -599,6 +653,59 @@ with patch.object(session_v3, 'durable_json', exit_after_first_draft):
         batch = self.pipeline.prepare(sid, 'organize')
         self.assertEqual(self.pipeline.start(batch['preview_id'], background=False)['status'], 'organized')
         self.assertEqual(sha256(root / 'Red-5.png'), digest)
+
+    def test_archived_only_draft_cannot_organize_back_into_a_substituted_root(self):
+        parent = self.root / 'Parent'
+        child = parent / 'angles'
+        original = self.image(child, 'Red (1).png')
+        self.image(parent, 'Blue-1.png', 'blue')
+        digest, file_id = sha256(original), original.stat().st_ino
+        state = self.sessions.open_root(child)
+        sid = state['session_id']
+        whole = self.sessions.open_root(parent)
+        self.sessions.update(whole['session_id'], {'revision': whole['revision'], 'layout': [
+            {**row, 'position': None} if row['color'] == 'Red' else row for row in whole['files']
+        ]})
+        archived = self.pipeline.prepare(whole['session_id'], 'organize')
+        self.assertEqual(self.pipeline.start(archived['preview_id'], background=False)['status'], 'organized')
+        stored = Path(self.sessions.load(sid)['files'][0]['source_path'])
+        self.assertEqual((stored.stat().st_ino, sha256(stored)), (file_id, digest))
+        self.assertFalse(original.exists())
+        for legacy in (False, True):
+            if legacy:
+                old = self.sessions.load(sid)
+                old.pop('root_file_id')
+                durable_json(self.sessions.file(sid), old)
+            frozen = self.pipeline.prepare(sid, 'organize')
+            parked = child.rename(parent / 'original angles')
+            child.mkdir()
+            bystander = child / 'notes.txt'
+            bystander.write_bytes(b'unrelated replacement directory')
+            if not legacy:
+                with self.subTest(stage='preview'), self.assertRaisesRegex(InputError, '原图目录.*替换'):
+                    self.pipeline.prepare(sid, 'organize')
+            failed = self.pipeline.start(frozen['preview_id'], background=False)
+            self.assertEqual(failed['status'], 'organize-failed', failed)
+            self.assertIn('原图目录', failed['error'])
+            self.assertFalse((self.pipeline.task_path(frozen['job_id']) / 'organize-record.json').exists())
+            self.assertEqual(list(child.iterdir()), [bystander])
+            self.assertEqual(bystander.read_bytes(), b'unrelated replacement directory')
+            self.assertEqual((stored.stat().st_ino, sha256(stored)), (file_id, digest))
+            child.rename(parent / f'kept replacement {legacy}')
+            parked.rename(child)
+        fresh = self.pipeline.prepare(sid, 'organize')
+        execute = self.pipeline._execute_locked
+        def verify_pin(*args, **kwargs):
+            if os.name == 'nt':
+                with self.assertRaises(PermissionError):
+                    child.rename(parent / 'rename while committing')
+            return execute(*args, **kwargs)
+        with patch.object(self.pipeline, '_execute_locked', side_effect=verify_pin):
+            restored = self.pipeline.start(fresh['preview_id'], background=False)
+        self.assertEqual(restored['status'], 'organized', restored)
+        target = child / 'Red-1.png'
+        self.assertEqual((target.stat().st_ino, sha256(target)), (file_id, digest))
+        self.assertFalse(stored.exists())
 
     def test_child_draft_can_deliver_an_exact_original_from_its_parents_archive(self):
         parent = self.root / 'Parent source'

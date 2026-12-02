@@ -21,10 +21,10 @@ import scope_v32
 from image_validation import require_image
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
 from launch_support import registered_process_exited, windows_process_state
-from output_mapping import validate_previous_mapping
+from output_mapping import hold_output_directory, validate_previous_mapping
 from picture_move import locate_transaction_pictures, move_picture_verified
 from rename_files import durable_json, require_movable_picture, valid_name
-from session_v3 import (Sessions, archive_directory, check_file, identity, now, path_key, require_color_confirmation,
+from session_v3 import (Sessions, check_file, draft_root_id, hold_draft_root, identity, new_archive_root, now, path_key, require_color_confirmation,
                         require_output_outside_sources, slot)
 import task_journal
 
@@ -642,15 +642,13 @@ class Pipeline:
                         '导出之后任务已有变化，请重新确认')
                 require_legacy_full_scope(approved_state)
                 draft_before, state = state, approved_state
+            root_id = draft_root_id(state)
             self.sessions.require_recovered_sources(self.sessions.allowed(state))
             self.sessions.verify(state)
             root = Path(state["root"])
             require(len({tuple(f["file_id"]) for f in state["files"]}) == len(state["files"]), "多张图片指向同一文件，无法安全整理")
             job_id = "v3-" + uuid.uuid4().hex[:24]
-            archive_parent = archive_directory(root)
-            archive = archive_parent / job_id
-            archive_location = archive.resolve()
-            require(archive_location.parent == archive_parent.resolve(), "备用目录不合法")
+            archive = new_archive_root(root, job_id)
             allowed = [str(p) for p in self.sessions.allowed(state)] + [str(archive)]
             desired = {}
             selected = [f for f in state["files"] if f["position"] is not None]
@@ -668,6 +666,7 @@ class Pipeline:
                     positions.add(key)
                     relative = Path(row["origin_relative"])
                     target = root / relative.parent / f"{color}-{n}{Path(row['source_path']).suffix}"
+                    valid_name(target.name)
                     desired[row["id"]] = str(target.absolute())
                 for row in state["files"]:
                     if row["id"] in desired:
@@ -738,12 +737,12 @@ class Pipeline:
                 require(mapping_sha256 == expected_mapping_sha256, "读取期间临时映射已变化，请重新预览")
             plan = {"preview_id": uuid.uuid4().hex, "job_id": job_id, "session_id": session_id, "revision": state["revision"],
                     "action": action, "operation": operation, "root": state["root"], "archive_root": str(archive),
-                    "archive_location": str(archive_location),
+                    "archive_location": str(archive),
                     "allowed_roots": allowed, "created_at": now(), "entries": entries, "desired": desired, "summary": summary,
                     "mapping": mapping, "catalog_file": catalog_file, "output_count": output_count,
                     "mapping_sha256": mapping_sha256,
                     "asin_count": asin_count,
-                    "before": state}
+                    "before": {**state, "root_file_id": root_id}}
             if mapping_sheet is not None and catalog_file:
                 plan['mapping_sheet'] = mapping_sheet
             if draft_before is not None:
@@ -801,6 +800,8 @@ class Pipeline:
     def _queue_ordinary_batch(self, plan, task, confirmed, *, background):
         job = self.task_path(task['task_id'])
         journal = job / 'task.json'
+        if 'output_root_id' in plan:
+            task['output_root_id'] = plan['output_root_id']
         with ExitStack() as lease:
             with task_journal.transaction(journal):
                 if journal.is_file():
@@ -862,6 +863,8 @@ class Pipeline:
         job_id = task['task_id']
         journal = self.task_path(job_id) / 'task.json'
         with ExitStack() as admission:
+            if plan.get('output_root'):
+                admission.enter_context(hold_output_directory(plan, allow_legacy=True))
             require(admission.enter_context(task_journal.worker_claim(journal, 'ordinary')), '本批文件任务正在执行')
             task['ordinary_worker_claim'] = True
             task_journal.claim_transition(journal, observed, task, durable_json)
@@ -919,16 +922,17 @@ class Pipeline:
                     leases.enter_context(self.sessions.lock_root(root))
                 self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
                 archive = Path(plan['archive_root'])
-                require(archive.resolve() == Path(plan.get('archive_location', archive)),
+                require(archive.resolve() == archive == Path(plan.get('archive_location', archive)),
                         '备用目录位置已变化，请检查路径并重新预览')
                 current = self.sessions.load(plan['session_id'])
+                leases.enter_context(hold_draft_root(current, plan['before'].get('root_file_id')))
                 require(current['revision'] == plan['revision'], '预览之后布局已变更，请重新预览')
                 if plan.get('catalog_file'):
                     require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '映射文件在预览后已变化，请重新预览')
                 if plan['action'] == 'package' and plan.get('output_root'):
                     output = Path(plan['output_root'])
                     delivery = Path(plan['delivery_root'])
-                    require(output.is_dir() and output.resolve() == output, '输出目录已变化，请重新预览')
+                    leases.enter_context(hold_output_directory(plan))
                     require_output_outside_sources(output, current['root'])
                     require(delivery.parent == output and not delivery.is_symlink() and not delivery.exists()
                             and delivery.resolve() == delivery,
@@ -1238,6 +1242,7 @@ class Pipeline:
             record = load_json(record_path)
             for root in record['allowed_roots']:
                 leases.enter_context(self.sessions.lock_root(root))
+            leases.enter_context(hold_draft_root(state))
             require(record["status"] in {"applied", "moving", "needs-recovery"}, "该批次尚未执行或已经撤销")
             if record["status"] == "applied" or job_id in state["history"]:
                 require(self._undo_is_in_order(state, job_id, names_only=False, recovering=record['status'] != 'applied'),

@@ -445,3 +445,81 @@ test('v2 refuses a replacement that removes a whole basename and keeps valid par
   p.$('replace-mode').value='plain';p.$('find-text').value='ed';p.$('replace-preview').onclick();
   assert.equal(p.state.preview.rows[0].target,'sub/R.jpg');
 });
+test('v1 choosing the existing color keeps a nested group, its confirmed positions and exclusions', async () => {
+  const page=offlinePage(1);
+  page.$('assign-label').focus=()=>{};
+  const pic=(sub, name)=>({...entry(name),webkitRelativePath:'ME123/'+sub+'/'+name});
+  await page.view.loadFolder([pic('A','Red-1.jpg'),pic('B','Red-2.jpg'),pic('B','Red-3.jpg'),pic('B','new.jpg'),pic('C','other.jpg')]);
+  const group=[...page.state.groups].find(g=>g.parent==='B');
+  page.state.active=group.id;
+  page.view.toggle('B/Red-2.jpg');
+  page.view.exclude('B/Red-3.jpg');
+  page.view.command('confirm');
+  assert.equal(group.confirmed,true);
+  const previousHistory=page.state.history.length;
+  page.view.openAssign('B/Red-2.jpg');
+  page.$('assign-save').onclick();
+  assert.equal(page.state.files.get('B/Red-2.jpg').group,group.id);
+  assert.equal(group.confirmed,true);
+  assert.deepEqual([...group.order],['B/Red-2.jpg']);
+  assert.deepEqual([...group.excluded],['B/Red-3.jpg']);
+  assert.equal(page.state.history.length,previousHistory);
+  page.view.openAssign('B/new.jpg');
+  page.$('assign-label').value='Red';
+  page.$('assign-save').onclick();
+  assert.equal(page.state.files.get('B/new.jpg').group,group.id);
+  assert.equal(group.confirmed,false);
+  page.view.openAssign('C/other.jpg');
+  page.$('assign-label').value='Red';
+  page.$('assign-save').onclick();
+  assert.equal(page.state.files.get('C/other.jpg').group,null);
+  assert.match(page.$('notice').textContent,/多个/);
+});
+
+test('v2 indexes unselected paths once and keeps case-folded rename conflicts',()=>{
+  const page=offlinePage(2);
+  const files=Array.from({length:2000},(_,i)=>'nested/'+i+'.jpg');
+  const moves=files.slice(0,1000).map((source,i)=>({source,target:files[(i+1)%1000]}));
+  page.state.files=new Map(files.map(path=>[path,{}]));
+  const fold=page.view.caseFold;
+  let calls=0;
+  page.view.caseFold=path=>{assert.ok(++calls<=2000,'repeat inventory case folding');return fold(path);};
+  page.view.validateRenames(moves);
+  assert.equal(calls,2000);
+  page.view.caseFold=fold;
+  page.state.files.set('nested/Straße.jpg',{});
+  assert.throws(()=>page.view.validateRenames([{source:files[0],target:'NESTED/STRASSE.JPG'}]),/未选中/);
+  assert.throws(()=>page.view.validateRenames([{source:files[0],target:'ß.JPG'},{source:files[1],target:'ss.jpg'}]),/同名/);
+});
+
+test('v2 checks surviving marks and renames before it restores an inferred confirmed slot',async()=>{
+  const page=offlinePage(2);
+  await page.view.loadFolder(files());
+  await restore(page,await legacyExport());
+  page.$('preview-button').onclick();
+  await page.$('confirmed-export').onclick();
+  const order=JSON.parse(await page.downloads[0].text());
+  const [first,second]=order.groups[0].order;
+  delete order.groups[0].slots[first];
+  order.groups[0].slots[second]='PT03';
+  order.ui.marks.find(([path])=>path===second)[1].position=4;
+  Object.assign(order.renames.find(row=>row.source===second),{slot:'PT03',target:'Red-4.jpg'});
+  await restore(page,order);
+  assert.equal(page.state.marks.get(first).position,1);
+  assert.equal(page.state.marks.get(second).position,4);
+  for(const change of [
+    data=>{data.ui.marks.find(([path])=>path===first)[1].position=4;},
+    data=>{data.renames.find(row=>row.source===first).slot='PT03';},
+    data=>{data.renames.find(row=>row.source===first).target='Red-4.png';},
+  ]){
+    const marks=page.state.marks, history=page.state.history.length, invalid=structuredClone(order);
+    change(invalid);await restore(page,invalid);
+    assert.match(page.$('notice').textContent,/顺排结果与原标记不一致/);
+    assert.equal(page.state.marks,marks);assert.equal(page.state.history.length,history);
+  }
+  const old=structuredClone(order);
+  delete old.groups[0].slots;delete old.ui.marks;
+  old.operation='rename-only';old.renames=[{source:first,target:'caption.png'}];
+  await restore(page,old);
+  assert.deepEqual([...page.state.marks.values()].map(m=>m.position),[1,2]);
+});

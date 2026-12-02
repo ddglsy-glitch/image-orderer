@@ -332,7 +332,7 @@ function setSession(state){
     S.job = null;
     renderResult();
   }
-  S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.scope=state.scope||{mode:'all',colors:[]};S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;try{localStorage.setItem('glassbox-v32-last',state.session_id);}catch{}
+  S.session=state;S.files=M.clone(state.files);S.extra=[...state.extra_colors];S.active=state.active_color;S.mode=state.mode;S.display=state.display;S.drag_behavior=state.drag_behavior||'insert';S.scope=state.scope||{mode:'all',colors:[]};S.history=[];S.preview=null;S.checked.clear();S.failed.clear();S.dirty=0;S.saved=0;$('sku-input').value=state.product||'';$('input-path').value=state.root;$('display-mode').value=S.display;try{window.desktopDraft?.opened(state.session_id);localStorage.setItem('glassbox-v32-last',state.session_id);}catch{}
   $('save-state').textContent='草稿自动保存到本机';
   render();
   if (state.retry_status_unavailable) refreshRetryStatus(state, true);
@@ -791,10 +791,10 @@ async function initializePage(){
   try {
     history.replaceState(null,'',location.pathname);
     let last = null;
-    try { last = localStorage.getItem('glassbox-v32-last'); } catch {}
+    try { last = window.desktopDraft ? window.desktopDraft.last('glassbox-v32-last') : localStorage.getItem('glassbox-v32-last'); } catch {}
     const [settings, catalog, drafts] = await Promise.allSettled([api('/api/settings'),api('/api/catalog'),recent()]);
     if (S.session !== previous) return;
-    const warnings = [];
+    const warnings = (typeof BOOT !== 'undefined' && BOOT.resumeWarning) ? [BOOT.resumeWarning] : [];
     if (settings.status === 'fulfilled') S.output_root = settings.value.output_root;
     else warnings.push('输出目录设置暂时无法读取：'+settings.reason.message);
     if (catalog.status === 'fulfilled') {

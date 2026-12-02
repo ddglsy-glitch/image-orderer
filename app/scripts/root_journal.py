@@ -9,6 +9,7 @@ from pathlib import Path
 import threading
 
 from image_zip import InputError, load_json, require
+from path_identity import location_key, windows_spellings
 from task_journal import (COMPLETED_RENAME_STATES, ORIGINAL_FILE_JOURNALS, PENDING_RENAME_STATES, file_claim,
                           rename_record_roots, rename_roots_overlap, transaction as registry_transaction)
 
@@ -66,24 +67,35 @@ def _drop_marker(journal):
     return state_directory() / 'pending-drops-v1' / (path_hash(journal) + '.drop-pending')
 
 
+def _registration_markers(directory, journal, suffix):
+    # Existing v1 records use the literal spelling at the time of registration.
+    candidates = [directory / (path_hash(path) + suffix) for path in windows_spellings(journal)]
+    return [marker for marker in candidates if marker.is_file()] or candidates[:1]
+
+
 def track_drop(journal, root, preview_id, *, finished=False):
     """Publish a root reservation until drop cleanup or a draft commit is durable."""
     journal = Path(journal).resolve()
     root = Path(root).resolve()
-    marker = _drop_marker(journal)
-    if finished and not marker.exists():
+    directory = state_directory() / 'pending-drops-v1'
+    if finished and not directory.is_dir():
         return
     from rename_files import durable_json
 
-    marker.parent.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
     reference = {'journal': str(journal), 'root': str(root), 'preview_id': preview_id}
-    with registry_transaction(marker):
-        if marker.is_file():
-            require(load_json(marker) == reference, '补图恢复登记与记录不一致：' + str(journal))
-            if finished:
-                marker.unlink()
-        elif not finished:
-            durable_json(marker, reference)
+    with registry_transaction(directory / 'index'):
+        for marker in _registration_markers(directory, journal, '.drop-pending'):
+            if marker.is_file():
+                saved = load_json(marker)
+                require(isinstance(saved, dict) and saved.keys() == reference.keys() and saved['preview_id'] == preview_id
+                        and all(isinstance(saved[field], str) for field in ('journal', 'root'))
+                        and location_key(saved['journal']) == location_key(journal)
+                        and location_key(saved['root']) == location_key(root), '补图恢复登记与记录不一致：' + str(journal))
+                if finished:
+                    marker.unlink()
+            elif not finished:
+                durable_json(marker, reference)
 
 
 _RETIRED = object()
@@ -113,14 +125,14 @@ def registered_drop_stage(path, preview_id):
             if reference is _RETIRED or reference['preview_id'] != preview_id:
                 continue
             root = Path(reference['root'])
-            if path.parent not in (root, root.parent):
+            if location_key(path.parent) not in (location_key(root), location_key(root.parent)):
                 continue
             journal = Path(reference['journal'])
             require(journal.is_absolute() and journal.name == 'drop-pending.json' and _drop_marker(journal) == marker,
                     '补图登记无法核对：' + str(marker))
             saved = load_json(journal)
             require(saved['preview_id'] == preview_id, '补图暂存登记与恢复记录不一致：' + str(journal))
-            if not saved.get('cleanup_complete') and Path(saved.get('stage', root.parent / path.name)) == path:
+            if not saved.get('cleanup_complete') and location_key(saved.get('stage', root.parent / path.name)) == location_key(path):
                 return True
     return False
 
@@ -146,7 +158,7 @@ def require_no_registered_drops(workspace, roots, *, allow_own=False):
             require(root.is_absolute() and journal.is_absolute() and journal.name == 'drop-pending.json'
                     and _drop_marker(journal) == marker, '补图恢复登记无法核对：' + str(marker))
             owner = journal.parent.parent
-            if allow_own and owner.name in {'sessions-v3', 'sessions-selected-v34'} and owner.parent == workspace:
+            if allow_own and owner.name in {'sessions-v3', 'sessions-selected-v34'} and workspace is not None and location_key(owner.parent) == location_key(workspace):
                 continue
             raise InputError(f'原图目录有未完成的补图恢复，请从原工作区继续并完成恢复。记录：{journal}')
 
@@ -159,9 +171,10 @@ def _rename_reference(path, record):
 
 def _same_rename_reference(saved, expected):
     return (isinstance(saved, dict) and saved.keys() == expected.keys()
-            and saved['record'] == expected['record'] and saved['signature'] == expected['signature']
+            and isinstance(saved['record'], str) and location_key(saved['record']) == location_key(expected['record'])
+            and saved['signature'] == expected['signature']
             and isinstance(saved['roots'], list) and all(isinstance(root, str) for root in saved['roots'])
-            and {Path(root) for root in saved['roots']} == {Path(root) for root in expected['roots']})
+            and {location_key(root) for root in saved['roots']} == {location_key(root) for root in expected['roots']})
 
 
 def track_rename(path, record):
@@ -169,22 +182,23 @@ def track_rename(path, record):
     status = record.get('status')
     journal = Path(path).resolve()
     directory = pending_directory()
-    marker = directory / (path_hash(journal) + '.rename-pending')
     if status in PENDING_RENAME_STATES:
         from rename_files import durable_json
 
         directory.mkdir(parents=True, exist_ok=True)
         reference = _rename_reference(journal, record)
-        with registry_transaction(marker):
-            if marker.is_file():
-                require(_same_rename_reference(load_json(marker), reference), '改名恢复登记与记录不一致：' + str(journal))
-            else:
-                durable_json(marker, reference)
-    elif status in COMPLETED_RENAME_STATES and marker.is_file():
+        with registry_transaction(directory / 'index'):
+            for marker in _registration_markers(directory, journal, '.rename-pending'):
+                if marker.is_file():
+                    require(_same_rename_reference(load_json(marker), reference), '改名恢复登记与记录不一致：' + str(journal))
+                else:
+                    durable_json(marker, reference)
+    elif status in COMPLETED_RENAME_STATES and directory.is_dir():
         try:
-            with registry_transaction(marker):
-                if marker.is_file() and _same_rename_reference(load_json(marker), _rename_reference(journal, record)):
-                    marker.unlink()
+            with registry_transaction(directory / 'index'):
+                for marker in _registration_markers(directory, journal, '.rename-pending'):
+                    if marker.is_file() and _same_rename_reference(load_json(marker), _rename_reference(journal, record)):
+                        marker.unlink()
         except (OSError, ValueError, KeyError, TypeError):
             # A complete journal remains authoritative if the marker is locked.
             pass
@@ -208,7 +222,8 @@ def require_no_registered_renames(workspace, roots, *, excluding=None):
             if not rename_roots_overlap(roots, marker_roots):
                 continue
             journal = Path(reference['record'])
-            if journal.parent.name == excluding and journal.parent.parent.parent == workspace:
+            if (journal.parent.name == excluding and workspace is not None
+                    and location_key(journal.parent.parent.parent) == location_key(workspace)):
                 continue
             message = f'原图目录有未完成的改名恢复，请从原工作区恢复批次 {journal.parent.name}。记录：{journal}'
             try:
@@ -225,7 +240,14 @@ def require_no_registered_renames(workspace, roots, *, excluding=None):
                 pass
 
 
-def overlaps(directory, key, ancestors, own):
+def _lock_keys(path):
+    # Both legacy formats must see an OS-locked owner for their own root spelling.
+    keys = {path_hash(p) for p in windows_spellings(path)}
+    keys.add(sha256(json.dumps(location_key(path)).encode('ascii')).hexdigest())
+    return keys
+
+
+def overlaps(directory, keys, ancestors, own):
     for marker in directory.glob('*.owner'):
         other = marker.stem
         if other in own:
@@ -235,7 +257,7 @@ def overlaps(directory, key, ancestors, own):
             if free:
                 marker.unlink()
                 continue
-        if other == key or other in ancestors or key in json.loads(marker.read_text(encoding='ascii')):
+        if other in keys or other in ancestors or keys.intersection(json.loads(marker.read_text(encoding='ascii'))):
             return True
     return False
 
@@ -247,31 +269,33 @@ def transaction(root, *, required=True):
     directory = active_directory()
     directory.mkdir(parents=True, exist_ok=True)
     canonical = Path(root).resolve()
-    key = path_hash(canonical)
-    ancestors = [path_hash(parent) for parent in canonical.parents]
+    keys = _lock_keys(canonical)
+    ancestors = {key for parent in canonical.parents for key in _lock_keys(parent)}
     own = getattr(_held, 'paths', None)
     if own is None:
         own = _held.paths = set()
-    if key in own:
+    if keys.intersection(own):
         yield True
         return
     registry = directory / 'owners.json'
-    marker = directory / (key + '.owner')
+    markers = [directory / (key + '.owner') for key in sorted(keys)]
     with ExitStack() as lease:
         with registry_transaction(registry):
-            claimed = not overlaps(directory, key, ancestors, own)
+            claimed = (not overlaps(directory, keys, ancestors, own) and
+                       all(lease.enter_context(file_claim(marker.with_suffix('.lock'))) for marker in markers))
             if claimed:
-                claimed = lease.enter_context(file_claim(marker.with_suffix('.lock')))
-            if claimed:
-                marker.write_text(json.dumps(ancestors), encoding='ascii')
+                evidence = json.dumps(sorted(ancestors))
+                for marker in markers:
+                    marker.write_text(evidence, encoding='ascii')
         if claimed:
-            own.add(key)
+            own.update(keys)
             try:
                 yield True
             finally:
-                own.remove(key)
+                own.difference_update(keys)
                 with registry_transaction(registry):
-                    marker.unlink(missing_ok=True)
+                    for marker in markers:
+                        marker.unlink(missing_ok=True)
         else:
             require(not required, '该原图目录正由另一个进程处理，请完成后刷新草稿再试')
             yield False

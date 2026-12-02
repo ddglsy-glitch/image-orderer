@@ -16,19 +16,25 @@ from stat import S_ISREG
 import subprocess
 import sys
 import threading
+import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from urllib.parse import parse_qs, quote, urlsplit
 
+from PIL import Image
+
+from image_validation import FORMAT_SUFFIXES
 from image_zip import InputError, load_json, require
 from launch_support import runtime_process_fields
 from pipeline_v3 import Pipeline
 from rename_files import durable_json
 from session_v3 import Sessions, VERSION, generated_component
+from task_journal import transaction
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
 SNAPSHOT_MEMORY_BYTES = 8 * 1024 * 1024
 
 
@@ -97,6 +103,7 @@ def native_picker():
 
 
 class LocalServer(ThreadingHTTPServer):
+    version = VERSION
     daemon_threads = True
     stopping = False
     active_requests = 0
@@ -154,6 +161,9 @@ class LocalServer(ThreadingHTTPServer):
         return False
 
 
+PREVIEW_FORMATS = {suffix: fmt for fmt, suffixes in FORMAT_SUFFIXES.items() for suffix in suffixes}
+
+
 class Handler(BaseHTTPRequestHandler):
     server: LocalServer
     protocol_version = "HTTP/1.0"
@@ -168,10 +178,47 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_page(self, template, version, **options):
         nonce = secrets.token_hex(24)
+        try:
+            options.update(self.desktop_resume())
+        except (OSError, ValueError, TypeError, KeyError):
+            options.update(lastSession=None, resumeWarning='上次打开的草稿记录暂时无法读取，可从最近任务继续。')
         boot = json.dumps(dict(token=self.server.token, version=version, **options)).replace("<", "\\u003c")
-        script = f'<script nonce="{nonce}">window.BOOT={boot};</script>'
+        script = f'<script nonce="{nonce}">window.BOOT={boot};</script><script src="/assets/desktop-session.js"></script>'
         self.send_data(template.replace("<!--BOOT-->", script), content_type="text/html; charset=utf-8",
                        cookie=True, script_nonce=nonce)
+
+    def desktop_resume(self, change=None):
+        sessions = self.server.sessions
+        family = self.server.version.rsplit('.', 1)[0]
+        path = sessions.workspace / 'desktop-resume' / (family + '.json')
+
+        def read():
+            try:
+                saved = load_json(path)['session_id']
+            except FileNotFoundError:
+                return {}
+            if saved is not None:
+                sessions.file(saved)
+            return {'lastSession': saved}
+
+        if change is None:
+            return read()
+        ending = change.get('end', False)
+        require(type(ending) is bool, '草稿导航请求无效')
+        sid = change['session_id']
+        draft = sessions.file(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with transaction(path):
+            if ending:
+                # Closing an older window must not clear a newer window's selection.
+                current = read()
+                if current.get('lastSession') not in (sid, None):
+                    return current
+            else:
+                require(draft.is_file(), '找不到这个任务，请从最近任务重新选择')
+            value = None if ending else sid
+            durable_json(path, {'session_id': value})
+            return {'lastSession': value}
 
     def send_data(self, value, code=200, content_type="application/json; charset=utf-8", *, filename=None, cookie=False,
                   script_nonce=None):
@@ -195,6 +242,30 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", "attachment; filename=order.json; filename*=UTF-8''" + quote(filename))
         self.end_headers()
         self.wfile.write(value)
+        if code >= 400 and self.command == "POST" and not getattr(self, "_body_started", False):
+            self.discard_rejected_body()
+
+    def discard_rejected_body(self):
+        # Closing with incoming POST bytes can reset the connection before the client sees the error.
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,8}", lengths[0]):
+            return
+        remaining = int(lengths[0])
+        if not 0 < remaining <= MAX_REQUEST_BYTES:
+            return
+        deadline = time.monotonic() + .5
+        try:
+            while remaining:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    break
+                self.connection.settimeout(wait)
+                chunk = self.rfile.read1(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass  # The denial has already been sent. The connection is closing.
 
     def send_order(self, value, state, label):
         directory = self.server.sessions.file(state["session_id"]).parent / "exports"
@@ -240,6 +311,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(size))
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -276,8 +348,9 @@ class Handler(BaseHTTPRequestHandler):
         require(has_header if write else has_header or has_cookie, "本机会话已失效，请通过启动器重新打开")
 
     def body(self):
+        self._body_started = True
         length = int(self.headers.get("Content-Length", "0"))
-        require(0 <= length <= 32 * 1024 * 1024, "请求数据过大")
+        require(0 <= length <= MAX_REQUEST_BYTES, "请求数据过大")
         value = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
         require(isinstance(value, dict), "请求格式无效")
         return value
@@ -334,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_page(template, VERSION)
                 return
             self.authenticate()
-            if url.path in {"/assets/order-model-v3.js", "/assets/app-v3.js"}:
+            if url.path in {"/assets/order-model-v3.js", "/assets/app-v3.js", "/assets/desktop-session.js"}:
                 self.send_data((ASSETS / Path(url.path).name).read_bytes(), content_type="text/javascript; charset=utf-8")
             elif url.path == "/api/health":
                 self.send_data({"version": VERSION, "workspace": str(self.server.sessions.workspace), "status": "ok"})
@@ -366,9 +439,17 @@ class Handler(BaseHTTPRequestHandler):
                     path = Path(row["source_path"])
                     resolved = path.resolve()
                     require(any(resolved.is_relative_to(base) for base in allowed), "图片超出任务范围")
+                    image_format = PREVIEW_FORMATS.get(path.suffix.lower())
+                    require(row.get("supported") is True and image_format, "此文件不支持图片预览")
                     self.read_image_snapshot(resolved, row, snapshot)
-                    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-                    self.send_stream(snapshot, row["size"], mime)
+                    try:
+                        # Registration verified the pixels; the hash and this header bind those bytes to their MIME type.
+                        with Image.open(snapshot, formats=(image_format,)) as image:
+                            require(image.format == image_format, "图片格式与扩展名不一致")
+                    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+                        raise InputError("图片格式与扩展名不一致或无法识别") from exc
+                    snapshot.seek(0)
+                    self.send_stream(snapshot, row["size"], "image/" + image_format.lower())
             elif url.path.startswith("/api/download/"):
                 with self.server.shutdown_protected_request():
                     parts = url.path.split("/")
@@ -392,6 +473,8 @@ class Handler(BaseHTTPRequestHandler):
             self.authenticate(write=True)
             data = self.body()
             path = urlsplit(self.path).path
+            if path == "/api/desktop-session":
+                return self.send_persistent(self.desktop_resume, data)
             if path == "/api/open-folder":
                 require(not self.server.sessions.busy, "请等待当前文件操作结束再选择目录")
                 require(self.server.picker_lock.acquire(blocking=False), "目录选择窗口已经打开")

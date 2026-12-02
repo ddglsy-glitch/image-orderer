@@ -108,8 +108,8 @@ def safe_source(root, relative):
     return path
 
 
-def validate_order(root, order, *, selected_files=False):
-    return _order_inputs(Path(root).resolve(), order, selected_files=selected_files, verify_files=True)
+def validate_order(root, order, *, selected_files=False, verify_files=True):
+    return _order_inputs(Path(root).resolve(), order, selected_files=selected_files, verify_files=verify_files)
 
 
 def legacy_inventory_only(root, order, *, verify_files=True, whole_directory=True):
@@ -191,11 +191,16 @@ def _order_inputs(root, order, *, selected_files=False, verify_files):
         path = safe_source(root, relative) if verify_files else _relative_source_path(root, relative)
         require(relative not in files, f"排序单重复源文件：{relative}")
         require(relative in inventory_only or path.suffix.lower() in photo_extensions, f"非图片文件：{relative}")
-        require(type(record.get("size")) is int and record["size"] >= 0
-                and (not verify_files or path.stat().st_size == record["size"]), f"源文件大小已变化：{relative}")
+        require(type(record.get("size")) is int and record["size"] >= 0, f"源文件大小已变化：{relative}")
         require(isinstance(record.get("sha256"), str)
                 and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]), f"缺少有效 SHA-256：{relative}")
-        require(not verify_files or relative in inventory_only or sha256(path) == record["sha256"], f"源文件内容已变化：{relative}")
+        if verify_files and relative not in inventory_only:
+            with open_source(path, record) as stream:
+                info = os.fstat(stream.fileno())
+                require(info.st_size == record["size"], f"源文件大小已变化：{relative}")
+                require(hashlib.file_digest(stream, "sha256").hexdigest() == record["sha256"], f"源文件内容已变化：{relative}")
+                if "file_id" in record:
+                    require(os.path.samestat(info, path.stat()), f"入包图片的身份已变化，请重新核对：{relative}")
         files[relative] = {**record, "source": path}
     if verify_files and not selected_files:
         from source_scan import recursive_files
@@ -560,6 +565,35 @@ def normalize_mapping(mapping, groups, *, other="本次未输出的颜色", lega
     return result
 
 
+def verify_v2_fallback(order, inferred):
+    """A historical sequence is valid unless a surviving mark contradicts its implied slot."""
+    if not inferred or order.get("kind") != "confirmed" or order.get("format_version") != 2:
+        return
+    message = "第 2 版确认单缺少槽位，顺排结果与原标记不一致。请重新导出清单，或打包时用 --slots 明确指定："
+    for rename in order.get("renames", []):
+        relative = rename["source"]
+        if relative not in inferred:
+            continue
+        if order.get("operation") != "order-and-rename" and "slot" not in rename and "color" not in rename:
+            continue  # A filename replacement alone does not confirm a slot.
+        color, position = inferred[relative]
+        slot = "MAIN" if position == 1 else f"PT{position - 1:02d}"
+        path = PurePosixPath(relative)
+        target = path.with_name(f"{color}-{position}{path.suffix}").as_posix()
+        require(rename.get("color", color) == color and rename.get("slot", slot) == slot
+                and rename.get("target") == target, message + relative)
+
+    ui = order.get("ui", {})
+    marks = ui.get("marks", []) if isinstance(ui, dict) else []
+    for item in marks:
+        if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str) or item[0] not in inferred:
+            continue
+        relative, mark = item
+        color, position = inferred[relative]
+        require(isinstance(mark, dict) and mark.get("color") == color and type(mark.get("position")) is int
+                and mark["position"] == position, message + relative)
+
+
 def make_plan(root, order, mapping, mode="full", slots=None, numbering="sequential", *, selected_files=False):
     from image_validation import require_image
 
@@ -567,7 +601,14 @@ def make_plan(root, order, mapping, mode="full", slots=None, numbering="sequenti
     for group in groups:
         for relative in group["order"]:
             require_image(files[relative]["source"])
-    return _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering)
+    plan = _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering)
+    if order["format_version"] == 2 and slots is None:
+        missing = {path for group in groups if "slots" not in group for path in group["order"]}
+        if missing:
+            inferred = {entry["source"]: (entry["color"], 1 if entry["slot"] == "MAIN" else int(entry["slot"][2:]) + 1)
+                        for entry in plan["entries"] if entry["source"] in missing}
+            verify_v2_fallback(order, inferred)
+    return plan
 
 
 def _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering, *, legacy_color_match=False):
@@ -640,25 +681,51 @@ def split_entries(entries, max_files=MAX_FILES, max_bytes=MAX_BYTES):
     return batches
 
 
-def _same_created_file(path, created):
-    try:
-        current = path.lstat()
-    except FileNotFoundError:
-        return False
-    return (os.path.samestat(created, current)
-            and getattr(created, 'st_birthtime_ns', None) == getattr(current, 'st_birthtime_ns', None))
+@contextmanager
+def _tracked_archive_writer(path, created):
+    from picture_move import open_new_writer
+
+    with open_new_writer(path) as stream:
+        created[path] = None
+        try:
+            yield stream
+        finally:
+            # Fingerprint even an incomplete archive on the original writer's handle.
+            stream.flush()
+            stream.seek(0)
+            info = os.fstat(stream.fileno())
+            created[path] = {'file_id': [info.st_dev, info.st_ino], 'birthtime_ns': getattr(info, 'st_birthtime_ns', None),
+                             'size': info.st_size, 'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()}
 
 
-def _discard_created_archives(created):
-    for path, identity in created.items():
-        if _same_created_file(path, identity):
-            path.unlink(missing_ok=True)
+def _discard_created_archives(created, error):
+    from picture_move import remove_file_verified
+
+    retained = []
+    for path, receipt in created.items():
+        try:
+            if receipt is None:
+                if os.path.lexists(path):
+                    retained.append(str(path))
+            else:
+                remove_file_verified(path, receipt)
+        except FileNotFoundError:
+            if os.path.lexists(path):
+                retained.append(str(path))
+        except (OSError, ValueError):
+            retained.append(str(path))
+    created.clear()
+    if retained:
+        return InputError(f"{error}。无法核验或清理的 ZIP 已保留：" + "、".join(retained))
+    return error
 
 
 def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, max_bytes=MAX_BYTES,
                    created_files=None):
     """Write verified flat ZIPs into a caller-owned directory from resolved sources."""
-    directory = Path(directory)
+    from picture_move import move_picture_verified, remove_file_verified
+
+    directory = Path(directory).resolve()
     batches = split_entries(entries, max_files, max_bytes)
     created = {} if created_files is None else created_files
     packages = []
@@ -667,8 +734,7 @@ def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, m
             archive = directory / f"images-{index:03d}.zip"
             temporary = directory / f"images-{index:03d}.zip.partial"
             require(not archive.exists() and not archive.is_symlink() and not temporary.exists(), "ZIP 输出名已存在")
-            with temporary.open("x+b") as output:
-                identity = created[temporary] = os.fstat(output.fileno())
+            with _tracked_archive_writer(temporary, created) as output:
                 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as target:
                     for entry in batch:
                         path = Path(resolve_source(entry))
@@ -680,29 +746,27 @@ def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, m
                                 dst.write(chunk)
                         require(digest.hexdigest() == entry["sha256"] and count == entry["size"],
                                 f"打包过程中源文件变化：{entry['source']}")
-            require(_same_created_file(temporary, identity), "临时 ZIP 已被替换，已保留")
-            require(temporary.stat().st_size < max_bytes, "ZIP 实际大小超过上限")
-            with zipfile.ZipFile(temporary) as check:
-                require(check.namelist() == [e["target"] for e in batch], "ZIP 文件清单校验失败")
-                for entry in batch:
-                    with check.open(entry["target"]) as stream:
-                        require(hashlib.file_digest(stream, "sha256").hexdigest() == entry["sha256"],
-                                f"ZIP 内容校验失败：{entry['target']}")
-            require(_same_created_file(temporary, identity), "临时 ZIP 已被替换，已保留")
+                require(output.tell() < max_bytes, "ZIP 实际大小超过上限")
+                with zipfile.ZipFile(output) as check:
+                    require(check.namelist() == [e["target"] for e in batch], "ZIP 文件清单校验失败")
+                    for entry in batch:
+                        with check.open(entry["target"]) as stream:
+                            require(hashlib.file_digest(stream, "sha256").hexdigest() == entry["sha256"],
+                                    f"ZIP 内容校验失败：{entry['target']}")
+            receipt = created[temporary]
             if os.name == 'nt':
-                temporary.rename(archive)
-                created[archive] = identity
+                move_picture_verified(temporary, archive, receipt)
             else:
                 os.link(temporary, archive)
-                created[archive] = identity
-                temporary.unlink()
+                created[archive] = receipt
+                remove_file_verified(temporary, receipt)
+            created[archive] = receipt
             del created[temporary]
-            packages.append({"name": archive.name, "images": len(batch), "bytes": archive.stat().st_size,
-                             "sha256": sha256(archive)})
+            packages.append({"name": archive.name, "images": len(batch), "bytes": receipt["size"],
+                             "sha256": receipt["sha256"]})
         return packages
-    except Exception:
-        _discard_created_archives(created)
-        raise
+    except Exception as exc:
+        raise _discard_created_archives(created, exc)
 
 
 def legacy_package_publication(workspace, order, plan):
@@ -772,10 +836,10 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
             report["status"] = "passed"
             write_json(report_path, report)
     except Exception as exc:
-        _discard_created_archives(created)
-        report.update(status="failed", error=str(exc), packages=[])
+        error = _discard_created_archives(created, exc)
+        report.update(status="failed", error=str(error), packages=[])
         write_json(report_path, report)
-        raise
+        raise error
     return job, report
 
 

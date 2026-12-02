@@ -151,7 +151,7 @@ $('prep-preview').onclick=guarded(async()=>{
   const p=await api('/api/prep-preview',body);if(epoch!==T33.prepEpoch||!$('prep-dialog').open)return notice('准备条件已更改，请重新预览');T33.prepPreview=p;
   if (window.drawPreparationPreview34) window.drawPreparationPreview34(p); else {
   $('prep-summary').textContent=`${mode==='merge'?'复制合并':'原文件加后缀'}：${p.rows.length} 张图片；跳过 ${p.skipped_non_images} 个非图片文件。\n源目录：${p.sources.join('\n')}\n结果：${p.destination}\n${mode==='merge'?'同名自动避让，内容相同也全部保留。':'本次将修改文件名；颜色、槽位和图片字节保持。'}`;
-  if (p.merge_product_warning) $('prep-summary').textContent += '\n' + p.merge_product_warning;
+  if (p.merge_product_warning || p.catalog_warning) $('prep-summary').textContent += '\n' + (p.merge_product_warning || p.catalog_warning);
   $('prep-rows').innerHTML=p.rows.map(r=>`<tr><td>${esc(r.source)}</td><td>${esc(r.destination)}</td></tr>`).join('');
   }$('prep-table').hidden=false;$('prep-execute').disabled=false;$('prep-execute').textContent=mode==='merge'?'确认合并副本':'确认加后缀';
  }finally{busy(false);}

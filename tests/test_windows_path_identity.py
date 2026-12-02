@@ -1,0 +1,299 @@
+"""Exercise ordinary and extended Windows paths against the same disposable sources."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', Path(__file__).resolve().parents[1] / 'app/scripts'))
+sys.path.insert(0, str(SCRIPTS))
+from catalog_v31 import Reports
+from image_zip import InputError
+from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
+from rename_files import durable_json
+import root_journal
+from session_v3 import archive_directory
+from session_v34 import Sessions
+from task_journal import file_claim
+
+
+def extended(path):
+    value = str(path.absolute())
+    return Path('\\\\?\\UNC\\' + value[2:] if value.startswith('\\\\') else '\\\\?\\' + value)
+
+
+def legacy_hash(path):
+    return hashlib.sha256(str(path.resolve()).casefold().encode('utf8')).hexdigest()
+
+
+@unittest.skipUnless(os.name == 'nt', 'Win32 namespace alias')
+class WindowsPathIdentityTests(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory())
+        self.base = Path(temp).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'coordination')))
+        self.source = self.base / 'ME42'
+        self.other = self.base / 'ME420'
+        self.output = self.base / 'delivery'
+        self.sub = self.source / 'sub'
+        self.sub.mkdir(parents=True)
+        self.other.mkdir()
+        self.output.mkdir()
+        self.photo = self.source / 'Red 01.png'
+        Image.new('RGB', (4, 5), 'red').save(self.photo)
+        (self.other / self.photo.name).write_bytes(self.photo.read_bytes())
+        self.sessions = Sessions(self.base / 'workspace')
+        self.pipeline = Pipeline(self.sessions)
+        report = self.base / 'catalog.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tB000000001\n', encoding='utf8')
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+        self.sid = self.sessions.open_root(self.source)['session_id']
+
+    def test_frozen_output_and_merge_ranges(self):
+        archive = archive_directory(self.source)
+        archive.mkdir()
+        before = self.photo.read_bytes()
+        for destination in (extended(self.source), extended(self.sub), extended(archive),
+                            extended(self.sub.with_name('SUB'))):
+            self.assertTrue(destination.is_dir())
+            for prepare in (self.pipeline.prepare, self.pipeline.exports.prepare):
+                with self.subTest(destination=destination, kind=prepare), self.assertRaisesRegex(InputError, '原图和备用目录之外'):
+                    prepare(self.sid, 'images', output_root=destination)
+        prep = Preparation(self.sessions, self.pipeline)
+        for roots, output, error in (([self.source, extended(self.source)], self.output, '源目录重复'),
+                                     ([extended(self.sub), self.source], self.output, '源目录互相包含'),
+                                     ([self.source, self.other], extended(self.sub), '源目录之外')):
+            with self.subTest(roots=roots, output=output), self.assertRaisesRegex(InputError, error):
+                prep.prepare('merge', sources=roots, output_root=output)
+        # Simulate a saved pre-fix preview approved with an output folder inside the source.
+        safe = prep.prepare('merge', sources=[self.source, self.other], output_root=self.output)
+        old_output = extended(self.sub)
+        old_final = old_output / Path(safe['destination']).name
+        historical = dict(safe, output_root=str(old_output), destination=str(old_final),
+                          rows=[{**row, 'destination': str(old_final / Path(row['destination']).name)}
+                                for row in safe['rows']])
+        historical.pop('output_root_id', None)
+        durable_json(prep.plans / (safe['preview_id'] + '.json'), historical)
+        with self.assertRaises(InputError):
+            prep.start(safe['preview_id'], background=False)
+        self.assertEqual(self.photo.read_bytes(), before)
+        self.assertFalse(list(self.sub.iterdir()))
+        slot = self.pipeline.exports.prepare(self.sid, 'images', output_root=extended(self.other))
+        done = self.pipeline.start(slot['preview_id'], background=False)
+        self.assertEqual(done['status'], 'images-ready', done)
+        self.assertEqual((Path(done['images_dir']) / 'B000000001.MAIN.png').read_bytes(), before)
+
+    def test_alias_lease_blocks_parent_child_and_new_suffix_in_both_directions(self):
+        missing = self.sub / 'later' / 'new'
+        paths = [self.source, self.sub, extended(missing), extended(self.other)]
+        check = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from root_journal import transaction
+results = []
+for path in sys.argv[2:]:
+    with transaction(path, required=False) as owned:
+        results.append(owned)
+print(json.dumps(results))
+"""
+        def claims():
+            out = subprocess.check_output([sys.executable, '-B', '-c', check, str(SCRIPTS), *map(str, paths)], timeout=15)
+            return json.loads(out)
+        for held in (extended(self.source), extended(self.sub.with_name('SUB')), missing):
+            with self.subTest(held=held), root_journal.transaction(held):
+                self.assertEqual(claims(), [False, False, False, True])
+        with root_journal.transaction(extended(missing)):
+            missing.mkdir(parents=True)
+            self.assertEqual(claims(), [False, False, False, True])
+        self.assertEqual(claims(), [True] * 4)
+
+    def test_manual_product_through_both_spellings_and_scoped_drops(self):
+        from drops_v34 import Drops
+        from session_v3 import path_key
+
+        report = self.base / 'two-products.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tB000000001\nME91-Red-M\tB000000091\n', encoding='utf8')
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+        drops = Drops(self.sessions)
+        for i in range(2):
+            folder = self.base / f'ME42 view {i}'
+            folder.mkdir()
+            front = folder / 'Red 01.png'
+            other = folder / 'Red 02.png'
+            front.write_bytes(self.photo.read_bytes())
+            Image.new('RGB', (6, 5), 'pink').save(other)
+            first, alternate = (folder, extended(folder)) if i == 0 else (extended(folder), folder)
+            state = self.sessions.open_root(first)
+            sid = state['session_id']
+            self.assertEqual(state['product'], 'ME42')
+            self.sessions.confirm_product(sid, 'ME91')
+            show = drops.preview([str(alternate)])
+            self.assertEqual(show['kind'], 'resume')
+            self.assertEqual(show['recent']['session_id'], sid)
+            resumed = drops.apply(show['preview_id'], 'resume')['session']
+            self.assertEqual((resumed['session_id'], resumed['product']), (sid, 'ME91'))
+            selected = drops.preview([str(alternate / front.name), str(first / other.name)])
+            self.assertEqual((selected['kind'], selected['copy_count']), ('select', 0))
+            subset = drops.apply(selected['preview_id'])['session']
+            self.assertEqual((subset['input_mode'], subset['product'], len(subset['files'])), ('selected-files', 'ME91', 2))
+            one = drops.apply(drops.preview([str(alternate / other.name)])['preview_id'])['session']
+            self.assertEqual((one['product'], len(one['files'])), ('ME91', 1))
+            for opened in (one, self.sessions.open_root(alternate)):
+                self.assertEqual(opened['product'], 'ME91')
+                plan = self.pipeline.exports.prepare(opened['session_id'], 'images', output_root=self.output)
+                task = self.pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(task['status'], 'images-ready', task)
+                self.assertEqual([p.name for p in Path(task['images_dir']).iterdir()], ['B000000091.MAIN.png'])
+
+            new = alternate / 'Red 03.png'
+            key = path_key(first / new.name)
+            self.assertEqual(path_key(new), key)
+            new.write_bytes(self.photo.read_bytes())
+            appended = drops.preview([str(alternate)], sid)
+            self.assertEqual((appended['copy_count'], appended['added_count'], appended['duplicates']), (0, 1, 2))
+            current = drops.apply(appended['preview_id'])['session']
+            added = [r for r in current['files'] if path_key(r['source_path']) == key]
+            self.assertEqual(len(added), 1)
+            self.assertEqual(added[0]['source_path'], str(first / new.name))
+            self.assertIsNone(added[0]['position'])
+            new.rename(new.with_name('renamed.png'))
+            self.assertEqual(path_key(new), key)
+            self.assertEqual(path_key(first / new.name), key)
+
+    def test_source_cannot_contain_workspace_through_its_other_spelling(self):
+        from drops_v34 import Drops
+
+        drops = Drops(self.sessions)
+        original = self.sessions.file(self.sid).read_bytes()
+        beside_workspace = self.base / 'extra.png'
+        beside_workspace.write_bytes(self.photo.read_bytes())
+        previews = self.sessions.workspace / 'drop-previews-v34'
+        for root in (self.base, extended(self.base), extended(self.sessions.workspace)):
+            for call in (lambda: self.sessions.open_root(root), lambda: drops.preview([str(root)]),
+                         lambda: drops.preview([str(root)], self.sid)):
+                with self.subTest(root=root), self.assertRaisesRegex(InputError, '包含工作流自身'):
+                    call()
+        with self.assertRaisesRegex(InputError, '包含工作流自身'):
+            drops.preview([str(extended(beside_workspace))])
+        self.assertEqual(list(previews.glob('*.json')), [])
+        self.assertEqual(self.sessions.file(self.sid).read_bytes(), original)
+        self.assertEqual(drops.preview([str(extended(self.other))])['kind'], 'open')
+
+
+    def test_shared_rename_rebinds_each_draft_using_its_own_namespace(self):
+        ordinary = self.sessions.load(self.sid)
+        alternate = self.sessions.open_root(extended(self.source))
+        arc_sid = alternate['session_id']
+        name = self.photo.name
+        before = self.photo.read_bytes()
+        batch = self.pipeline.prepare(arc_sid, 'organize')
+        completed = self.pipeline.start(batch['preview_id'], background=False)
+        self.assertEqual(completed['status'], 'organized', completed)
+
+        def assert_drafts(filename):
+            for saved in (ordinary, alternate):
+                current = self.sessions.load(saved['session_id'])
+                row, = current['files']
+                self.assertEqual(row['source_path'], str(Path(saved['root']) / filename))
+                self.assertEqual((row['id'], row['file_id'], row['position']),
+                                 (saved['files'][0]['id'], saved['files'][0]['file_id'], 1))
+                self.sessions.verify(current)
+                self.assertEqual(Path(row['source_path']).read_bytes(), before)
+
+        assert_drafts('Red-1.png')
+        self.pipeline.undo(completed['task_id'])
+        assert_drafts(name)
+        prep = Preparation(self.sessions, self.pipeline)
+        plan = prep.prepare('suffix', root=self.source, suffix='-large')
+        result = prep.start(plan['preview_id'], background=False)
+        self.assertEqual(result['status'], 'renamed', result)
+        assert_drafts(self.photo.stem + '-large.png')
+        prep.undo(result['task_id'])
+        assert_drafts(name)
+
+    def test_alias_local_photo_from_old_copy_preview_requires_a_fresh_drop(self):
+        from drops_v34 import Drops
+        drops = Drops(self.sessions)
+        added = self.source / 'Red 02.png'
+        added.write_bytes(self.photo.read_bytes())
+        preview = drops.preview([str(extended(added))], self.sid)
+        self.assertEqual(preview['copy_count'], 0)
+        file = self.sessions.workspace / 'drop-previews-v34' / (preview['preview_id'] + '.json')
+        old = json.loads(file.read_text(encoding='utf8'))
+        destination = self.source / ('补图-' + old['preview_id'][:10])
+        row, = old['rows']
+        old.update(copy_count=1, copy_to=str(destination))
+        row.update(source_path=str(extended(added)), copy=True, destination=str(destination / added.name))
+        durable_json(file, old)
+        draft = self.sessions.file(self.sid).read_bytes()
+        with self.assertRaisesRegex(InputError, '请重新拖入'):
+            drops.apply(preview['preview_id'])
+        self.assertFalse(destination.exists())
+        self.assertEqual(self.sessions.file(self.sid).read_bytes(), draft)
+
+
+    def test_existing_v1_owners_and_pending_markers(self):
+        active = root_journal.active_directory()
+        active.mkdir(parents=True, exist_ok=True)
+        for spelling in (self.source, extended(self.source)):
+            marker = active / (legacy_hash(spelling) + '.owner')
+            with file_claim(marker.with_suffix('.lock')) as locked:
+                self.assertTrue(locked)
+                marker.write_text(json.dumps([legacy_hash(p) for p in spelling.parents]), encoding='ascii')
+                with root_journal.transaction(extended(self.sub) if spelling == self.source else self.sub, required=False) as owned:
+                    self.assertFalse(owned)
+                marker.unlink()
+        # An older process checking only its literal hashes must also see the new owner's OS lock.
+        with root_journal.transaction(self.source):
+            for spelling in (self.source, extended(self.source)):
+                marker = active / (legacy_hash(spelling) + '.owner')
+                self.assertTrue(marker.is_file())
+                self.assertIn(legacy_hash(spelling.parent), json.loads(marker.read_text(encoding='ascii')))
+                with file_claim(marker.with_suffix('.lock')) as free:
+                    self.assertFalse(free)
+
+        for alias_first in (True, False):
+            root = extended(self.source) if alias_first else self.source
+            opposite = self.source if alias_first else extended(self.source)
+            for kind in ('drop', 'rename'):
+                folder = self.base / kind
+                folder.mkdir(exist_ok=True)
+                path = folder / ('drop-pending.json' if kind == 'drop' else 'organize-record.json')
+                original = extended(path) if alias_first else path
+                alternate = path if alias_first else extended(path)
+                record = {'root': str(root), 'entries': [], 'status': 'moving'}
+                original.write_text(json.dumps(record), encoding='utf8')
+                if kind == 'drop':
+                    directory = root_journal.state_directory() / 'pending-drops-v1'
+                    reference = {'journal': str(original), 'root': str(root), 'preview_id': 'synthetic'}
+                    scan = root_journal.require_no_registered_drops
+                else:
+                    directory = root_journal.pending_directory()
+                    reference = root_journal._rename_reference(original, record)
+                    scan = root_journal.require_no_registered_renames
+                directory.mkdir(exist_ok=True)
+                marker = directory / (legacy_hash(original) + f'.{kind}-pending')
+                marker.write_text(json.dumps(reference), encoding='utf8')
+                with self.subTest(kind=kind, alias_first=alias_first):
+                    scan(None, [self.other])
+                    for overlap in (opposite.parent, opposite, opposite / 'missing' / 'child'):
+                        with self.assertRaisesRegex(InputError, '有未完成'):
+                            scan(None, [overlap])
+                    if kind == 'drop':
+                        root_journal.track_drop(alternate, opposite, 'synthetic', finished=True)
+                    else:
+                        root_journal.track_rename(alternate, dict(record, status='applied'))
+                    self.assertFalse(marker.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

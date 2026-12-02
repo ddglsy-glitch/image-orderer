@@ -12,6 +12,7 @@ import uuid
 
 from archive_stage import partial_file_identity
 from image_zip import InputError, PHOTO_EXT, load_json, require, sha256
+from path_identity import in_named_tree, inside_any, location_key, named_path, same_named_location
 from picture_move import open_stable_reader, remove_empty_directory_verified, remove_file_verified
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
@@ -24,7 +25,7 @@ from task_journal import rename_roots_overlap
 
 def _add_path(found, path):
     previous = found.setdefault(path_key(path), path)
-    require(str(previous) == str(path), f'无法区分两个拖入路径，请修改名称后重新拖入：{previous}、{path}')
+    require(str(previous) == str(path) or same_named_location(previous, path), f'无法区分两个拖入路径，请修改名称后重新拖入：{previous}、{path}')
 
 
 def _inputs(values, workspace):
@@ -38,9 +39,9 @@ def _inputs(values, workspace):
             # Keep the Explorer entry as the working file, including its link name.
             # Following a leaf link here can register its target for a later rename.
             selected = supplied.parent.resolve(strict=True) / supplied.name
-            require(path.is_relative_to(selected.parent), '图片链接指向所选图片目录之外：' + str(selected))
+            require(in_named_tree(path, selected.parent), '图片链接指向所选图片目录之外：' + str(selected))
             path = selected
-        require(not workspace.is_relative_to(path), '请选择商品图片目录，不能包含工作流自身')
+        require(not path.is_dir() or not inside_any(workspace, [path]), '请选择商品图片目录，不能包含工作流自身')
         require(path.is_dir() or path.is_file() and path.suffix.lower() in PHOTO_EXT, '不支持此拖入项目：' + path.name)
         _add_path(result, path)
     return list(result.values())
@@ -71,7 +72,7 @@ def _registered_sources(state):
     # that has been renamed or archived is only provenance; its old name
     # is available for a different image.
     external = [origin for row in files if (origin := row.get('drop_origin'))
-                and not Path(origin['source_path']).is_relative_to(root)]
+                and not in_named_tree(origin['source_path'], root)]
     return external + files
 
 
@@ -122,7 +123,7 @@ def _skipped_external_sources(plan, photos, state):
     require(len(skipped) == plan['duplicates'] and all(path_key(path) in recorded for path in skipped),
             '旧拖入预览的重复图片无法核验，请重新拖入')
     root = Path(plan['root'])
-    return [_source_snapshot(path, recorded[path_key(path)]) for path in skipped if not path.is_relative_to(root)]
+    return [_source_snapshot(path, recorded[path_key(path)]) for path in skipped if not in_named_tree(path, root)]
 
 
 def _verify_skipped_sources(rows, allowed):
@@ -141,7 +142,7 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
     by_path = {path_key(row['source_path']): row for row in recorded}
     by_identity = {tuple(row['file_id']): row for row in recorded}
     reserved = {p.name.casefold() for p in root.iterdir()} if root.exists() else set()
-    reserved.update(p.name.casefold() for p in paths if p.is_relative_to(root))
+    reserved.update(p.name.casefold() for p in paths if in_named_tree(p, root))
     reserved.update(Path(row['source_path']).name.casefold() for row in state['files'])
     data = sessions.catalog(state.get('catalog_version'))
     product_colors = list(data['products'].get(state.get('product', ''), {}).get('colors', {}))
@@ -154,7 +155,7 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
         collision = '多条路径指向同一文件：' + str(path)
         require(uid not in seen, collision)
         seen.add(uid)
-        external = not path.is_relative_to(root)
+        external = not in_named_tree(path, root)
         old = by_path.get(path_key(path))
         previous = None
         if old is None and uid in by_identity:
@@ -162,7 +163,7 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
             previous = Path(old['source_path'])
             # A moved external original is still a duplicate of its working copy.
             # A live alias or a second path to a local working copy is ambiguous.
-            require(external and not previous.is_relative_to(root) and _missing_path(previous), collision)
+            require(external and not in_named_tree(previous, root) and _missing_path(previous), collision)
         if old:
             require(uid == tuple(old['file_id']) and path.stat().st_size == old['size'] and sha256(path) == old['sha256'],
                     '原图片缺失或已被替换：' + str(path))
@@ -174,6 +175,8 @@ def _additions(paths, state, sessions, copy_to, *, new_copies=False):
                 skipped_sources.append(snapshot)
             continue
         local = not new_copies and not external
+        if local:
+            path = root / named_path(path).relative_to(named_path(root))
         row = scan_photo(path, root if local else path.parent, known)
         destination = path
         if not local:
@@ -201,8 +204,8 @@ def _product_conflicts(inputs, rows, state, sessions):
         # A recursive drop can contain a different, independently
         # confirmed product inside the directory the user dropped.
         for item, root in source_paths:
-            if path.is_relative_to(item):
-                roots.update(parent for parent in path.parents if parent.is_relative_to(root))
+            if in_named_tree(path, item):
+                roots.update(parent for parent in path.parents if in_named_tree(parent, root))
     catalog = sessions.catalog(state['catalog_version'])
     products = {root: sessions.supplement_source_product(root, catalog) for root in roots}
     products.update(sessions.registered_supplement_sources(rows))
@@ -211,7 +214,7 @@ def _product_conflicts(inputs, rows, state, sessions):
     photos = [Path(row['source_path']) for row in rows]
     unconfirmed = [photo for photo in photos if path_key(photo) not in claims]
     evidence = {(root, product, version) for root, (product, version) in products.items()
-                if product and any(photo.is_relative_to(root) for photo in unconfirmed)}
+                if product and any(in_named_tree(photo, root) for photo in unconfirmed)}
     for photo in photos:
         claim = claims.get(path_key(photo))
         if claim and claim['product']:
@@ -232,7 +235,7 @@ def _paths_for_copy(sessions, plan, *, legacy=False):
     root, token = Path(plan['root']), plan['preview_id']
     final = Path(plan['copy_to'])
     if plan.get('new_copies'):
-        require(final == root and final.parent == sessions.workspace / 'drop-imports-v34' and final.name.endswith(token[:10]),
+        require(final == root and same_named_location(final.parent, sessions.workspace / 'drop-imports-v34') and final.name.endswith(token[:10]),
                 '副本目录记录不匹配')
     else:
         require(final == root / ('补图-' + token[:10]), '补图目录记录不匹配')
@@ -395,7 +398,7 @@ def recover_pending_for_roots(sessions, roots, *, sources=None, orphans_only=Fal
                     continue
                 matches_root = rename_roots_overlap(roots, [root])
                 matching_import = (sources is not None and not draft.exists()
-                                   and set(map(Path, plan['paths'])) == sources)
+                                   and set(map(named_path, plan['paths'])) == set(map(named_path, sources)))
                 if not (matches_root or matching_import):
                     continue
             except (OSError, ValueError, KeyError, TypeError):
@@ -469,13 +472,17 @@ class Drops:
             folder = inputs[0] if not session_id and len(inputs) == 1 and inputs[0].is_dir() else None
             recent = s.find_folder(folder) if folder else None
             folder_file_id = identity(folder) if folder else None
+            selected_files = not session_id and all(
+                p.is_file() and same_named_location(p.parent, inputs[0].parent) for p in inputs)
+            if selected_files:
+                s.source_directory(inputs[0].parent)
             photos = _photos(inputs)
             require(photos or recent, '拖入范围没有可识别的图片文件')
             if folder:
                 require(identity(folder) == folder_file_id, '拖入目录在读取期间已变化，请重新拖入')
                 plan.update(kind='resume' if recent else 'open', root=str(folder), recent=recent,
                             session_id=uuid.uuid4().hex, added_count=len(photos), folder_file_id=folder_file_id)
-            elif not session_id and all(p.is_file() and p.parent == inputs[0].parent for p in inputs):
+            elif selected_files:
                 plan.update(kind='select', root=str(inputs[0].parent), session_id='sel-' + uuid.uuid4().hex,
                             added_count=len(photos))
             else:
@@ -488,7 +495,7 @@ class Drops:
                     copy_to = root / ('补图-' + token[:10])
                     plan.update(kind='append', revision=state['revision'])
                     # The generated batch directory must not be included recursively in the dragged source.
-                    require(not any(p.is_dir() and root != p and root.is_relative_to(p) for p in inputs),
+                    require(not any(p.is_dir() and location_key(root) != location_key(p) and inside_any(root, [p]) for p in inputs),
                             '拖入范围包含当前原图目录，请只拖需要补充的文件夹')
                 else:
                     recover_pending_for_roots(s, (), sources=set(inputs))
@@ -546,7 +553,7 @@ class Drops:
                     require(recent and recent['session_id'] == previous_id, '原目录的待恢复草稿已变化，请重新拖入目录')
                     saved = read_draft_record(s.file(previous_id))
                     saved_folder = saved.get('root_file_id')
-                    require(Path(saved['root']) == root and (saved_folder is None or saved_folder == identity(root)),
+                    require(named_path(saved['root']) == named_path(root) and (saved_folder is None or saved_folder == identity(root)),
                             '原图目录与草稿记录不一致或已被替换')
                     state = s.load(previous_id)
                     photos = _photos([root])
@@ -577,6 +584,9 @@ class Drops:
                 raise InputError('拖入原路径已变化，请重新拖入') from exc
             require(list(map(str, photos)) == plan['inventory'], '拖入目录内容已变化，请重新拖入')
             if kind == 'append' or plan.get('new_copies'):
+                if kind == 'append':
+                    require(all(row['copy'] == (not in_named_tree(row['source_path'], root)) for row in plan['rows']),
+                            '补图原目录与旧预览的复制范围不一致，请重新拖入')
                 if state:
                     require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
                     require(state['revision'] == plan['revision'], '排图已变化，请重新拖入')

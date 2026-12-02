@@ -54,6 +54,7 @@ class ZipDownloadStatus:
 
 
 class LocalServer(legacy.LocalServer):
+    version = VERSION
     def __init__(self, workspace, *, port=0, picker=None, token=None):
         self.sessions = Sessions(workspace)
         self.pipeline = Pipeline(self.sessions)

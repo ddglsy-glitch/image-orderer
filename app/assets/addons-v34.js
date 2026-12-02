@@ -205,6 +205,7 @@ function drawPreparationPreview34(plan) {
   $('prep-summary').textContent = merge
     ? `${plan.sources.length} 个源文件夹 · 复制 ${plan.rows.length} 张图片 · ${changed} 张避让重名 · 跳过 ${plan.skipped_non_images} 个非图片文件\n合并目录 ${plan.destination}`
     : `将给 ${changed} 张图片加后缀 · 跳过 ${plan.skipped_non_images} 个非图片文件\n原图目录 ${plan.sources[0]}`;
+  if (!merge && plan.catalog_warning) $('prep-summary').textContent += '\n' + plan.catalog_warning;
   if (merge && Object.hasOwn(plan, 'merge_product')) {
     const candidates = plan.merge_product_candidates || [];
     const hint = candidates.length ? `（来源款号：${candidates.join('、')}）` : '';
@@ -707,7 +708,8 @@ $('end-session').onclick = guarded(async () => {
     await scopeQueue.catch(()=>{});
     if (!await flushBeforeLeaving()) return;
     const conflict = S.session.save_conflict;
-    localStorage.removeItem('glassbox-v32-last');
+    await window.desktopDraft?.ended(S.session.session_id);
+    try { localStorage.removeItem('glassbox-v32-last'); } catch {}
     S.session = null;
     S.files = []; S.extra = []; S.history = [];
     S.active = null; S.job = null; S.preview = null; S.checked.clear(); S.failed.clear();

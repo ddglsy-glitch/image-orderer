@@ -1,6 +1,6 @@
 """Move an approved original using its recorded identity and contents."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import os
 from stat import S_ISDIR, S_ISREG
@@ -16,8 +16,13 @@ if os.name == 'nt':
     import msvcrt
 
     GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    CREATE_NEW = 1
     DELETE = 0x00010000
     FILE_SHARE_READ = 1
+    FILE_SHARE_WRITE = 2
+    FILE_READ_ATTRIBUTES = 0x0080
+    FILE_TRAVERSE = 0x0020
     OPEN_EXISTING = 3
     FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
     FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
@@ -68,15 +73,21 @@ def _windows_error(source, destination):
 
 
 @contextmanager
-def _windows_handle(source, *, directory=False, read_only=False):
+def _windows_handle(source, *, directory=False, read_only=False, create=False):
     flags = FILE_FLAG_OPEN_REPARSE_POINT | (FILE_FLAG_BACKUP_SEMANTICS if directory else 0)
     access = GENERIC_READ if read_only else GENERIC_READ | DELETE
-    handle = _open_file(_extended_path(source), access, FILE_SHARE_READ,
-                        None, OPEN_EXISTING, flags, None)
+    share = FILE_SHARE_READ
+    if directory and read_only:
+        # Attribute-only opens do not participate in Windows share checks.
+        access, share = FILE_READ_ATTRIBUTES | FILE_TRAVERSE, FILE_SHARE_READ | FILE_SHARE_WRITE
+    if create:
+        access = GENERIC_READ | GENERIC_WRITE
+    handle = _open_file(_extended_path(source), access, share,
+                        None, CREATE_NEW if create else OPEN_EXISTING, flags, None)
     if handle == INVALID_HANDLE_VALUE:
         raise _windows_error(source, source)
     try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        fd = msvcrt.open_osfhandle(handle, (os.O_RDWR if create else os.O_RDONLY) | os.O_BINARY)
     except OSError:
         _close(handle)
         raise
@@ -86,6 +97,17 @@ def _windows_handle(source, *, directory=False, read_only=False):
         yield handle, fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def open_new_writer(path):
+    """Create a new file and exclude other writers through the final content receipt on Windows."""
+    if os.name == 'nt':
+        with _windows_handle(path, create=True) as (_, fd), os.fdopen(fd, 'w+b', closefd=False) as stream:
+            yield stream
+    else:
+        with path.open('x+b') as stream:
+            yield stream
 
 
 @contextmanager
@@ -136,6 +158,17 @@ def _delete_windows_handle(handle, path):
     delete = ctypes.c_ubyte(1)
     if not _set_file_info(handle, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(delete), ctypes.sizeof(delete)):
         raise _windows_error(path, path)
+
+
+@contextmanager
+def hold_directory(path, file_id, message='合并保存位置已变化，请重新预览'):
+    """Keep a Windows directory from being renamed while writing to its children."""
+    lease = _windows_handle(path, directory=True, read_only=True) if os.name == 'nt' else nullcontext()
+    with lease as opened:
+        info = os.fstat(opened[1]) if opened else path.lstat()
+        require(path.resolve() == path and S_ISDIR(info.st_mode) and [info.st_dev, info.st_ino] == file_id,
+                message + '：' + str(path))
+        yield
 
 
 def remove_empty_directory_verified(path, file_id):

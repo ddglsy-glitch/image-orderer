@@ -9,7 +9,7 @@ from pathlib import Path
 import catalog_data
 import image_zip
 import workflow as legacy
-from scope_v32 import includes, normalize as normalize_scope
+from scope_v32 import includes, manifest_scope, normalize as normalize_scope
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v33 import Pipeline
@@ -53,17 +53,15 @@ def context(sessions, args, order=None):
                         and path_key(state["root"]) == path_key(order["source_root"]), "补用草稿与清单原图目录或选图范围不一致")
                 sessions.require_replacement_product(state, order.get("product"))
             require_draft_sku(sessions, state, args)
-            scope = normalize_scope(order.get("scope"))
+            scope = manifest_scope(order)
             unchanged = existing and all(order.get(key) == state.get(key) for key in ("files", "product", "catalog_version"))
             if unchanged:
                 snapshot = sessions.export({**state, "scope": scope}, confirmed=True)
                 unchanged = all(order.get(key) == snapshot.get(key) for key in ("format_version", "input_mode"))
-            old_paths = {row["id"]: path_key(row["source_path"]) for row in order["files"]}
+            targets = legacy.confirmed_rename_targets(order, state)
             if not unchanged:
                 state = sessions.import_order(state["session_id"], {**order, "action": action}, preserve_scope=True, save=False)
                 imported = True
-        ids = {path_key(row["source_path"]): row["id"] for row in state["files"]}
-        targets = [{"id": ids[old_paths[t["id"]]], "name": t["name"]} for t in order.get("rename_targets", [])] or None
     else:
         require(args.session, "需要 --session 或 --order")
         state = sessions.load(args.session)

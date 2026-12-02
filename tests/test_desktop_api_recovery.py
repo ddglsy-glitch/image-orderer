@@ -74,6 +74,40 @@ class DesktopApiRecoveryTests(unittest.TestCase):
         Image.new('RGB', (2, 2), color).save(photo)
         return photo
 
+    def test_desktop_remembers_an_open_draft_across_ports_and_clears_only_that_selection(self):
+        import re
+
+        photo = self.photo('ME42 last draft', 'Red.png')
+        sessions = self.server.sessions
+        a, b = (sessions.open_root(photo.parent)['session_id'] for _ in range(2))
+
+        def boot(server):
+            status, _, page = self.response('/', server=server)
+            self.assertEqual(status, 200)
+            self.assertIn(b'/assets/desktop-session.js', page)
+            return json.loads(re.search(rb'window\.BOOT=(.*?);</script>', page).group(1))
+
+        self.assertNotIn('lastSession', boot(self.server))
+        self.assertEqual(self.request('/api/desktop-session', {'session_id': a}), (200, {'lastSession': a}))
+        with LocalServer(sessions.workspace, runtime_directory=self.base / 'second runtime') as restarted:
+            self.assertNotEqual(restarted.server_port, self.server.server_port)
+            thread = threading.Thread(target=restarted.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(boot(restarted)['lastSession'], a)
+                status, _, _ = self.response('/api/desktop-session', {'session_id': b}, server=restarted)
+                self.assertEqual(status, 200)
+                self.assertEqual(self.request('/api/desktop-session', {'session_id': a, 'end': True}),
+                                 (200, {'lastSession': b}))
+                self.assertEqual(boot(self.server)['lastSession'], b)
+                self.assertEqual(self.response('/api/desktop-session', {'session_id': b, 'end': True},
+                                               server=restarted)[0], 200)
+                self.assertIsNone(boot(self.server)['lastSession'])
+                self.assertTrue(sessions.file(b).is_file())
+            finally:
+                restarted.shutdown()
+                thread.join(timeout=5)
+
     def test_draft_export_rejects_a_revision_the_window_never_loaded(self):
         photo = self.photo('DEMO42', 'Red-1.png')
         state = self.server.sessions.open_root(photo.parent)
@@ -156,6 +190,34 @@ class DesktopApiRecoveryTests(unittest.TestCase):
             finally:
                 old.shutdown()
                 worker.join(timeout=5)
+
+    def test_expired_session_reply_survives_a_short_delayed_post_body(self):
+        from local_app_v3 import Handler as BaseHandler, LocalServer as LegacyServer
+
+        with LegacyServer(self.base / 'old-workspace') as old:
+            worker = threading.Thread(target=old.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            worker.start()
+            try:
+                for server, route in ((old, '/api/save'), (self.server, '/api/color-key')):
+                    with self.subTest(route=route), patch.object(BaseHandler, 'body', side_effect=AssertionError('unauthenticated body parsed')):
+                        connection = HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                        try:
+                            connection.putrequest('POST', route)
+                            connection.putheader('Content-Length', '2')
+                            connection.putheader('Cookie', f'glassbox_{server.server_port}=expired')
+                            connection.endheaders()
+                            time.sleep(.05)
+                            connection.send(b'{}')
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, 400)
+                            self.assertIn('本机会话已失效', json.loads(response.read())['error'])
+                        finally:
+                            connection.close()
+            finally:
+                old.shutdown()
+                worker.join(timeout=5)
+        status, value = self.request('/api/color-key', {'label':'Red'})
+        self.assertEqual((status, value['color_keys'][0][0]), (200, 'Red'))
 
     def test_scoped_layout_can_save_and_restore_its_last_photo_in_a_color(self):
         self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'scope-locks')))
@@ -617,6 +679,32 @@ class DesktopApiRecoveryTests(unittest.TestCase):
         photo.write_bytes(original)
         self.assertEqual(self.response(endpoint)[2], original)
         self.assertEqual(self.server.sessions.load(draft['session_id'])['revision'], draft['revision'])
+
+    def test_inline_preview_requires_a_supported_raster_with_matching_bytes(self):
+        photo = self.photo('Preview files', 'Red-1.png')
+        placeholder = photo.with_suffix('.svg')
+        placeholder.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>')
+        mismatch = photo.with_name('Red-2.jpg')
+        mismatch.write_bytes(photo.read_bytes())
+        sessions = self.server.sessions
+        state = sessions.open_root(photo.parent)
+        sid = state['session_id']
+        rows = {Path(row['source_path']).name: row for row in state['files']}
+        def endpoint(path):
+            return f"/api/image/{sid}/{rows[path.name]['id']}"
+        status, headers, data = self.response(endpoint(photo))
+        self.assertEqual((status, headers['Content-Type'], headers['X-Content-Type-Options'], data),
+                         (200, 'image/png', 'nosniff', photo.read_bytes()))
+        for file in (placeholder, mismatch):
+            self.assertFalse(rows[file.name]['supported'])
+            # Historic registrations might have trusted only a suffix.
+            rows[file.name]['supported'] = True
+        durable_json(sessions.file(sid), state)
+        for file in (placeholder, mismatch):
+            status, headers, data = self.response(endpoint(file))
+            self.assertEqual((status, headers.get_content_type(), headers['X-Content-Type-Options']),
+                             (403, 'application/json', 'nosniff'))
+            self.assertIn('error', json.loads(data))
 
     def test_image_response_uses_verified_snapshot_even_if_source_changes_before_sending(self):
         photo = self.photo('Synthetic', 'Red-1.bmp')

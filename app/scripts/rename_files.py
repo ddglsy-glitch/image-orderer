@@ -18,6 +18,7 @@ from tempfile import mkdtemp, mkstemp
 
 from image_zip import (PHOTO_EXT, REPORT_EXT, JSON_IO_LOCK, InputError, color_key, legacy_inventory_only, load_json, require, safe_source,
                        sha256, validate_order, write_json)
+from image_validation import require_image
 from picture_move import locate_transaction_pictures, move_picture_verified, remove_empty_directory_verified, remove_file_verified
 from task_journal import ORIGINAL_FILE_JOURNALS, is_batch_task, require_recovered_sources, transaction
 from root_journal import state_directory, track_rename, transaction as source_transaction
@@ -26,7 +27,7 @@ from source_scan import recursive_files
 
 WORKSPACE_RECORD_ENTRIES = {
     "catalog-current.json", "color-hints-v33.json", "preferences-v31.json",
-    "catalogs", "drop-imports-v34", "drop-previews-v34", "prep-previews-v33", "prep-tasks-v33",
+    "catalogs", "desktop-resume", "drop-imports-v34", "drop-previews-v34", "prep-previews-v33", "prep-tasks-v33",
     "previews-v3", "report-previews-v31", "sessions-selected-v34", "sessions-v3", "tasks",
 }
 
@@ -319,13 +320,11 @@ def inventory(root, manifest):
     return root, files
 
 
-def check_plan(root, manifest):
-    root, files = inventory(root, manifest)
+def declared_renames(root, manifest, *, verify_files):
     rows = manifest.get("renames")
     require(isinstance(rows, list) and rows, "没有重命名项目")
-    entries, sources, targets, identities = [], set(), set(), set()
     if manifest.get("operation") == "order-and-rename":
-        validate_order(root, manifest)
+        _, files, _ = validate_order(root, manifest, verify_files=verify_files)
         expected = {}
         positions = set()
         for group in manifest.get("groups", []):
@@ -333,6 +332,8 @@ def check_plan(root, manifest):
             label = group.get("label")
             valid_name(label)
             for relative in group.get("order", []):
+                if verify_files:
+                    require_image(files[relative]["source"])
                 slot = group.get("slots", {}).get(relative)
                 require(slot == "MAIN" or isinstance(slot, str) and re.fullmatch(r"PT(?:0[1-9]|[1-9][0-9])", slot), "无效图片位置")
                 require((color_key(label), slot) not in positions, f"同色位置重复：{label} {slot}")
@@ -344,7 +345,13 @@ def check_plan(root, manifest):
         require({r.get("source"): r.get("target") for r in rows} == expected, "改名清单与颜色/位置标记不一致")
     else:
         require(manifest.get("operation") == "rename-only", "未知改名操作")
-    for row in rows:
+    return rows
+
+
+def check_plan(root, manifest):
+    root, files = inventory(root, manifest)
+    entries, sources, targets, identities = [], set(), set(), set()
+    for row in declared_renames(root, manifest, verify_files=True):
         old, new = row.get("source"), row.get("target")
         require(old in files and old not in sources and isinstance(new, str), f"重复或不存在的源图：{old}")
         require(PurePosixPath(old).parent == PurePosixPath(new).parent, "重命名不能移动图片目录")
@@ -358,6 +365,7 @@ def check_plan(root, manifest):
             require_movable_picture(path)
         stat = path.stat()
         identity = (stat.st_dev, stat.st_ino)
+        require("file_id" not in files[old] or files[old]["file_id"] == list(identity), f"确认清单中的原图身份已变化：{old}")
         require(identity not in identities, "多个源路径指向同一文件，无法安全批量改名")
         identities.add(identity)
         entries.append({"old": old, "new": new, "sha256": files[old]["sha256"], "size": files[old]["size"],
@@ -425,9 +433,19 @@ def _transition(root, record, record_path, destination, *, fault_after=None):
             continue
         temporary = str(PurePosixPath(current).with_name(f".__glassbox_{uuid.uuid4().hex}_{i}.tmp"))
         entry["temporary"] = temporary
+        # The durable intent covers a hard exit. In memory, distinguish it from a completed move.
+        durable_json(record_path, {**record, "status": "moving"})
+        try:
+            _move(root, current, temporary, entry)
+        except Exception:
+            # Some failures are reported after the filesystem has already moved the original.
+            try:
+                if _matches(root / temporary, entry):
+                    record["status"] = "moving"
+            except OSError:
+                record["status"] = "moving"  # The intent cannot yet be disproved.
+            raise
         record["status"] = "moving"
-        durable_json(record_path, record)  # Write intent before the file operation.
-        _move(root, current, temporary, entry)
         durable_json(record_path, record)
         moved += 1
         if fault_after == moved:
@@ -484,15 +502,17 @@ def _apply_plan(root, manifest, task, *, fault_after=None):
     record = {"format": "glassbox-rename-record", "format_version": 1, "root": str(root),
               "created_at": datetime.now(timezone.utc).isoformat(), "status": "prepared", "entries": entries}
     write_json(task / "input-order.json", manifest)
+    record["input_order_sha256"] = sha256(task / "input-order.json")
     durable_json(record_path, record)
     try:
         _transition(root, record, record_path, "new", fault_after=fault_after)
+        durable_json(record_path, {**record, "status": "applied"})
         record["status"] = "applied"
-        durable_json(record_path, record)
     except Exception as exc:
         record["error"] = str(exc)
         try:
-            _transition(root, record, record_path, "old")
+            if record["status"] != "prepared":
+                _transition(root, record, record_path, "old")
             record["status"] = "rolled-back"
         except Exception as rollback:
             record.update(status="needs-recovery", recovery_error=str(rollback))
@@ -501,14 +521,52 @@ def _apply_plan(root, manifest, task, *, fault_after=None):
     return record_path, finish_applied_order(record_path, record)
 
 
+def checked_rename_order(record_path, record):
+    """Bind the companion confirmation to the journal without reopening its former source names."""
+    source = record_path.parent / "input-order.json"
+    try:
+        raw = source.read_bytes()
+        if "input_order_sha256" in record:
+            require(hashlib.sha256(raw).hexdigest() == record["input_order_sha256"], "配套清单内容已变化")
+        original = json.loads(raw)
+        root = Path(record["root"]).resolve()
+        require(isinstance(original, dict) and original.get("format") == "glassbox-image-order"
+                and original.get("format_version") == 2 and original.get("kind") == "confirmed"
+                and original.get("folder_name") == root.name, "不是本批原图目录的第 2 版确认清单")
+        rows = declared_renames(root, original, verify_files=False)
+        files = {row["path"]: row for row in original["files"]}
+        require(len(files) == len(original["files"]), "清单中的原图路径重复")
+        entries = record["entries"]
+        require(isinstance(entries, list) and len(entries) == len(rows), "改名项目数量不一致")
+        seen = set()
+        for rename, entry in zip(rows, entries):
+            old, new = rename["source"], rename["target"]
+            require(old not in seen and (old, new) == (entry["old"], entry["new"]), "改名前后的文件名不一致")
+            seen.add(old)
+            photo = files[old]
+            require(type(photo["size"]) is int and photo["size"] == entry["size"]
+                    and photo["sha256"] == entry["sha256"]
+                    and ("file_id" not in photo or photo["file_id"] == entry["file_id"]), "原图指纹不一致")
+        return original
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise InputError(f"无法核对本批配套确认清单 {source.name}：{exc}") from exc
+
+
+def bind_renamed_files(order, entries, location):
+    identities = {entry[location]: entry["file_id"] for entry in entries}
+    return {**order, "files": [{**row, "file_id": identities[row["path"]]} if row["path"] in identities else row
+                               for row in order["files"]]}
+
+
 def finish_applied_order(record_path, record):
     require(record["status"] == "applied", "改名尚未完成")
     task = record_path.parent
     entries = record["entries"]
-    original = load_json(task / "input-order.json")
-    updated = rebind_order(original, {row["old"]: row["new"] for row in entries})
-    updated["rename_record"] = str(record_path)
-    _write_order_if_needed(task / "order-after-rename.json", updated, legacy_ui=original.get("ui"))
+    original = checked_rename_order(record_path, record)
+    previous = rebind_order(original, {row["old"]: row["new"] for row in entries})
+    previous["rename_record"] = str(record_path)
+    updated = bind_renamed_files(previous, entries, "new")
+    _write_order_if_needed(task / "order-after-rename.json", updated, previous, legacy_ui=original.get("ui"))
     _write_rename_map(task / "rename-map.csv", entries)
     return updated
 
@@ -540,14 +598,16 @@ def _write_rename_map(path, entries):
             temporary.unlink(missing_ok=True)
 
 
-def _write_order_if_needed(path, order, *, legacy_ui=None):
+def _write_order_if_needed(path, order, previous, *, legacy_ui=None):
     require(not path.is_symlink(), "清单位置被占用，已保留现有文件")
     if path.exists():
         current = load_json(path)
         if current == order:
             return
-        # Older versions copied the original UI paths into an otherwise rebound manifest.
-        require(isinstance(legacy_ui, dict) and current == {**order, "ui": legacy_ui},
+        # Older handoffs omitted journal IDs and sometimes retained the pre-rename UI paths.
+        compatible = current == previous or (isinstance(legacy_ui, dict) and any(
+            current == {**version, "ui": legacy_ui} for version in (previous, order)))
+        require(compatible,
                 "现有清单与本批不符，已保留现有文件")
         _durable_json(path, order, previous=current)
     else:
@@ -563,10 +623,13 @@ def undo(record_path):
 
 def _undo(root, record_path):
     record = load_json(record_path)
-    require(record.get("format") == "glassbox-rename-record"
+    require(record.get("format") == "glassbox-rename-record" and record.get("format_version") == 1
             and record.get("status") in {"applied", "moving", "needs-recovery", "undoing", "undone"},
             "该记录尚未执行或不是有效的改名记录")
     require(Path(record['root']).resolve() == root, '改名记录的原图目录已变化')
+    original = checked_rename_order(record_path, record)
+    previous = rebind_order(original, {})
+    restored = bind_renamed_files(previous, record["entries"], "old")
     if record['status'] == 'applied':
         workspace = record_path.parents[2] if record_path.parent.parent.name == 'tasks' else None
         require_recovered_sources(workspace, [root], excluding=record_path.parent.name)
@@ -587,7 +650,5 @@ def _undo(root, record_path):
             raise
         record.update(status="undone", undone_at=datetime.now(timezone.utc).isoformat())
         durable_json(record_path, record)
-    original = load_json(record_path.parent / "input-order.json")
-    restored = rebind_order(original, {})
-    _write_order_if_needed(record_path.parent / "order-restored.json", restored)
+    _write_order_if_needed(record_path.parent / "order-restored.json", restored, previous)
     return record

@@ -65,6 +65,37 @@ class MergeSkuReviewTests(unittest.TestCase):
         return self.pipeline.exports.prepare(state['session_id'], 'package', colors=['Red'], slots=['MAIN'],
                                              output_root=self.output)
 
+    def test_broken_report_allows_verifiable_file_preparation_and_refuses_unbound_output(self):
+        first, other = self.source('A1 primary', 23), self.source('A1 additional', 27)
+        draft = self.sessions.open_root(first)
+        draft['files'][0].update(color='Verified Rose', position=3)
+        self.sessions.persist(draft)
+        pointer = self.workspace / 'catalog-current.json'
+        contents = pointer.read_bytes()
+        pointer.write_text('{broken report pointer', encoding='utf8')
+        suffix = self.preparation.prepare('suffix', root=first, suffix='-', session_id=draft['session_id'])
+        self.assertTrue(suffix['catalog_warning'])
+        result = self.preparation.start(suffix['preview_id'], background=False)
+        self.assertEqual(result['status'], 'renamed', result)
+        row = self.sessions.load(draft['session_id'])['files'][0]
+        self.assertEqual((Path(row['source_path']).name, row['color'], row['position']), ('Red-1-.png', 'Verified Rose', 3))
+        self.assertEqual(self.preparation.undo(result['task_id'])['status'], 'undone')
+        plan = self.preview(first, other)
+        self.assertEqual((plan['merge_product'], plan['merge_catalog_version']), ('', None))
+        self.assertIn('报告', plan['merge_product_warning'])
+        task, state = self.merge(plan)
+        self.assertEqual(state['product'], '')
+        self.assertEqual({row['color'] for row in state['files']}, {'Verified Rose', 'Red'})
+        self.assertEqual(sorted(sha256(path) for source in (first, other) for path in source.iterdir()),
+                         sorted(sha256(path) for path in Path(task['destination']).iterdir()))
+        with self.assertRaises(InputError):
+            self.output_plan(state)
+        pointer.write_bytes(contents)
+        with self.assertRaises(InputError):
+            self.output_plan(state)
+        confirmed = self.sessions.confirm_product(state['session_id'], 'A1')
+        self.assertEqual(self.output_plan(confirmed)['entries'][0]['asin'], 'B012345671')
+
     def test_draft_sku_does_not_hide_another_sources_inferred_sku(self):
         first = self.source('A1照片', 25)
         other = self.source('B2照片', 55)

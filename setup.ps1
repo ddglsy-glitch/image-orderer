@@ -16,9 +16,13 @@ $pythonProbe = "import sys, sysconfig; assert sys.implementation.name == 'cpytho
 
 function Test-Python([string]$Executable, [string]$Probe) {
     if (-not $Executable -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) { return $false }
-    $ErrorActionPreference = 'SilentlyContinue'
-    & $Executable -I -B -X utf8 -c $Probe 2>$null | Out-Null
-    return $LASTEXITCODE -eq 0
+    $ErrorActionPreference = 'Stop'
+    try {
+        & $Executable -I -B -X utf8 -c $Probe 2>$null | Out-Null
+        return $LASTEXITCODE -eq 0
+    } catch {
+        return $false
+    }
 }
 
 function Find-BasePython {
@@ -26,6 +30,9 @@ function Find-BasePython {
         $item = Get-Item -LiteralPath $PythonPath -ErrorAction SilentlyContinue
         if (-not $item -or -not (Test-Python $item.FullName $pythonProbe)) {
             throw "指定的 Python 无法运行，或不是标准 CPython 3.13 x64。请检查 -PythonPath，安装入口 $pythonInstallUrl"
+        }
+        if (-not (Test-Python $item.FullName 'import tkinter; tkinter.Tcl()')) {
+            throw "指定的 Python 缺少 Tcl/Tk。请补装 Tcl/Tk 或选择包含 Tk 的 CPython 3.13 x64。$pythonInstallUrl"
         }
         return $item.FullName
     }
@@ -42,13 +49,14 @@ function Find-BasePython {
     }
 
     foreach ($name in @('python3.13.exe', 'python.exe')) {
-        $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($command -and $command.Source -notlike '*\Microsoft\WindowsApps\*.exe') {
-            $candidates += $command.Source
+        foreach ($command in (Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue)) {
+            if ($command.Source -notlike '*\Microsoft\WindowsApps\*.exe') {
+                $candidates += $command.Source
+            }
         }
     }
-    foreach ($candidate in $candidates) {
-        if (Test-Python $candidate $pythonProbe) { return $candidate }
+    foreach ($candidate in ($candidates | Select-Object -Unique)) {
+        if (Test-Python $candidate ($pythonProbe + '; import tkinter; tkinter.Tcl()')) { return $candidate }
     }
     throw "未找到标准 CPython 3.13 x64。请安装含 Tcl/Tk 的 64 位版本，或用 -PythonPath 指定已安装的 python.exe。$pythonInstallUrl"
 }
@@ -78,9 +86,6 @@ function Confirm-LocalStorage([string]$Path) {
 
 try {
     $basePython = Find-BasePython
-    if (-not (Test-Python $basePython 'import tkinter; tkinter.Tcl()')) {
-        throw "当前 Python 缺少 Tcl/Tk。请为 CPython 3.13 x64 补装 Tcl/Tk 和 IDLE，或通过 -PythonPath 指定包含 Tk 的标准解释器。$pythonInstallUrl"
-    }
     Confirm-WebViewRuntime
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {

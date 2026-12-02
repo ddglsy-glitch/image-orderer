@@ -99,6 +99,49 @@ class MergeRecoveryTests(unittest.TestCase):
             plan = self.preparation.prepare('suffix', root='.')
         self.assertEqual(plan['sources'], [str(cwd)])
 
+    def test_replaced_merge_output_root_rejects_before_copy_and_allows_a_fresh_preview(self):
+        moved = self.output.rename(self.base / 'original output')
+        replacement = self.base / 'replacement'
+        replacement.mkdir()
+        inputs = {p: (p.stat().st_ino, sha256(p)) for root in self.sources for p in root.iterdir()}
+        if os.name == 'nt':
+            from _winapi import CreateJunction
+            CreateJunction(str(replacement), str(self.output))
+        else:
+            self.output.symlink_to(replacement, target_is_directory=True)
+        for folder in (replacement, self.output):
+            with self.subTest(swapped_target=folder):
+                with self.assertRaisesRegex(InputError, '保存位置'):
+                    self.preparation.start(self.plan['preview_id'], background=False)
+                self.assertEqual(list(folder.iterdir()), [])
+            if folder == replacement:
+                if os.name == 'nt':
+                    self.output.rmdir()
+                else:
+                    self.output.unlink()
+                self.output.mkdir()
+        self.assertFalse(self.job.exists())
+        self.assertEqual(list(moved.iterdir()), [])
+        fresh = self.preparation.prepare('merge', sources=self.sources, output_root=self.output)
+        merged = self.preparation.start(fresh['preview_id'], background=False)
+        self.assertEqual(merged['status'], 'merge-ready', merged)
+        self.assertEqual({p: (p.stat().st_ino, sha256(p)) for p in inputs}, inputs)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows directory sharing semantics')
+    def test_merge_keeps_previewed_parent_and_stage_in_place_while_copying(self):
+        def copy_with_sync(source, destination, row):
+            for directory in (self.output, destination.parent):
+                with self.assertRaises(PermissionError) as locked:
+                    directory.rename(self.base / 'moved-during-copy')
+                self.assertEqual(locked.exception.winerror, 32)
+            return copy_verified(source, destination, row)
+
+        with patch('preparation_v33.copy_verified', side_effect=copy_with_sync) as copy:
+            task = self.preparation.start(self.plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'merge-ready', task)
+        self.assertEqual(copy.call_count, 2)
+        self.output.rename(self.base / 'released-after-copy')
+
     def test_equivalent_new_path_invalidates_merge_and_whole_folder_draft(self):
         source = self.sources[0]
         first = (source / 'Red-1.png').rename(source / 'Red Straße.png')
@@ -348,6 +391,22 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertNotEqual((self.final / source.name).read_bytes(), source.read_bytes())
         self.assertEqual(self.preparation.start(self.plan['preview_id'], background=False), result)
         self.assertEqual(list(self.output.iterdir()), [self.final])
+
+    def test_missing_report_during_published_copy_recovery_retains_approved_evidence(self):
+        checkpoint = self.die_after_publication('rename')
+        version = self.plan['merge_catalog_version']
+        snapshot = self.sessions.workspace / 'catalogs' / version / 'catalog.json'
+        snapshot.rename(self.base / 'offline-report.json')
+        result = self.status()
+        self.assertEqual(result['status'], 'merge-ready', result)
+        self.assertIn('报告', result['merge_product_warning'])
+        state = self.sessions.load(checkpoint['session_id'])
+        self.assertEqual((state['product'], state['catalog_version']), ('', version))
+        self.assertEqual(state['product_proof']['confirmed_product'], 'A1')
+        self.assertEqual(state['product_proof']['confirmed_catalog_version'], version)
+        self.assertEqual(self.preparation.start(self.plan['preview_id'], background=False), result)
+        with self.assertRaises(InputError):
+            self.preparation.pipeline.exports.prepare(state['session_id'], 'images', slots=['MAIN'], output_root=self.output)
 
     def test_death_after_creating_the_draft_does_not_create_a_second_session(self):
         checkpoint = self.die_after_publication('draft')

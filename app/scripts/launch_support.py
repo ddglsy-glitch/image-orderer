@@ -115,11 +115,22 @@ def registered_process_exited(info):
     return False
 
 
+def read_registration_text(path):
+    # Windows briefly denies ordinary text opens while server.json is atomically replaced.
+    for attempt in range(5):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if os.name != "nt" or attempt == 4:
+                raise
+            time.sleep(.025 * (attempt + 1))
+
+
 def exited_registration(path, text, info):
     if registered_process_exited(info) is not True:
         return False
     try:
-        current = path.read_text(encoding="utf-8")
+        current = read_registration_text(path)
     except FileNotFoundError:
         return True
     except (OSError, UnicodeError) as exc:
@@ -203,7 +214,7 @@ def read_runtime(path, workspace):
     restore = ("请先在原窗口完成批次并退出。"
                f"若已确认原后台退出，可将登记文件「{path}」移到其他位置，再重试。")
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_registration_text(path)
     except FileNotFoundError:
         return None
     except OSError as exc:

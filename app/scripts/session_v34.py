@@ -3,12 +3,14 @@ from collections import OrderedDict
 from pathlib import Path
 import re
 
+from scope_v32 import manifest_scope
 from catalog_data import color_spelling
 from draft_moves import rebind_shared_paths, shared_archive_files
 from image_zip import InputError, load_json, require
 from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
 from root_journal import require_no_registered_drops
-from session_v3 import CatalogUnavailable, DraftUnavailable, existing_directory, path_key, read_draft_record, slot
+from path_identity import same_named_location
+from session_v3 import CatalogUnavailable, DraftUnavailable, path_key, read_draft_record, slot
 from session_v33 import Sessions as PreviousSessions
 from task_journal import PENDING_RENAME_STATES, planned_session
 
@@ -159,7 +161,6 @@ class Sessions(PreviousSessions):
         return next(iter(owners), None)
 
     def find_folder(self, root, *, preferred=None):
-        key = path_key(root)
         def matching_record(path):
             try:
                 state = load_json(path)
@@ -167,7 +168,7 @@ class Sessions(PreviousSessions):
                 return None
             if not isinstance(state, dict) or not isinstance(state.get('root'), str) or not state['root']:
                 return None
-            return state if path_key(state['root']) == key else None
+            return state if same_named_location(state['root'], root) else None
 
         # A subset and a whole-folder task in the same location are different inputs.
         dated = []
@@ -212,7 +213,7 @@ class Sessions(PreviousSessions):
         return allowed + shared_archive_files(self, state, allowed)
 
     def open_root(self, root, **options):
-        root = existing_directory(root, "原图目录不存在")
+        root = self.source_directory(root)
         with self.lock, self.lock_root(root):
             from drops_v34 import recover_pending_for_roots
             # A new imported-copy draft is the operation committing the
@@ -417,7 +418,8 @@ class Sessions(PreviousSessions):
             sid = data.get('task_id')
             require(isinstance(sid, str) and sid.startswith('sel-') and self.file(sid).is_file()
                     and data.get('input_mode') == 'selected-files', '需要本机已登记的选图任务')
-            data = dict(data, format_version=4 if data.get('scope', {}).get('mode') == 'colors' else 3)
+            scope = manifest_scope(data)
+            data = dict(data, scope=scope, format_version=4 if scope['mode'] == 'colors' else 3)
             with self.lock, self.lock_session(session_id):
                 current = self.load(session_id)
                 selected = current if sid == session_id else read_draft_record(self.file(sid))

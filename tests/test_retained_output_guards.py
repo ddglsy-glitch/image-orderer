@@ -62,6 +62,86 @@ class RetainedOutputGuardTests(unittest.TestCase):
                 return reports.apply(reports.preview(self.report, sku_column=0, asin_column=column)['preview_id'])
         return reports.apply(reports.preview(self.report, sku_column=0, asin_column=column)['preview_id'])
 
+    def test_ordinary_and_slot_output_stay_bound_to_the_previewed_directory(self):
+        from pipeline_v34 import Pipeline
+
+        self.install_catalog(2, historic=False)
+        for engine, by_slot in ((PipelineV31, False), (PipelineV32, False), (Pipeline, False), (Pipeline, True)):
+            label = engine.__module__ + ('-slot' if by_slot else '-ordinary')
+            with self.subTest(route=label):
+                photo, sid = self.source(label)
+                data, inode = photo.read_bytes(), photo.stat().st_ino
+                output = self.output / label
+                output.mkdir()
+                pipeline = engine(self.sessions)
+                prepare = pipeline.exports.prepare if by_slot else pipeline.prepare
+                approved = prepare(sid, 'package', output_root=output)
+                original = output.rename(output.with_name(label + '-parked'))
+                output.mkdir()
+                with self.assertRaisesRegex(ValueError, '输出目录已变化'):
+                    # The synchronous pipeline may journal the rejection as a failed task.
+                    result = pipeline.start(approved['preview_id'], background=False)
+                    if result['status'].endswith('failed'):
+                        raise ValueError(result['error'])
+                self.assertEqual((photo.read_bytes(), photo.stat().st_ino), (data, inode))
+                self.assertEqual(list(output.iterdir()), [])
+                self.assertEqual(list(original.iterdir()), [])
+                fresh = prepare(sid, 'package', output_root=output)
+                self.assert_archive(pipeline.start(fresh['preview_id'], background=False), 'B000000091', data)
+
+    def test_failed_output_retries_only_in_the_original_directory(self):
+        from pipeline_v34 import Pipeline
+
+        self.install_catalog(2, historic=False)
+        for by_slot in (False, True):
+            with self.subTest(by_slot=by_slot):
+                label = 'slot-retry' if by_slot else 'ordinary-retry'
+                photo, sid = self.source(label)
+                original = photo.read_bytes()
+                output = self.output / label
+                output.mkdir()
+                pipeline = Pipeline(self.sessions)
+                prepare = pipeline.exports.prepare if by_slot else pipeline.prepare
+                approved = prepare(sid, 'package', output_root=output)
+                method = 'export_v33.SlotExport._write_archives' if by_slot else 'archive_stage.ArchiveStage.build'
+                with patch(method, side_effect=OSError('synthetic full output volume')):
+                    failed = pipeline.start(approved['preview_id'], background=False)
+                self.assertEqual(failed['status'], 'package-failed', failed)
+                parked = output.rename(self.base / ('parked-' + label))
+                output.mkdir()
+                with self.assertRaisesRegex(ValueError, '输出目录已变化'):
+                    pipeline.retry_package(failed['task_id'], background=False)
+                self.assertFalse(list(output.iterdir()))
+                output.rmdir()
+                parked.rename(output)
+                completed = pipeline.retry_package(failed['task_id'], background=False)
+                self.assertEqual(completed['status'], 'packaged', completed)
+                self.assert_archive(completed, 'B000000091', original)
+
+    def test_reviewed_package_rejects_a_replaced_delivery_with_identical_files(self):
+        import shutil
+        from pipeline_v34 import Pipeline
+
+        self.install_catalog(2, historic=False)
+        photo, sid = self.source('reviewed')
+        data = photo.read_bytes()
+        pipeline = Pipeline(self.sessions)
+        plan = pipeline.exports.prepare(sid, 'images', output_root=self.output)
+        task = pipeline.start(plan['preview_id'], background=False)
+        reviewed = pipeline.preview_output(task['task_id'])
+        delivery = Path(task['delivery_root'])
+        original = delivery.rename(self.base / 'parked delivery')
+        shutil.copytree(original, delivery)
+        with self.assertRaisesRegex(ValueError, '目录已变化'):
+            result = pipeline.pack_output(reviewed['preview_id'], background=False)
+            if result['status'].endswith('failed'):
+                raise ValueError(result['error'])
+        self.assertFalse(list(delivery.rglob('*.zip')))
+        delivery.rename(self.base / 'replacement delivery')
+        original.rename(delivery)
+        fresh = pipeline.preview_output(task['task_id'])
+        self.assert_archive(pipeline.pack_output(fresh['preview_id'], background=False), 'B000000091', data)
+
     def test_output_excludes_the_archive_parent_and_unregistered_archives(self):
         import image_zip
         from pipeline_v34 import Pipeline
@@ -260,6 +340,39 @@ class RetainedOutputGuardTests(unittest.TestCase):
                         self.assert_archive(result, 'B000000091', received)
                     self.assertEqual(equal_copy.read_bytes(), received)
                     self.assertEqual(earlier.read_bytes(), earlier_bytes)
+
+    def test_ordinary_archive_refuses_a_redirected_sibling_even_in_an_older_preview(self):
+        from pipeline_v34 import Pipeline
+
+        outside = self.base / 'other collection'
+        outside.mkdir()
+        for engine in (PipelineV30, Pipeline):
+            with self.subTest(engine=engine.__module__):
+                photo, _ = self.source(engine.__module__)
+                extra = photo.with_name('Red (8).png')
+                extra.write_bytes(photo.read_bytes())
+                originals = {p.name: (p.stat().st_ino, p.read_bytes()) for p in (photo, extra)}
+                draft = self.sessions.open_root(photo.parent)
+                sid = draft['session_id']
+                self.sessions.update(sid, {'revision': draft['revision'], 'layout': [
+                    {**row, 'position': None} if row['source_path'] == str(extra) else row for row in draft['files']]})
+                pipeline = engine(self.sessions)
+                old = pipeline.prepare(sid, 'organize')
+                archive = Path(old['archive_root'])
+                if os.name == 'nt':
+                    from _winapi import CreateJunction
+                    CreateJunction(str(outside), str(archive.parent))
+                else:
+                    archive.parent.symlink_to(outside, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, '备用目录'):
+                    pipeline.prepare(sid, 'organize')
+                old['archive_location'] = str(archive.resolve())
+                durable_json(pipeline.previews / (old['preview_id'] + '.json'), old)
+                refused = pipeline.start(old['preview_id'], background=False)
+                self.assertEqual(refused['status'], 'organize-failed', refused)
+                self.assertIn('备用目录', refused['error'])
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertEqual({p.name: (p.stat().st_ino, p.read_bytes()) for p in photo.parent.iterdir()}, originals)
 
     def test_ordinary_archive_uses_the_previewed_location_and_allows_initial_creation(self):
         from pipeline_v34 import Pipeline

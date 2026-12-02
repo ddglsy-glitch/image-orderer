@@ -114,16 +114,13 @@ class Sessions(BaseSessions):
         value.update(tool_version=VERSION,scope=scope,format_version=4 if scope['mode']=='colors' else 3)
         value['groups'] = [g for g in value['groups'] if scope_rules.includes(scope,g['label'])]
         value['extra_files'] = [r['id'] for r in state['files'] if r['position'] is None and scope_rules.includes(scope,r['color'])]
-        value['untouched_files'] = [r['id'] for r in state['files'] if not scope_rules.includes(scope,r['color'])]
+        value['untouched_files'] = scope_rules.untouched_ids(state['files'], scope)
         return value
 
     def import_order(self, session_id, data, *, preserve_scope=False, save=True, expected_revision=None):
         version = data.get('format_version')
         require(version in {1,2,3,4},'不支持的清单格式')
-        scope = scope_rules.normalize(data.get('scope'))
-        require(version==4 or scope['mode']=='all','局部清单必须使用第4版格式，旧格式不能声明局部范围')
-        if version==4:
-            require(scope['mode']=='colors','第4版清单必须明确指定颜色范围')
+        scope = scope_rules.manifest_scope(data)
         adapted = copy.deepcopy(data)
         adapted['scope'] = scope
         adapted.setdefault('ui',{})['scope'] = scope

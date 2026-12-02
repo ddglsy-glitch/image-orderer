@@ -14,14 +14,22 @@ from pathlib import Path
 import image_zip
 import task_journal
 from image_zip import InputError, load_json, require, sha256
-from picture_move import remove_empty_directory_verified, remove_file_verified
+from path_identity import in_namespace_of, inside_any, location_key
+from picture_move import hold_directory, remove_empty_directory_verified, remove_file_verified
 from pipeline_v3 import legacy_worker_active, transition
 from pipeline_v32 import copy_verified
 from rename_files import durable_json, valid_name
-from session_v3 import (BASIC_COLORS, DraftUnavailable, archive_directory, available_copy_name, existing_directory, generated_component, identity,
+from session_v3 import (BASIC_COLORS, CatalogUnavailable, DraftUnavailable, archive_directory, available_copy_name, existing_directory, generated_component, identity,
                         index_photo_paths, infer_color_match, infer_product, natural, now, path_key, photo_inventory, read_draft_record)
 from session_v33 import merge_product_candidates, resolve_merge_product
 from source_scan import recursive_files
+
+
+def require_merge_scope(roots, output):
+    require(len({location_key(root) for root in roots}) == len(roots), '源目录重复')
+    for index, root in enumerate(roots):
+        require(not inside_any(root, roots[:index] + roots[index + 1:]), '源目录互相包含，请移除重复范围')
+    require(not inside_any(output, roots), '请选择源目录之外的已有保存位置')
 
 
 def remove_owned_tree(path, parent, expected_name):
@@ -211,10 +219,10 @@ class Preparation:
 
     def _source_root(self, root):
         root = existing_directory(root, '请选择有效的图片目录')
-        require(not self.sessions.workspace.is_relative_to(root), '请选择有效的图片目录')
+        require(not inside_any(self.sessions.workspace, [root]), '请选择有效的图片目录')
         return root
 
-    def _scan(self, root, active_session=None, *, suffix=False, unavailable=None):
+    def _scan(self, root, data, active_session=None, *, suffix=False, unavailable=None):
         paths = sorted(recursive_files(root, image_zip.PHOTO_EXT, include_other=True),
                        key=lambda p: natural(p.relative_to(root).as_posix()))
         photos = [p for p in paths if p.suffix.lower() in image_zip.PHOTO_EXT]
@@ -223,7 +231,6 @@ class Preparation:
                               skip_unavailable=True, unavailable=unavailable)
         active = next((s for s in states if s['session_id'] == active_session), states[0] if states else None)
         by_path = {path_key(f['source_path']): f for f in active['files']} if active else {}
-        data = self.sessions.catalog()
         product = (active['product'] if active else '') or infer_product(data, root.name)
         colors = list(data['products'].get(product, {}).get('colors', {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + data['all_colors']))
@@ -259,7 +266,10 @@ class Preparation:
         except (OSError, ValueError, KeyError, TypeError):
             return ()
 
-    def _merge_product_preview(self, scans, active_session, catalog, unavailable):
+    def _merge_product_preview(self, scans, active_session, catalog, unavailable, catalog_error):
+        if catalog_error:
+            roots = [str(root) for root, rows, _, _ in scans if rows]
+            return [], roots, None, '商品报告暂时无法读取。合并副本后，请恢复报告并确认款号，再生成图片或 ZIP。'
         paths = set(self.sessions.product_evidence_paths())
         if active_session:
             paths.add(self.sessions.file(active_session))
@@ -292,7 +302,7 @@ class Preparation:
         try:
             with self.sessions.use_merge_product_evidence(drafts):
                 return (*self._merge_products(scans, active_session, catalog), None)
-        except (DraftUnavailable, OSError, KeyError, TypeError):
+        except (CatalogUnavailable, DraftUnavailable, OSError, KeyError, TypeError):
             return [], list(map(str, roots)), None, message
 
     def _merge_products(self, scans, active_session, catalog):
@@ -410,12 +420,9 @@ class Preparation:
             if mode == 'merge':
                 require(isinstance(sources, list) and len(sources) >= 2, '请添加至少两个源文件夹')
                 roots = [self._source_root(p) for p in sources]
-                require(len({path_key(p) for p in roots}) == len(roots), '源目录重复')
-                require(not any(a != b and (a.is_relative_to(b) or b.is_relative_to(a)) for a in roots for b in roots),
-                        '源目录互相包含，请移除重复范围')
                 output = existing_directory(output_root, '请选择源目录之外的已有保存位置')
-                require(not any(output.is_relative_to(p) for p in roots),
-                        '请选择源目录之外的已有保存位置')
+                output_id = identity(output)
+                require_merge_scope(roots, output)
             else:
                 require(isinstance(suffix, str) and suffix, '后缀不能为空')
                 roots = [self._source_root(root)]
@@ -424,7 +431,8 @@ class Preparation:
                 leases.enter_context(self.sessions.lock_root(source))
             self.sessions.require_recovered_sources(roots)
             unavailable = set() if mode == 'merge' else None
-            scans = [self._scan(source, session_id, suffix=mode == 'suffix', unavailable=unavailable) for source in roots]
+            catalog, catalog_error = self.sessions.preparation_catalog()
+            scans = [self._scan(source, catalog, session_id, suffix=mode == 'suffix', unavailable=unavailable) for source in roots]
             rows = [r for _, items, _, _ in scans for r in items]
             require(rows, '源目录没有图片')
             job_id = 'prep-' + uuid.uuid4().hex[:24]
@@ -460,9 +468,11 @@ class Preparation:
                     'output_root': str(output) if output else None, 'destination': str(final) if final else str(roots[0]),
                     'suffix': suffix if mode == 'suffix' else None, 'session_id': session_id,
                     'session_revisions': {sid: s['revision'] for sid, s in states.items()}, 'created_at': now()}
+            if catalog_error:
+                plan['catalog_warning'] = '商品报告暂时无法读取，仅使用已核实的颜色和常用颜色名称。'
             if mode == 'merge':
-                catalog = self.sessions.catalog()
-                candidates, unresolved, exact_version, warning = self._merge_product_preview(scans, session_id, catalog, unavailable)
+                plan['merge_output_root_id'] = output_id
+                candidates, unresolved, exact_version, warning = self._merge_product_preview(scans, session_id, catalog, unavailable, catalog_error)
                 plan.update(merge_product_candidates=candidates, merge_catalog_version=catalog['version'],
                             merge_exact_catalog_version=exact_version,
                             merge_unresolved_sources=unresolved,
@@ -476,8 +486,13 @@ class Preparation:
         roots = [Path(value) for value in plan['sources']]
         self.sessions.require_recovered_sources(roots, excluding=plan['task_id'])
         if plan['mode'] == 'merge':
-            catalog = self.sessions.catalog()
-            require(catalog['version'] == plan.get('merge_catalog_version'), '商品报告已变化，请重新预览')
+            require_merge_scope(roots, plan['output_root'])
+            parent = Path(plan['output_root'])
+            require(parent == Path(plan['destination']).parent and parent.resolve() == parent and parent.is_dir()
+                    and plan.get('merge_output_root_id') == identity(parent),
+                    '合并保存位置已变化或旧预览缺少目录身份，请重新预览')
+            catalog, catalog_error = self.sessions.preparation_catalog()
+            require(catalog['version'] == plan.get('merge_catalog_version') and bool(catalog_error) == bool(plan.get('catalog_warning')), '商品报告已变化，请重新预览')
         expected = index_photo_paths(plan['rows'], path_field='source')
         for root in roots:
             require(root.is_dir(), '源目录不存在')
@@ -503,7 +518,7 @@ class Preparation:
                 states = self._states([row['source'] for row in rows], skip_unavailable=True, unavailable=unavailable)
                 scans.append((root, rows, 0, states))
             candidates, unresolved, exact_version, warning = self._merge_product_preview(
-                scans, plan['session_id'], catalog, unavailable)
+                scans, plan['session_id'], catalog, unavailable, catalog_error)
             require(candidates == plan['merge_product_candidates'] and unresolved == plan['merge_unresolved_sources']
                     and warning == plan.get('merge_product_warning')
                     and plan.setdefault('merge_exact_catalog_version', exact_version) == exact_version,
@@ -565,7 +580,8 @@ class Preparation:
                 self._lock_sources(plan, leases)
                 self._verify(plan)
                 if plan['mode'] == 'merge':
-                    self._merge(plan, task)
+                    with hold_directory(Path(plan['output_root']), plan['merge_output_root_id']):
+                        self._merge(plan, task)
                 else:
                     self._suffix(plan, task)
         except Exception as exc:
@@ -602,21 +618,23 @@ class Preparation:
         stage.mkdir()
         directory_id = identity(stage)
         try:
-            for count, row in enumerate(plan['rows'], 1):
-                copied = stage / Path(row['destination']).name
-                copied_id = copy_verified(row['source'], copied, row)
-                merge_output_files.append({'source_path': row['destination'], 'file_id': copied_id,
-                                           'size': row['size'], 'sha256': row['sha256']})
-                task['progress'] = count
-                durable_json(self.task_dir(plan['task_id']) / 'task.json', task)
-            self._verify(plan)
-            verify_merge_directory(stage, directory_id, merge_output_files)
+            with hold_directory(stage, directory_id):
+                for count, row in enumerate(plan['rows'], 1):
+                    copied = stage / Path(row['destination']).name
+                    copied_id = copy_verified(row['source'], copied, row)
+                    merge_output_files.append({'source_path': row['destination'], 'file_id': copied_id,
+                                               'size': row['size'], 'sha256': row['sha256']})
+                    task['progress'] = count
+                    durable_json(self.task_dir(plan['task_id']) / 'task.json', task)
+                self._verify(plan)
+                verify_merge_directory(stage, directory_id, merge_output_files)
             job = self.task_dir(plan['task_id'])
             checkpoint = {'directory_id': directory_id, 'files': merge_output_files, 'session_id': uuid.uuid4().hex}
             durable_json(job / 'merge-publication.json', checkpoint)
             with self.sessions.lock_root(final):
                 self.sessions.require_recovered_sources([*plan['sources'], final], excluding=plan['task_id'])
                 require(not final.exists() and not final.is_symlink(), '本批合并输出已被占用')
+                require(stage.resolve() == stage and identity(stage) == directory_id, '合并临时目录已变化')
                 stage.rename(final)
                 published = True
                 result = self._finish_merge(plan, task, checkpoint)
@@ -647,7 +665,7 @@ class Preparation:
         candidates = merge_product_candidates(plan)
         session_id = checkpoint['session_id']
         state = self.sessions.load(session_id) if self.sessions.file(session_id).is_file() else None
-        if state is None or state['revision'] == 0:
+        if state is None or state['revision'] == 0 and (state.get('product_proof') or {}).get('kind') != 'merge':
             state = self.sessions.open_root(final, session_id=session_id,
                                             merge_products=[] if plan['merge_unresolved_sources'] else candidates,
                                             merge_catalog_version=plan.get('merge_catalog_version'), merge_output_files=files,
@@ -661,6 +679,8 @@ class Preparation:
                       merge_product_candidates=candidates, merge_output_files=files)
         if warning := plan.get('merge_product_warning'):
             result['merge_product_warning'] = warning
+        elif plan.get('merge_product') and not state['product']:
+            result['merge_product_warning'] = '已合并副本。预览中的款号暂时无法核实，请恢复报告并确认款号后再出图。'
         result.pop('error', None)
         return result
 
@@ -682,8 +702,9 @@ class Preparation:
                 move = matching_move(row)
                 if move:
                     matched = True
-                    if row['source_path'] != move[destination]:
-                        row['source_path'] = move[destination]
+                    target = str(in_namespace_of(move[destination], row['source_path']))
+                    if row['source_path'] != target:
+                        row['source_path'] = target
                         changed = True
             if changed:
                 state['revision'] += 1

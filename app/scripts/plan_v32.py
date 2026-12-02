@@ -11,7 +11,7 @@ from image_validation import require_image
 from image_zip import require, sha256, color_key
 from output_mapping import RETAINED_OUTPUT_VERSIONS
 from rename_files import durable_json, require_movable_picture, valid_name
-from session_v3 import archive_directory, path_key, now, require_color_confirmation, require_output_outside_sources, slot
+from session_v3 import identity, draft_root_id, new_archive_root, path_key, now, require_color_confirmation, require_output_outside_sources, slot
 from pipeline_v3 import exact_sibling_rename, in_scope
 import scope_v32 as scopes
 
@@ -41,6 +41,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             draft_before, state = state, approved_state
         if hasattr(sessions, 'require_unique_layout'):
             sessions.require_unique_layout(state)
+        root_id = draft_root_id(state)
         original_scope = sessions.allowed(state)
         sessions.require_recovered_sources(original_scope)
         sessions.verify(state)
@@ -54,11 +55,11 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             require(chosen,'请先选择输出目录')
             output = Path(chosen).resolve()
             require(output.is_dir(),'输出目录不存在，请重新选择')
+            output_id = identity(output)
             require_output_outside_sources(output, root, original_scope)
         require(len({tuple(f['file_id']) for f in state['files']})==len(state['files']),'多张图片指向同一文件，无法安全整理')
         job_id = 'v3-' + uuid.uuid4().hex[:24]
-        archive = archive_directory(root) / job_id
-        archive_location = archive.resolve()
+        archive = new_archive_root(root, job_id)
         allowed = [str(p) for p in original_scope] + [str(archive)]
         desired = {}
         shared_rename_targets = {}
@@ -74,7 +75,9 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
                 key = color_spelling(color), n
                 require(key not in positions,'同色同位置有多张图片')
                 positions.add(key)
-                desired[row['id']] = str(root / Path(row['origin_relative']).parent / f"{color}-{n}{Path(row['source_path']).suffix}")
+                name = f"{color}-{n}{Path(row['source_path']).suffix}"
+                valid_name(name)
+                desired[row['id']] = str(root / Path(row['origin_relative']).parent / name)
             for row in rows:
                 if row['id'] in desired:continue
                 current = Path(row['source_path'])
@@ -142,10 +145,11 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         if expected_mapping_sha256 and catalog_file:
             require(mapping_sha256 == expected_mapping_sha256, '读取期间临时映射已变化，请重新预览')
         before=copy.deepcopy(state)
+        before['root_file_id'] = root_id
         plan={'tool_version':pipeline.version,'preview_id':uuid.uuid4().hex,'job_id':job_id,'session_id':session_id,
               'revision':state['revision'],'action':'organize' if action=='organize' else 'package',
               'output_mode':'images' if action=='images' else 'zip','operation':operation,'root':state['root'],
-              'archive_root':str(archive),'archive_location':str(archive_location),'allowed_roots':allowed,'created_at':now(),'entries':entries,
+              'archive_root':str(archive),'archive_location':str(archive),'allowed_roots':allowed,'created_at':now(),'entries':entries,
               'desired':desired,'summary':summary,'mapping':mapping,'catalog_file':catalog_file,
               'mapping_sha256':mapping_sha256,'output_count':output_count,
               'asin_count':asin_count,'asin_by_color':asin_by_color,'before':before,'scope':scope,
@@ -157,7 +161,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         if output:
             delivery=output/(state['product']+'_'+job_id);valid_name(delivery.name)
             require(not delivery.exists(),'本批输出目录已存在，请重新预览')
-            plan.update(output_root=str(output),delivery_root=str(delivery))
+            plan.update(output_root=str(output),output_root_id=output_id,delivery_root=str(delivery))
             if mapping_sheet is not None:
                 plan['mapping_sheet'] = mapping_sheet
             if hasattr(pipeline, 'output_preview_revision'):

@@ -9,6 +9,7 @@ import threading
 import time
 
 from image_zip import InputError, load_json, require
+from path_identity import location_key, path_lineage
 
 
 _held = threading.local()
@@ -67,18 +68,19 @@ def transaction(path):
     active = getattr(_held, 'paths', None)
     if active is None:
         _held.paths = active = set()
-    if lock_path in active:
+    directory_id = location_key(lock_path.parent)
+    if directory_id in active:
         yield
         return
     deadline = time.monotonic() + 10
     while True:
         with file_claim(lock_path) as claimed:
             if claimed:
-                active.add(lock_path)
+                active.add(directory_id)
                 try:
                     yield
                 finally:
-                    active.remove(lock_path)
+                    active.remove(directory_id)
                 return
         require(time.monotonic() < deadline, '本批状态正在由另一进程保存，请稍后重试')
         time.sleep(.025)
@@ -229,4 +231,8 @@ def rename_record_roots(record):
 
 
 def rename_roots_overlap(roots, other_roots):
-    return any(root.is_relative_to(other) or other.is_relative_to(root) for root in roots for other in other_roots)
+    left = [path_lineage(root) for root in roots]
+    right = [path_lineage(root) for root in other_roots]
+    left_keys = {path[0] for path in left}
+    right_keys = {path[0] for path in right}
+    return any(left_keys.intersection(path) for path in right) or any(right_keys.intersection(path) for path in left)

@@ -620,8 +620,8 @@ def distinct_product_spellings(catalog, product):
     return sum(name.casefold() == product.casefold() for name in catalog.get("products", {})) > 1
 
 
-def workbook_product_selector(catalog, selector):
-    """Resolve reported seller SKUs; explicit product codes retain their workbook spelling."""
+def temporary_mapping_product_selector(catalog, selector):
+    """Resolve reported seller SKUs; explicit product codes retain their spelling for the temporary mapping."""
     folded = selector.casefold()
     known_skus = catalog['sku_lookup'].keys() | _blocked_seller_skus(catalog)
     if any(sku.casefold() == folded for sku in known_skus):

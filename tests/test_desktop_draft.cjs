@@ -5,6 +5,32 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const asset = filename => readFileSync(path.join(__dirname, '../app/assets', filename), 'utf8');
+test('workspace navigation serializes open and end and honors an explicitly cleared bookmark', async () => {
+  const calls = [];
+  let releaseFirst;
+  const first = new Promise(resolve => { releaseFirst = resolve; });
+  const context = {window: {}, BOOT: {token: 'synthetic'}, localStorage: {getItem: () => 'old-port'},
+    notice: assert.fail, async fetch(route, options) {
+      assert.equal(route, '/api/desktop-session');
+      const body = JSON.parse(options.body);
+      calls.push(body);
+      if (calls.length === 1) await first;
+      return {ok: true, json: async () => ({lastSession: body.end ? null : body.session_id})};
+    }};
+  vm.runInNewContext(asset('desktop-session.js'), context);
+  const cursor = context.window.desktopDraft;
+  assert.equal(cursor.last('previous-key'), 'old-port');
+  cursor.opened('A');
+  cursor.opened('A');
+  cursor.opened('B');
+  const ended = cursor.ended('B');
+  await Promise.resolve();
+  assert.equal(calls.length, 1);
+  releaseFirst();
+  await ended;
+  assert.deepEqual(calls, [{session_id: 'A', end: false}, {session_id: 'B', end: false}, {session_id: 'B', end: true}]);
+  assert.equal(cursor.last('previous-key'), null);
+});
 const app = asset('app-v32.js');
 const section = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
 const core = [
