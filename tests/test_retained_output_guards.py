@@ -24,7 +24,7 @@ from catalog_v31 import Reports
 from image_zip import sha256
 from local_app_v3 import LocalServer as LocalServerV30
 from output_mapping import OUTPUT_PREVIEW_REVISION
-from pipeline_v3 import Pipeline as PipelineV30
+from pipeline_v3 import Pipeline as PipelineV30, batch_is_running
 from pipeline_v31 import Pipeline as PipelineV31
 from pipeline_v32 import Pipeline as PipelineV32
 from pipeline_v33 import Pipeline as PipelineV33
@@ -117,6 +117,47 @@ class RetainedOutputGuardTests(unittest.TestCase):
                 completed = pipeline.retry_package(failed['task_id'], background=False)
                 self.assertEqual(completed['status'], 'packaged', completed)
                 self.assert_archive(completed, 'B000000091', original)
+
+    def test_reviewed_package_tracks_same_byte_replacements_until_source_read(self):
+        import archive_stage
+        from pipeline_v34 import Pipeline
+
+        self.install_catalog(2, historic=False)
+        photo, sid = self.source('review-file')
+        pipeline = Pipeline(self.sessions)
+        plan = pipeline.exports.prepare(sid, 'images', output_root=self.output)
+        task = pipeline.start(plan['preview_id'], background=False)
+        image = next(Path(task['images_dir']).iterdir())
+        name, data = image.name, image.read_bytes()
+        reviewed = pipeline.preview_output(task['task_id'])
+        original = image.rename(self.base / 'original-output.png')
+        image.write_bytes(data)
+        self.assertNotEqual(image.stat().st_ino, original.stat().st_ino)
+        with self.assertRaisesRegex(ValueError, '成品在预览后发生变化'):
+            pipeline.pack_output(reviewed['preview_id'], background=False)
+        self.assertFalse(list(self.output.rglob('*.zip')))
+
+        reviewed = pipeline.preview_output(task['task_id'])
+        write_batch = archive_stage.write_batch
+        def swap_only_during_read(stream, entries, resolve_source):
+            parked = image.rename(self.base / 'parked.png')
+            image.write_bytes(data)
+            try:
+                return write_batch(stream, entries, resolve_source)
+            finally:
+                image.unlink()
+                parked.rename(image)
+        with patch.object(archive_stage, 'write_batch', swap_only_during_read):
+            failed = pipeline.pack_output(reviewed['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'review-pack-failed', failed)
+        self.assertIn('身份已变化', failed['error'])
+        fresh = pipeline.preview_output(task['task_id'])
+        completed = pipeline.pack_output(fresh['preview_id'], background=False)
+        self.assertEqual(completed['status'], 'packaged', completed)
+        with ZipFile(completed['zip_files'][0]) as result:
+            self.assertEqual(result.read(name), data)
+        image.rename(self.base / 'moved-reviewed.png')
+        self.assertEqual(pipeline.pack_output(fresh['preview_id'], background=False)['zip_files'], completed['zip_files'])
 
     def test_reviewed_package_rejects_a_replaced_delivery_with_identical_files(self):
         import shutil
@@ -614,7 +655,7 @@ class RetainedOutputGuardTests(unittest.TestCase):
             status, result = request('/api/run', {'preview_id': approved['preview_id']})
             self.assertEqual(status, 200, result)
             deadline = time.monotonic() + 10
-            while result['status'] in {'queued', 'running'} and time.monotonic() < deadline:
+            while batch_is_running(result) and time.monotonic() < deadline:
                 time.sleep(.01)
                 status, result = request('/api/task/' + approved['job_id'])
                 self.assertEqual(status, 200, result)

@@ -1,6 +1,7 @@
 """Synthetic process interruptions and safe replay for external image supplements."""
 import json
 from os import environ
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,6 +29,7 @@ class DropRecoveryTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-drop-recovery-')
         self.addCleanup(temporary.cleanup)
         home = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(home / 'coordination')))
         self.root = home / 'synthetic product'
         self.external = home / 'synthetic supplement'
         self.root.mkdir()
@@ -710,6 +712,57 @@ Path.open = stop
         assert_preserved(original[:16])
         self.source.write_bytes(original)
         self.assert_reopen_and_reapply()
+
+    def exercise_linked_partial(self, *, folder):
+        target = self.source.rename(self.external / 'original-bytes.bin')
+        if folder:
+            child = self.external / 'child'
+            child.mkdir()
+            target = target.rename(child / target.name)
+            self.source = child / self.source.name
+        try:
+            self.source.symlink_to(target)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows account cannot create test symlinks')
+            raise
+        inputs = [self.external if folder else self.source]
+        self.plan = self.drops.preview(list(map(str, inputs)), self.sid)
+        self.token = self.plan['preview_id']
+        self.stage = self.root / ('.glassbox-drop-' + self.token)
+        self.final = Path(self.plan['copy_to'])
+        self.interrupt("""
+open_path = Path.open
+def stop(path, mode='r', *args, **kwargs):
+    if mode == 'r+b' and path.name.endswith('.partial'):
+        os._exit(72)
+    return open_path(path, mode, *args, **kwargs)
+Path.open = stop
+""")
+        partial = self.stage / copy_temporary_name(self.source.name)
+        prefix = target.read_bytes()[:12]
+        partial.write_bytes(prefix)
+        proof = partial_file_identity(partial.lstat()), self.journal.read_bytes()
+        outside = self.source.parent.parent / 'outside.bin'
+        os.link(target, outside)  # Same object, outside the confirmed input.
+        different = target.with_name('other.bin')
+        different.write_bytes(target.read_bytes())  # Same bytes but a different object.
+        for replacement in (outside, different):
+            self.source.unlink()
+            self.source.symlink_to(replacement)
+            reopened = Sessions(self.workspace).load(self.sid)
+            self.assertIn('drop_recovery_warning', reopened)
+            self.assertEqual((partial_file_identity(partial.lstat()), self.journal.read_bytes()), proof)
+            self.assertEqual(partial.read_bytes(), prefix)
+        self.source.unlink()
+        self.source.symlink_to(target)
+        self.assert_reopen_and_reapply()
+
+    def test_partial_copy_from_a_selected_leaf_link_uses_its_real_source(self):
+        self.exercise_linked_partial(folder=False)
+
+    def test_partial_copy_from_a_folder_leaf_link_uses_the_confirmed_folder_scope(self):
+        self.exercise_linked_partial(folder=True)
 
 
     def test_interrupted_partial_is_removed_only_after_recording_its_identity(self):

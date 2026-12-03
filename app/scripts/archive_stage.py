@@ -210,6 +210,27 @@ def verify_image(path, row):
             '已有 ASIN 图片与本批不同，已保留：' + str(path))
 
 
+def matches_image_inventory(saved, observed):
+    """Older generation receipts verified content but did not pin individual output files."""
+    if not isinstance(saved, dict) or saved.keys() != observed.keys():
+        return False
+    for name, current in observed.items():
+        original = saved[name]
+        if isinstance(original, dict) and 'file_id' not in original:
+            current = {key: value for key, value in current.items() if key != 'file_id'}
+        if original != current:
+            return False
+    return True
+
+
+def matches_delivery_receipt(saved, observed, image_key=None):
+    if image_key is None:
+        return saved == observed
+    return (isinstance(saved, dict) and image_key in saved
+            and saved == {**observed, image_key: saved[image_key]}
+            and matches_image_inventory(saved[image_key], observed[image_key]))
+
+
 def verify_image_partial(path, row, resolve_source):
     source = Path(resolve_source(row))
     verify_image(source, row)

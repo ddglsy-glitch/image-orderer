@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-import csv
+import csv_export
 import hashlib
 import json
 import os
@@ -17,8 +17,9 @@ from stat import S_ISLNK
 from tempfile import mkdtemp, mkstemp
 
 from image_zip import (PHOTO_EXT, REPORT_EXT, JSON_IO_LOCK, InputError, color_key, legacy_inventory_only, load_json, require, safe_source,
-                       sha256, validate_order, write_json)
+                       sha256, validate_order, verify_v2_positions, write_json)
 from image_validation import require_image
+from path_identity import windows_reserved_component
 from picture_move import locate_transaction_pictures, move_picture_verified, remove_empty_directory_verified, remove_file_verified
 from task_journal import ORIGINAL_FILE_JOURNALS, is_batch_task, require_recovered_sources, transaction
 from root_journal import state_directory, track_rename, transaction as source_transaction
@@ -80,7 +81,7 @@ def _output_receipt(path):
         return _file_receipt(stream)
 
 
-def _recover_export(target):
+def _recover_export(target, approved_digest):
     marker = _export_marker(target)
     if not marker.is_file():
         return None
@@ -98,11 +99,18 @@ def _recover_export(target):
                 '先前导出所在目录已变化：' + str(folder))
     saved, current = _output_receipt(backup), _output_receipt(target)
     require(saved is None or saved == previous, '先前导出备份已变化：' + str(backup))
+    require(current in (previous, new) or current is None and saved == previous,
+            f'导出位置已变化：{target}。请核对现有文件并移至其他位置，再重试。先前文件位置：{backup}')
+    # Check ownership before another export can retire or restore a pending draft.
+    for candidate, receipt in ((target, current), (backup, saved), (stage, new)):
+        if receipt is not None and os.path.lexists(candidate):
+            require(candidate.is_file() and not candidate.is_symlink(), '导出恢复文件已变化：' + str(candidate))
+            with candidate.open('rb') as stream:
+                require(approved_digest(stream) == receipt['sha256'],
+                        '已有导出属于其他任务或内容已变化，已保留：' + str(candidate))
     if current is None and saved == previous:
         _publish_new(backup, target, previous)
         current, saved = previous, None
-    require(current in (previous, new),
-            f'导出位置已变化：{target}。请核对现有文件并移至其他位置，再重试。先前文件位置：{backup}')
     if saved is not None:
         remove_file_verified(backup, previous)
     if os.path.lexists(stage):
@@ -166,7 +174,9 @@ def _publish_approved_output(source, target, receipt, previous):
 
 @contextmanager
 def protect_output(path, action, *, workspace, approved_digest):
+    from path_identity import local_input_path
     target = Path(path).absolute()
+    local_input_path(target)
     with source_transaction(target.parent):
         resolved = target.resolve()
         suffixes = {target.suffix.lower(), resolved.suffix.lower()}
@@ -179,7 +189,7 @@ def protect_output(path, action, *, workspace, approved_digest):
                 parts = location.relative_to(workspace).parts
                 require(not parts or os.path.normcase(parts[0]) not in WORKSPACE_RECORD_ENTRIES,
                         f"{action}不能覆盖工作区内部记录：{target}")
-        recovered = _recover_export(target.parent.resolve() / target.name)
+        recovered = _recover_export(target.parent.resolve() / target.name, approved_digest)
         existing = target.exists() or target.is_symlink()
         if recovered is not None:
             require(suffixes.isdisjoint(PHOTO_EXT), f"{action}不能覆盖已有图片：{target}")
@@ -219,13 +229,13 @@ def protect_output(path, action, *, workspace, approved_digest):
 
 def export_draft(sessions, session_id, path):
     with sessions.lock, protect_output(path, "导出草稿", workspace=sessions.workspace,
-                                       approved_digest=_exported_draft_digest) as (target, publish):
+                                       approved_digest=lambda stream: _exported_draft_digest(stream, session_id)) as (target, publish):
         value = sessions.export(sessions.load(session_id))
         _durable_json(target, value, publish=publish)
         return value
 
 
-def _exported_draft_digest(stream):
+def _exported_draft_digest(stream, session_id):
     prefix = stream.read(64)
     if not prefix.removeprefix(b'\xef\xbb\xbf').lstrip().startswith(b'{'):
         return None
@@ -235,7 +245,7 @@ def _exported_draft_digest(stream):
     except ValueError:
         return None
     if (isinstance(value, dict) and value.get('format') == 'glassbox-image-order'
-            and value.get('kind') == 'draft' and isinstance(value.get('task_id'), str)
+            and value.get('kind') == 'draft' and isinstance(session_id, str) and value.get('task_id') == session_id
             and isinstance(value.get('files'), list)):
         return hashlib.sha256(data).hexdigest()
     return None
@@ -247,6 +257,17 @@ def _durable_json(path, value, *, replacing=True, previous=None, publish=None):
         if previous is not None:
             require(not path.is_symlink() and load_json(path) == previous,
                     "清单在保存前发生变化，已保留现有文件")
+
+
+def create_owned_json(path, value):
+    """Publish a complete new file and return the identity and digest of that very file."""
+    def publish(temporary, receipt):
+        _publish_new(temporary, path, receipt)
+        published.update(receipt)
+
+    published = {}
+    _durable_json(path, value, publish=publish)
+    return published
 
 
 @contextmanager
@@ -288,10 +309,8 @@ def atomic_text_writer(path, *, prefix, replacing=True, publish=None):
 
 
 def valid_name(name):
-    require(isinstance(name, str) and name and name not in {".", ".."} and name == name.strip()
-            and not re.search(r'[<>:"/\\|?*\x00-\x1f]', name) and not name.endswith((".", " ")),
-            f"非法文件名：{name!r}")
-    require(not re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", name, re.I), f"Windows 保留文件名：{name}")
+    require(isinstance(name, str) and name and name not in {".", ".."} and name == name.strip(), f"非法文件名：{name!r}")
+    require(not windows_reserved_component(name), f"非法文件名（Windows 保留文件名）：{name!r}")
     require(len(name.encode("utf-16-le")) // 2 <= 255, f"文件名过长：{name}")
 
 
@@ -301,7 +320,8 @@ def require_movable_picture(path):
 
 
 def inventory(root, manifest):
-    root = Path(root).resolve()
+    from path_identity import local_input_path
+    root = local_input_path(root)
     require(root.is_dir() and manifest.get("folder_name") == root.name, "源图片目录与清单不一致")
     require(manifest.get("kind") == "confirmed", "必须提供预览确认后导出的清单，不能使用草稿")
     require(manifest.get("format") == "glassbox-image-order" and manifest.get("format_version") == 2,
@@ -310,9 +330,16 @@ def inventory(root, manifest):
     files = {}
     for row in manifest.get("files", []):
         path = safe_source(root, row.get("path"))
-        require(row["path"] not in files and path.stat().st_size == row.get("size")
-                and (row["path"] in inventory_only or sha256(path) == row.get("sha256")),
-                f"文件重复或内容变化：{row.get('path')}")
+        require(row["path"] not in files, f"文件重复或内容变化：{row['path']}")
+        # legacy_inventory_only already checked the identity and bytes of its retained rows.
+        if row["path"] not in inventory_only:
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                require("file_id" not in row or row["file_id"] == [info.st_dev, info.st_ino],
+                        f"确认清单中的原图身份已变化：{row['path']}")
+                require(info.st_size == row.get("size") and hashlib.file_digest(stream, "sha256").hexdigest() == row.get("sha256"),
+                        f"文件重复或内容变化：{row['path']}")
+                require(os.path.samestat(info, path.stat()), f"确认清单中的原图身份已变化：{row['path']}")
         files[row["path"]] = row
     require(files, "没有源图片")
     current = {p.relative_to(root).as_posix() for p in recursive_files(root, PHOTO_EXT)}
@@ -325,7 +352,7 @@ def declared_renames(root, manifest, *, verify_files):
     require(isinstance(rows, list) and rows, "没有重命名项目")
     if manifest.get("operation") == "order-and-rename":
         _, files, _ = validate_order(root, manifest, verify_files=verify_files)
-        expected = {}
+        marked = {}
         positions = set()
         for group in manifest.get("groups", []):
             require(group.get("confirmed") is True, "标记尚未确认")
@@ -339,10 +366,8 @@ def declared_renames(root, manifest, *, verify_files):
                 require((color_key(label), slot) not in positions, f"同色位置重复：{label} {slot}")
                 positions.add((color_key(label), slot))
                 n = 1 if slot == "MAIN" else int(slot[2:]) + 1
-                target = str(PurePosixPath(relative).with_name(f"{label}-{n}{PurePosixPath(relative).suffix}"))
-                require(relative not in expected, "一张图不能重复标记")
-                expected[relative] = target
-        require({r.get("source"): r.get("target") for r in rows} == expected, "改名清单与颜色/位置标记不一致")
+                marked[relative] = (label, n)
+        verify_v2_positions(manifest, marked)
     else:
         require(manifest.get("operation") == "rename-only", "未知改名操作")
     return rows
@@ -370,12 +395,12 @@ def check_plan(root, manifest):
         identities.add(identity)
         entries.append({"old": old, "new": new, "sha256": files[old]["sha256"], "size": files[old]["size"],
                         "file_id": list(identity), "temporary": None})
-    existing = {p.relative_to(root).as_posix().casefold(): p.relative_to(root).as_posix()
-                for p in root.rglob("*")}
-    source_keys = {s.casefold() for s in sources}
-    for row in entries:
-        require(row["new"].casefold() not in existing or row["new"].casefold() in source_keys,
-                f"目标名被未选中的文件占用：{row['new']}")
+    parents = {(root / row["new"]).parent for row in entries}
+    for parent in parents:
+        for occupant in parent.iterdir():
+            relative = occupant.relative_to(root).as_posix()
+            require(relative.casefold() not in targets or relative in sources,
+                    f"目标名被未选中的文件占用：{relative}")
     return root, entries
 
 
@@ -499,7 +524,7 @@ def _apply_plan(root, manifest, task, *, fault_after=None):
     task.mkdir(parents=True, exist_ok=True)
     record_path = task / "rename-record.json"
     require(not record_path.exists(), "这个任务已经有改名记录，请使用新任务")
-    record = {"format": "glassbox-rename-record", "format_version": 1, "root": str(root),
+    record = {"format": "glassbox-rename-record", "format_version": 1, "task_id": task.name, "root": str(root),
               "created_at": datetime.now(timezone.utc).isoformat(), "status": "prepared", "entries": entries}
     write_json(task / "input-order.json", manifest)
     record["input_order_sha256"] = sha256(task / "input-order.json")
@@ -571,17 +596,22 @@ def finish_applied_order(record_path, record):
     return updated
 
 
-def _write_rename_map(path, entries):
+def _rename_map_bytes(entries, *, literal_text=True):
     content = StringIO(newline="")
-    writer = csv.DictWriter(content, fieldnames=["old", "new", "sha256", "size"], extrasaction="ignore")
-    writer.writeheader()
-    writer.writerows(entries)
-    expected = content.getvalue().encode("utf-8-sig")
+    csv_export.write_rows(content, ("old", "new", "sha256", "size"), entries, literal_text=literal_text)
+    return content.getvalue().encode("utf-8-sig")
+
+
+def _write_rename_map(path, entries):
+    expected = _rename_map_bytes(entries)
     require(not path.is_symlink(), "改名对照位置被占用，已保留现有文件")
     previous = path.read_bytes() if path.exists() else None
     if previous == expected:
         return
-    require(previous is None or expected.startswith(previous), "现有改名对照与本批不符，已保留现有文件")
+    if previous is not None and not expected.startswith(previous):
+        # An older complete or interrupted export may contain literal, unprefixed filenames.
+        require(_rename_map_bytes(entries, literal_text=False).startswith(previous),
+                "现有改名对照与本批不符，已保留现有文件")
     temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.writing")
     created = False
     try:
@@ -598,16 +628,19 @@ def _write_rename_map(path, entries):
             temporary.unlink(missing_ok=True)
 
 
+def matches_order_handoff(current, order, previous, legacy_ui):
+    # Older handoffs omitted journal IDs and sometimes retained the pre-rename UI paths.
+    return (current in (order, previous) or isinstance(legacy_ui, dict) and
+            any(current == {**version, "ui": legacy_ui} for version in (previous, order)))
+
+
 def _write_order_if_needed(path, order, previous, *, legacy_ui=None):
     require(not path.is_symlink(), "清单位置被占用，已保留现有文件")
     if path.exists():
         current = load_json(path)
         if current == order:
             return
-        # Older handoffs omitted journal IDs and sometimes retained the pre-rename UI paths.
-        compatible = current == previous or (isinstance(legacy_ui, dict) and any(
-            current == {**version, "ui": legacy_ui} for version in (previous, order)))
-        require(compatible,
+        require(matches_order_handoff(current, order, previous, legacy_ui),
                 "现有清单与本批不符，已保留现有文件")
         _durable_json(path, order, previous=current)
     else:

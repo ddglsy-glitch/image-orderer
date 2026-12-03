@@ -139,6 +139,44 @@ test('v2 keeps sequential and fixed editing behavior across its own draft restor
   }
 });
 
+test('v2 preserves native identities as exact integers across restore, marking, export and undo',async()=>{
+  const page=offlinePage(2),name='Red-1.jpg',source=entry(name);
+  const incoming=async text=>page.view.importFile({text:async()=>text});
+  const exportDraft=async()=>{
+    await page.$('draft-button').onclick();
+    return page.downloads.at(-1).text();
+  };
+  const wide='18446744073709551615';
+  await page.view.loadFolder([source]);
+  page.view.addColor('Red');
+  page.view.toggle(name);
+  const plain=await exportDraft();
+  assert.ok(!plain.includes('"file_id"'));
+  const native=plain.replace('"size": 1','"file_id": [451, '+wide+'], "size": 1');
+  await incoming(native);
+  page.$('preview-button').onclick();
+  await page.$('confirmed-export').onclick();
+  const confirmed=await page.downloads.at(-1).text();
+  const exact=new RegExp('"file_id"\\s*:\\s*\\[\\s*451,\\s*'+wide+'\\s*\\]');
+  assert.match(confirmed,exact);
+  assert.equal(JSON.parse(confirmed).kind,'confirmed');
+  page.view.toggle(name);
+  assert.match(await exportDraft(),exact);
+  for(const damaged of [native.replace(wide,'-5'),native.replace('"size": 1','"size": 2')]){
+    const history=page.state.history.length;
+    await incoming(damaged);
+    assert.match(page.$('notice').textContent,/导入失败/);
+    assert.equal(page.state.history.length,history);
+    assert.match(await exportDraft(),exact);
+  }
+  await incoming(plain);
+  assert.ok(!(await exportDraft()).includes('"file_id"'));
+  page.view.undo();
+  assert.match(await exportDraft(),exact);
+  await page.view.loadFolder([{...source,webkitRelativePath:'other/'+name}]);
+  assert.ok(!(await exportDraft()).includes('"file_id"'));
+});
+
 test('offline pages use the Python image suffix for new manifests and verify the entire old inventory',async()=>{
   const names=['Red-1.jpg','.PNG','jpg','.hidden.PNG','..jpg','clip.psd'];
   const inputs=names.map(n=>entry(n));
@@ -225,6 +263,26 @@ test('v2 replacement preview validates the resulting basename inside its origina
   assert.match(page.$('notice').textContent,/非法文件名/);
   run('plain','one','front-red');
   assert.equal(page.state.preview.rows[0].target,'sub/front-red.png');
+});
+
+test('v2 rejects Windows device aliases in normal and advanced previews and preserves legal lookalikes',async()=>{
+  const page=offlinePage(2), leaf='one.png';
+  await page.view.loadFolder([entry(leaf)]);
+  page.$('check-all').onchange({target:{checked:true}});
+  page.$('replace-mode').value='plain';page.$('find-text').value='one';
+  for(const stem of ['COM¹','lpT² .proof','COM³','CONin$','conOUT$ .detail','nUL .part']){
+    page.state.marks.set(leaf,{color:stem,position:1});
+    page.$('preview-button').onclick();
+    assert.equal(page.state.preview,null,stem);assert.match(page.$('notice').textContent,/非法文件名/);
+    page.$('replace-text').value=stem;page.$('replace-preview').onclick();
+    assert.equal(page.state.preview,null,stem);assert.match(page.$('notice').textContent,/非法文件名/);
+  }
+  for(const stem of ['COM⁴','COM10','LPT0','.LPT¹','COM¹-front','CONOUT$x']){
+    page.state.marks.set(leaf,{color:stem,position:1});page.$('preview-button').onclick();
+    assert.equal(page.state.preview.rows[0].target,stem+'-1.png');
+    page.$('replace-text').value=stem;page.$('replace-preview').onclick();
+    assert.equal(page.state.preview.rows[0].target,stem+'.png');
+  }
 });
 
 test('v2 prompts only after a change to the saved selection and keeps marking undo independent',async()=>{
@@ -355,6 +413,66 @@ test('v2 reports both conflicting marked colors before confirmation and preserve
     p.$('replace-preview').onclick();
     assert.equal(p.state.preview.rows[0].target,'back.png');
   }
+});
+
+test('v2 preserves a report-only package order across editing, export, and undo of a different binding',async()=>{
+  const old='0abcdef123456789',current='123456789abcdef0';
+  const catalog={version:current,source:{name:'latest.csv'},all_colors:[],sku_lookup:{},
+    products:{ME123:{colors:{Blue:['B000000002']}},ME2:{colors:{Green:['B000000003']}}}};
+  const page=offlinePage(2,catalog);
+  const file=entry('Red-1.jpg');
+  await page.view.loadFolder([file]);
+  const currentDraft=await page.view.manifest('draft');
+  const order={format:'glassbox-image-order',format_version:2,kind:'confirmed',operation:'pack-only',
+    folder_name:'ME123',product:'ME123',catalog_version:old,unmarked_policy:'keep',
+    files:currentDraft.files,groups:[{id:'g0',label:'Red',order:[file.name],excluded:[],
+      slots:{[file.name]:'MAIN'},confirmed:true,confirmed_at:'2026-01-01'}],untouched:[]};
+  await restore(page,order);
+  assert.equal(page.state.catalogVersion,old);
+  assert.equal(page.state.pin,null);
+  assert.match(page.$('source-note').textContent,new RegExp(old));
+  assert.ok(!page.$('colors').innerHTML.includes('Blue'));
+  page.$('sku-button').onclick();
+  page.view.toggle(file.name);page.view.toggle(file.name);
+  page.$('preview-button').onclick();await page.$('confirmed-export').onclick();
+  let exported=JSON.parse(await page.downloads.at(-1).text());
+  assert.equal(exported.catalog_version,old);assert.equal(exported.catalog_snapshot,null);
+  await restore(page,exported);
+  await restore(page,currentDraft);
+  assert.equal(page.state.catalogVersion,current);assert.equal(page.state.pin.version,current);
+  page.$('undo-button').onclick();
+  assert.equal(page.state.catalogVersion,old);assert.equal(page.state.pin,null);
+  page.$('clear-all').onclick();await page.$('draft-button').onclick();
+  exported=JSON.parse(await page.downloads.at(-1).text());
+  assert.equal(exported.catalog_version,old);assert.equal(exported.groups.length,0);
+  await restore(page,{...order,product:''});
+  await page.view.loadFolder([file]);
+  assert.equal(page.state.product,'');assert.equal(page.state.catalogVersion,old);
+  await page.view.loadFolder([{...file,webkitRelativePath:'NoSKU/'+file.name}]);
+  assert.equal(page.state.catalogVersion,null);assert.equal(page.state.pin,null);
+  page.$('sku-input').value='ME2';page.view.applyProduct();
+  exported=await page.view.manifest('draft');
+  assert.equal(exported.catalog_version,current);assert.equal(exported.catalog_snapshot.product,'ME2');
+});
+
+test('v2 rejects invalid or contradictory report versions before replacing the draft',async()=>{
+  const page=offlinePage(2);
+  await page.view.loadFolder([entry('Red-1.jpg')]);page.view.addColor('Red');page.view.toggle('Red-1.jpg');
+  const draft=await page.view.manifest('draft');
+  const old='0abcdef123456789';
+  const pin={version:old,product:'ME123',colors:{Red:['B000000001']}};
+  for(const fields of [
+    {catalog_version:'unknown'}, {catalog_version:5},
+    {catalog_version:null,catalog_snapshot:pin}, {catalog_version:old,catalog_snapshot:{...pin,version:'123456789abcdef0'}},
+    {catalog_version:old,catalog_snapshot:{...pin,product:'ME2'}}, {catalog_version:old,catalog_snapshot:{...pin,colors:null}},
+  ]){
+    const previous=page.state.marks;
+    await restore(page,{...draft,product:'ME123',...fields});
+    assert.match(page.$('notice').textContent,/导入失败.*(版本|快照)无效/);
+    assert.equal(page.state.marks,previous);assert.equal(page.state.catalogVersion,null);
+  }
+  delete draft.catalog_version;delete draft.catalog_snapshot;await restore(page,draft);
+  assert.equal(page.state.marks.size,1);assert.equal((await page.view.manifest('draft')).catalog_version,null);
 });
 
 test('v2 SKU fallback follows the original report across Unicode spellings and keeps exact selectors usable',async()=>{
@@ -522,4 +640,102 @@ test('v2 checks surviving marks and renames before it restores an inferred confi
   old.operation='rename-only';old.renames=[{source:first,target:'caption.png'}];
   await restore(page,old);
   assert.deepEqual([...page.state.marks.values()].map(m=>m.position),[1,2]);
+});
+
+test('v2 checks explicit slots and every restored UI field before changing the draft',async()=>{
+  const page=offlinePage(2),[first,second]=originals;
+  await page.view.loadFolder(originals.map(name=>entry(name)));
+  page.view.addColor('Red'); page.view.toggle(first); page.view.toggle(second);
+  page.$('preview-button').onclick(); await page.$('confirmed-export').onclick();
+  const approved=JSON.parse(await page.downloads[0].text());
+  await restore(page,approved);
+  const history=page.state.history.length, prior=page.state.marks;
+  for(const edit of [
+    order=>{order.renames[0].slot='PT01';},
+    order=>{order.renames[0].target='Red-2.jpg';},
+    order=>{order.ui.marks[1][1].position=3;},
+    order=>{order.ui='anything';}, order=>{order.ui.extra='Blue';}, order=>{order.ui.extra=[12];},
+    order=>{order.ui.active=[];}, order=>{order.ui.display=142;},
+    order=>{order.ui.checked={};}, order=>{order.ui.checked=[false];},
+    order=>{order.ui.marks='no';}, order=>{order.ui.marks=[[first,{color:5,position:1}]];},
+    order=>{order.ui.marks=[[second,{color:'Red',position:'2'}]];}
+  ]){
+    const broken=structuredClone(approved); edit(broken); await restore(page,broken);
+    assert.match(page.$('notice').textContent,/导入失败/);
+    assert.equal(page.state.marks,prior);
+    assert.equal(page.state.history.length,history);
+    assert.deepEqual([...page.state.marks.values()].map(mark=>mark.position),[1,2]);
+  }
+});
+
+test('v2 confirmed order-and-rename restores exactly the marked and retained inventory',async()=>{
+  const page=offlinePage(2),[first,second,loose]=['one.png','two.png','extra.png'];
+  await page.view.loadFolder([first,second,loose].map(name=>entry(name)));
+  page.view.addColor('Red');page.view.toggle(first);page.view.toggle(second);
+  page.$('preview-button').onclick();await page.$('confirmed-export').onclick();
+  const order=JSON.parse(await page.downloads[0].text());
+  const removeSelected=o=>{
+    o.groups[0].order.pop();delete o.groups[0].slots[second];o.untouched.push(second);
+  };
+  const edits=[
+    removeSelected,
+    o=>{removeSelected(o);o.renames.pop();}, // A UI mark alone still identifies the omitted photo.
+    o=>{removeSelected(o);o.ui.marks.pop();}, // The surviving rename alone identifies it as well.
+    o=>o.ui.marks.pop(),o=>{o.ui.marks[1]=o.ui.marks[0];},o=>o.renames.pop(),
+    o=>o.renames.push(o.renames[0]),o=>{o.untouched=[];},o=>o.untouched.push(first),
+    o=>o.groups[0].excluded.push(second),o=>{o.groups[0].slots[loose]='PT08';},
+    o=>{o.groups.push({...o.groups[0],id:'other',order:[],excluded:[loose],slots:{}});o.untouched=[];},
+    o=>{o.groups.push({...o.groups[0],label:'Blue',order:[],excluded:[loose],slots:{}});o.untouched=[];},
+    o=>{o.groups[0].slots[second]='MAIN';o.renames[1].slot='MAIN';o.renames[1].target='Red-1.png';o.ui.marks[1][1].position=1;}
+  ];
+  const prior=page.state.marks,history=page.state.history.length;
+  for(const change of edits){
+    const broken=structuredClone(order);change(broken);await restore(page,broken);
+    assert.match(page.$('notice').textContent,/导入失败/);
+    assert.equal(page.state.marks,prior);assert.equal(page.state.history.length,history);
+  }
+  delete order.ui;
+  await restore(page,order);
+  assert.match(page.$('notice').textContent,/原文件校验通过/);
+  page.$('preview-button').onclick();await page.$('confirmed-export').onclick();
+  const result=JSON.parse(await page.downloads.at(-1).text());
+  assert.deepEqual(result.groups[0].slots,{[first]:'MAIN',[second]:'PT01'});
+  assert.deepEqual(result.untouched,[loose]);
+  assert.deepEqual(result.renames.map(row=>row.source),[first,second]);
+});
+
+test('canceling a replacement still lets the user choose the same manifest or folder again',async()=>{
+  for(const version of [1,2]){
+    const page=offlinePage(version), files=[entry('Red-1.jpg')];
+    await page.view.loadFolder(files);
+    if(version===2)page.view.addColor('Red');
+    page.view.toggle('Red-1.jpg');
+    await page.$('draft-button').onclick();
+    const saved=page.downloads[0];
+    page.view.toggle('Red-1.jpg');
+    let accepted=false,prompts=0;
+    page.view.confirm=()=>{prompts++;return accepted;};
+    const picker=page.$('import-input');
+    const choose=async(input,name,selection)=>{
+      if(input.value===name)return; // The native picker fires no change for an identical selection.
+      input.value=name;input.files=selection;
+      await input.onchange({target:input});
+    };
+    await choose(picker,'saved.json',[saved]);
+    assert.equal(page.state.dirty,true);
+    accepted=true;
+    await choose(picker,'saved.json',[saved]);
+    assert.equal(prompts,2);
+    assert.equal(page.state.dirty,false);
+    assert.match(page.$('notice').textContent,/原文件校验通过/);
+    if(version===1){
+      page.view.toggle('Red-1.jpg');
+      const folder=page.$('folder-input');
+      const next={...entry('Blue-1.jpg'),webkitRelativePath:'ME124/Blue-1.jpg'};
+      accepted=false;await choose(folder,'ME124',[next]);
+      assert.equal(page.state.folder,'ME123');
+      accepted=true;await choose(folder,'ME124',[next]);
+      assert.equal(page.state.folder,'ME124');
+    }
+  }
 });

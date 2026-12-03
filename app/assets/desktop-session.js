@@ -1,5 +1,15 @@
 // The service port may change on restart. Remember navigation in the workspace.
 window.desktopDraft = (() => {
+  // The tab keeps its write credential when the startup URL is removed from history.
+  try {
+    const key = 'imageorderer-write-token';
+    if (BOOT.token) sessionStorage.setItem(key, BOOT.token);
+    else BOOT.token = sessionStorage.getItem(key);
+  } catch { /* Storage can be disabled. The startup URL still opens a writable page. */ }
+  if (!BOOT.token) {
+    BOOT.resumeWarning = [BOOT.resumeWarning, '此标签页只能查看。需要编辑时，请从启动器重新打开图序。']
+      .filter(Boolean).join(' ');
+  }
   let current = null;
   let pending = Promise.resolve();
 

@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from PIL import Image
@@ -23,6 +24,7 @@ class MergeProductTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-merge-product-')
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.home / 'coordination')))
         self.workspace = self.home / 'workspace'
         self.output = self.home / 'out'
         self.output.mkdir()

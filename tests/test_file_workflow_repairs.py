@@ -47,6 +47,127 @@ class FileWorkflowRepairTests(unittest.TestCase):
         Image.new('RGB', (5, 4), color).save(file)
         return file
 
+    def test_suffix_discloses_replacements_and_syncs_only_matching_drafts_and_rows(self):
+        source = self.root / 'suffix'
+        replaced = self.image(source, 'Red 1.png')
+        unchanged = self.image(source, 'Red 2.png')
+        old = self.drops.apply(self.drops.preview([str(replaced)])['preview_id'])['session']
+        mixed = self.sessions.open_root(source)
+        replaced.rename(self.root / 'original.held')
+        self.image(source, replaced.name, 'blue')
+        active = self.sessions.open_root(source)
+        plan = self.preparation.prepare('suffix', root=source, session_id=active['session_id'])
+        warnings = plan.get('suffix_draft_warnings', [])
+        self.assertEqual(len(warnings), 2)
+        for state in (old, mixed):
+            self.assertTrue(any(state['session_id'] in item and str(replaced) in item for item in warnings))
+        receipt = self.preparation.plans / (plan['preview_id'] + '.json')
+        legacy = dict(plan)
+        legacy.pop('suffix_draft_warnings')
+        durable_json(receipt, legacy)
+        with self.assertRaisesRegex(InputError, '草稿.*重新预览'):
+            self.preparation.start(plan['preview_id'], background=False)
+        self.assertTrue(replaced.exists())
+        durable_json(receipt, plan)
+        done = self.preparation.start(plan['preview_id'], background=False)
+        self.assertEqual(done['status'], 'renamed', done.get('error'))
+        affected = [active['session_id'], mixed['session_id']]
+        self.assertCountEqual(done['affected_session_ids'], affected)
+        self.assertEqual(done['suffix_draft_warnings'], warnings)
+        self.assertEqual(self.sessions.load(old['session_id']), old)
+        mixed_paths = [r['source_path'] for r in self.sessions.load(mixed['session_id'])['files']]
+        self.assertCountEqual(mixed_paths, [str(replaced), str(unchanged.with_stem(unchanged.stem + '-'))])
+        record_path = Path(done['rename_record'])
+        record = load_json(record_path)
+        self.assertCountEqual(record.pop('affected_session_ids'), affected)
+        # An applied receipt from the older format can recover without reopening the drafts.
+        durable_json(record_path, record)
+        durable_json(record_path.with_name('task.json'), {**done, 'status': 'prepare-failed', 'error': 'interrupted'})
+        restored = self.preparation.task(done['task_id'])
+        self.assertEqual(restored['status'], 'renamed')
+        self.assertCountEqual(restored['affected_session_ids'], affected)
+        undone = self.preparation.undo(done['task_id'])
+        self.assertCountEqual(undone['affected_session_ids'], affected)
+        self.assertTrue(replaced.is_file() and unchanged.is_file())
+
+    def test_only_operations_requiring_an_archive_refuse_a_volume_root(self):
+        from pipeline_v3 import Pipeline as OriginalPipeline
+
+        source = self.root / 'volume'
+        first = self.image(source, 'Red-1.png')
+        extra = self.image(source, 'Red-2.png')
+        report = self.root / 'catalog.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000001\n', encoding='utf-8')
+        catalog_data.update_catalog(report, self.sessions.workspace)
+        state = self.sessions.open_root(source, product_override='ME42')
+        sid = state['session_id']
+        self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'position': None} if row['source_path'] == str(extra) else row for row in state['files']]})
+        # Give the disposable source the same inside-source archive layout as a drive root.
+        with patch('session_v3.archive_directory', return_value=source / '-未选用图片'):
+            for pipeline in (self.pipeline, OriginalPipeline(self.sessions)):
+                with self.subTest(engine=type(pipeline)), self.assertRaisesRegex(InputError, '卷根目录'):
+                    pipeline.prepare(sid, 'organize')
+            with patch('plan_v32.require_external_archive', create=True):
+                legacy = self.pipeline.prepare(sid, 'organize')
+            declined = self.pipeline.start(legacy['preview_id'], background=False)
+            self.assertEqual(declined['status'], 'organize-failed', declined)
+            self.assertIn('卷根目录', declined['error'])
+            self.assertFalse((source / '-未选用图片').exists())
+            self.assertTrue(first.exists() and extra.exists())
+            slots = self.pipeline.exports.prepare(sid, 'images', slots=['MAIN'], output_root=self.output)
+            self.assertEqual(self.pipeline.start(slots['preview_id'], background=False)['status'], 'images-ready')
+            rename = self.pipeline.prepare(sid, 'organize', operation='rename-only',
+                                           targets=[{'id': state['files'][0]['id'], 'name': 'Red-manual.png'}])
+            self.assertEqual(self.pipeline.start(rename['preview_id'], background=False)['status'], 'organized')
+            self.assertTrue((source / 'Red-manual.png').is_file() and extra.is_file())
+            self.assertFalse((source / '-未选用图片').exists())
+        from session_v3 import require_external_archive
+        volume_root = Path(source.anchor)
+        archive = archive_directory(volume_root) / 'test-batch'
+        with self.assertRaisesRegex(InputError, '卷根目录'):
+            require_external_archive(volume_root, archive, [{'new': str(archive / extra.name)}])
+
+    def test_legacy_collision_scan_only_lists_destination_parents_and_blocks_all_occupants(self):
+        from rename_files import check_plan
+
+        root = self.root / 'legacy'
+        photo = self.image(root / 'selected', 'Red.png')
+        blue = self.image(root / 'unrelated' / 'deeper', 'Blue.png')
+        directory = photo.with_name('taken.png')
+        directory.mkdir()
+        other = photo.with_name('other.PNG')
+        other.write_bytes(b'non-image occupant')
+        manifest = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                    'operation': 'rename-only', 'folder_name': root.name,
+                    'files': [{'path': p.relative_to(root).as_posix(), 'size': p.stat().st_size, 'sha256': sha256(p)}
+                              for p in (photo, blue, other)],
+                    'renames': [{'source': 'selected/Red.png', 'target': 'selected/red.png'}]}
+        junction = root / 'linked'
+        if os.name == 'nt':
+            import _winapi
+            outside = self.image(self.root / 'external', 'Black.png')
+            _winapi.CreateJunction(str(outside.parent), str(junction))
+            self.addCleanup(junction.rmdir)
+        scandir = os.scandir
+        visited = []
+
+        def observe(path):
+            visited.append(Path(path))
+            return scandir(path)
+
+        with patch('os.scandir', side_effect=observe), patch.object(Path, 'rglob', autospec=True, side_effect=Path.rglob) as recursive:
+            _, moves = check_plan(root, manifest)
+        self.assertEqual(moves[0]['new'], 'selected/red.png')
+        recursive.assert_not_called()
+        self.assertEqual(visited.count(root / 'unrelated'), 1)
+        self.assertEqual(visited.count(root / 'unrelated' / 'deeper'), 1)
+        self.assertNotIn(junction, visited)
+        for name in ('Taken.png', 'other.png'):
+            manifest['renames'][0]['target'] = 'selected/' + name
+            with self.subTest(name=name), self.assertRaisesRegex(InputError, '占用'):
+                check_plan(root, manifest)
+
     def test_organize_leaves_relative_image_links_in_place(self):
         folder = self.root / 'ME42 photos'
         regular = self.image(folder, 'Red-1.jpg')
@@ -241,6 +362,74 @@ class FileWorkflowRepairTests(unittest.TestCase):
         task = self.pipeline.start(plan['preview_id'], background=False)
         self.assertEqual(task['status'], 'organized', task)
         self.assertEqual((root / (maximum + '-1.png')).read_bytes(), original)
+
+    def test_device_aliases_in_normal_advanced_and_suffix_previews(self):
+        from pipeline_v3 import Pipeline as OriginalPipeline
+        from pipeline_v31 import Pipeline as LegacyPipeline
+        from rename_files import valid_name
+
+        invalid = ('cOm¹.jpg', 'LPT² .extra.png', 'COM³.bmp', 'conIN$.png', 'CONout$ .jpg', 'aux .png')
+        legal = ('COM⁴.png', 'COM10.png', 'LPT0.png', '.LPT¹.png', 'COM¹-front.png', 'CONOUT$x.png')
+        for name in invalid:
+            with self.subTest(name=name), self.assertRaisesRegex(InputError, '保留文件名'):
+                valid_name(name)
+        for name in legal:
+            valid_name(name)
+
+        root = self.root / 'photos'
+        source = self.image(root, 'CO.png')
+        state = self.sessions.open_root(root)
+        sid = state['session_id']
+        state = self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**state['files'][0], 'color': 'lPt² .front', 'position': 1}]})
+        uid = state['files'][0]['id']
+        for engine in (self.pipeline, LegacyPipeline(self.sessions), OriginalPipeline(self.sessions)):
+            previous = set(engine.previews.glob('*.json'))
+            with self.subTest(engine=type(engine).__module__, mode='organize'), self.assertRaisesRegex(InputError, '保留文件名'):
+                engine.prepare(sid, 'organize')
+            with self.subTest(engine=type(engine).__module__, mode='rename-only'), self.assertRaisesRegex(InputError, '保留文件名'):
+                engine.prepare(sid, 'organize', operation='rename-only', targets=[{'id': uid, 'name': 'COM¹.png'}])
+            self.assertEqual(set(engine.previews.glob('*.json')), previous)
+            plan = engine.prepare(sid, 'organize', operation='rename-only', targets=[{'id': uid, 'name': legal[4]}])
+            self.assertEqual(Path(plan['entries'][0]['new']).name, legal[4])
+        with self.assertRaisesRegex(InputError, '保留文件名'):
+            self.preparation.prepare('suffix', root=root, suffix='M¹')
+        self.assertTrue(source.is_file())
+
+    def test_rename_previews_refuse_dangling_links_and_accept_a_batch_swap(self):
+        from pipeline_v3 import Pipeline as OriginalPipeline
+        from pipeline_v31 import Pipeline as LegacyPipeline
+
+        root = self.root / 'photos'
+        first = self.image(root, 'Red-7.png')
+        second = self.image(root, 'Red-8.png', 'blue')
+        state = self.sessions.open_root(root)
+        sid = state['session_id']
+        dangling = root / 'Red-1.png'
+        missing = Path('missing-image')
+        try:
+            dangling.symlink_to(missing)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows account cannot create test symlinks')
+            raise
+        real_bytes = [photo.read_bytes() for photo in (first, second)]
+        uid, other = [row['id'] for row in state['files']]
+        for engine in (self.pipeline, LegacyPipeline(self.sessions), OriginalPipeline(self.sessions)):
+            previous = set(engine.previews.glob('*.json'))
+            for kwargs in ({}, {'operation': 'rename-only', 'targets': [{'id': uid, 'name': dangling.name}]}):
+                with self.subTest(engine=type(engine).__module__, operation=kwargs.get('operation')), self.assertRaisesRegex(InputError, '占用'):
+                    engine.prepare(sid, 'organize', **kwargs)
+                self.assertEqual(set(engine.previews.glob('*.json')), previous)
+                self.assertEqual(dangling.readlink(), missing)
+            plan = engine.prepare(sid, 'organize', operation='rename-only', targets=[
+                {'id': uid, 'name': second.name}, {'id': other, 'name': first.name}])
+            self.assertEqual(len(plan['entries']), 2)
+        done = engine.start(plan['preview_id'], background=False)
+        self.assertEqual(done['status'], 'organized', done)
+        self.assertEqual([second.read_bytes(), first.read_bytes()], real_bytes)
+        self.assertFalse(dangling.exists())
+        self.assertEqual(dangling.readlink(), missing)
 
     def test_directory_link_move_uses_the_real_allowed_scope(self):
         root = self.root / 'scope'
@@ -735,6 +924,20 @@ with patch.object(session_v3, 'durable_json', exit_after_first_draft):
         self.assertEqual([(row['source_path'], row['position']) for row in reopened['files']], [(str(copied), 5)])
         self.assertEqual(self.sessions.allowed(reopened), [child, copied])
         self.sessions.confirm_product(sid, 'ME42')
+        for destination in (archive.parent, archive, copied.parent):
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(InputError, '备用目录之外'):
+                    self.pipeline.prepare(sid, 'images', output_root=destination)
+                with self.assertRaisesRegex(InputError, '备用目录之外'):
+                    self.pipeline.exports.prepare(sid, 'images', slots=['PT04'], output_root=destination)
+        # An ordinary preview saved before this check must stop before moving originals.
+        with patch('plan_v32.require_output_outside_sources'):
+            unsafe = self.pipeline.prepare(sid, 'images', output_root=copied.parent)
+        rejected = self.pipeline.start(unsafe['preview_id'], background=False)
+        self.assertEqual(rejected['status'], 'organize-failed', rejected)
+        self.assertIn('备用目录之外', rejected['error'])
+        self.assertEqual(sha256(copied), digest)
+        self.assertFalse(Path(unsafe['delivery_root']).exists())
         package = self.pipeline.exports.prepare(sid, colors=['Red'], slots=['PT04'], output_root=self.output)
         finished = self.pipeline.start(package['preview_id'], background=False)
         self.assertEqual(finished['status'], 'packaged', finished)

@@ -264,6 +264,29 @@ class OrdinaryRecoveryTests(unittest.TestCase):
     def plan(self, action='package'):
         return self.pipeline.prepare(self.sid, action, scope={'mode': 'colors', 'colors': ['Red']})
 
+    def test_recovered_ordinary_images_verify_pinned_and_historical_content_only_receipts(self):
+        from rename_files import durable_json
+        from session_v3 import identity
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                plan = self.plan('images')
+                delivery = Path(plan['delivery_root'])
+                self.stop_child(plan['preview_id'], 'after-ordinary-publication', delivery)
+                job = self.pipeline.task_path(plan['job_id'])
+                receipt = job / 'ordinary-images-receipt.json'
+                saved = load_json(receipt)
+                for name, row in saved['inventory'].items():
+                    self.assertEqual(row['file_id'], identity(delivery / 'ASIN图片' / name))
+                    if legacy:
+                        row.pop('file_id')
+                if legacy:
+                    durable_json(receipt, saved)
+                    durable_json(job / 'images-generated.json', saved['inventory'])
+                recovered = self.pipeline.task(plan['job_id'])
+                self.assertEqual(recovered['status'], 'images-ready', recovered)
+                for name, row in recovered['generated_inventory'].items():
+                    self.assertEqual(row['file_id'], identity(Path(recovered['images_dir']) / name))
+
     def test_archive_sync_failure_leaves_public_path_clear_for_retry(self):
         plan = self.plan()
         with patch('archive_stage.fsync', side_effect=OSError('synthetic ZIP sync failure')) as sync:

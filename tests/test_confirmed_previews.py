@@ -31,6 +31,24 @@ from workflow_v34 import main as workflow_main
 
 
 class ConfirmedPreviewTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'Windows source-root comparison')
+    def test_manifest_root_override_compares_only_local_paths(self):
+        from workflow import check_draft_root
+        import path_identity
+        resolve = Path.resolve
+        def local_resolve(path, *args, **kwargs):
+            if path.drive.upper() == 'Q:' or 'example.invalid' in path.drive:
+                self.fail('unexpected lookup of manifest root')
+            return resolve(path, *args, **kwargs)
+
+        drive = path_identity._drive_type
+        with (patch.object(Path, 'resolve', local_resolve),
+              patch.object(path_identity, '_drive_type', side_effect=lambda p: 4 if p.startswith('Q:') else drive(p))):
+            check_draft_root(self.root, self.root)
+            for recorded in (r'\\example.invalid\photos', r'Q:\photos'):
+                with self.subTest(recorded=recorded), self.assertRaisesRegex(ValueError, '本地'):
+                    check_draft_root(self.root, recorded)
+
     def setUp(self):
         temporary = TemporaryDirectory(prefix='image-orderer-confirmed-preview-')
         self.addCleanup(temporary.cleanup)
@@ -360,6 +378,39 @@ class ConfirmedPreviewTests(unittest.TestCase):
         self.assertEqual(report['input_sha256'], {'order': sha256(order), 'mapping': sha256(mapping), 'slots': None})
         with ZipFile(path / report['packages'][0]['name']) as archive:
             self.assertEqual(archive.namelist(), ['B012345678.MAIN.jpg'])
+
+    def test_legacy_rename_map_exports_text_and_undo_uses_exact_record(self):
+        import csv
+        import rename_files
+
+        old_name, new_name = '=1+1.jpg', '+2.jpg'
+        original = self.red.rename(self.root / old_name)
+        photos = [{'path': p.name, 'size': p.stat().st_size, 'sha256': sha256(p)} for p in (original, self.blue)]
+        manifest = self.root.parent / 'literal-names.json'
+        manifest.write_text(json.dumps({'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                            'operation': 'rename-only', 'folder_name': self.root.name, 'files': photos,
+                            'renames': [{'source': old_name, 'target': new_name}]}), encoding='utf8')
+        result = self.command('rename', '--root', self.root, '--order', manifest)
+        record = Path(result['rename_record'])
+        entries = load_json(record)['entries']
+        self.assertEqual([(row['old'], row['new']) for row in entries], [(old_name, new_name)])
+        csv_path = record.with_name('rename-map.csv')
+        expected = csv_path.read_bytes()
+        with csv_path.open(encoding='utf-8-sig', newline='') as stream:
+            row, = csv.DictReader(stream)
+        self.assertEqual((row['old'], row['new']), ("'" + old_name, "'" + new_name))
+        previous = expected.replace(("'" + old_name).encode(), old_name.encode()).replace(("'" + new_name).encode(), new_name.encode())
+        for contents in (previous, previous[:-10]):
+            csv_path.write_bytes(contents)
+            rename_files._write_rename_map(csv_path, entries)
+            self.assertEqual(csv_path.read_bytes(), expected)
+        csv_path.write_bytes(b'unrelated document')
+        with self.assertRaisesRegex(ValueError, '不符'):
+            rename_files._write_rename_map(csv_path, entries)
+        self.assertEqual(csv_path.read_bytes(), b'unrelated document')
+        csv_path.write_bytes(expected)
+        self.command('undo', '--record', record)
+        self.assertEqual(sha256(original), photos[0]['sha256'])
 
     def test_legacy_status_recovers_the_applied_rename_and_package_handoff_after_exit(self):
         photos = [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
@@ -708,6 +759,30 @@ with patch.object(rename_files, 'durable_json', interrupt):
         self.assertEqual(self.command('slot-run', *args, '--sku', 'ME1-Blue-S')['status'], 'packaged')
         self.assertEqual(self.command('run', *args, '--sku', 'ME1-Red-S')['status'], 'packaged')
 
+    def test_scoped_sku_and_temporary_workbook_only_check_the_published_files(self):
+        sessions = Sessions(self.workspace)
+        drops = Drops(sessions)
+        blue_draft = drops.apply(drops.preview([str(self.blue)])['preview_id'])['session']
+        sessions.confirm_product(blue_draft['session_id'], 'ME2')
+        mapping = self.root.parent / 'red mapping.xlsx'
+        workbook = Workbook()
+        workbook.active.append(('SKU', 'ASIN'))
+        workbook.active.append(('ME1-Red-S', 'B012345679'))
+        workbook.save(mapping)
+        workbook.close()
+        expected_red = self.red.read_bytes()
+        for command in ('slot-run', 'run'):
+            args = ('--session', self.session, '--output-root', self.output)
+            for flags, asin in [(('--sku', 'ME1'), 'B012345671'),
+                                (('--mapping', mapping), 'B012345679')]:
+                with self.subTest(command=command, flags=flags):
+                    result = self.command(command, *args, '--color', 'Red', *flags)
+                    with ZipFile(result['zip_files'][0]) as archive:
+                        self.assertEqual(archive.namelist(), [asin + '.MAIN.jpg'])
+                        self.assertEqual(archive.read(archive.namelist()[0]), expected_red)
+                    refused = self.command(command, *args, '--color', 'Blue', *flags, expect=2)
+                    self.assertIn('其他款号', refused['error'])
+
     def test_changed_scoped_order_previews_are_read_only_and_apply_the_exact_approved_slot(self):
         sessions = Sessions(self.workspace)
         manifest = self.changed_red_order(sessions)
@@ -895,6 +970,54 @@ with patch.object(rename_files, 'durable_json', interrupt):
         self.assertEqual(restored['scope'], state['scope'])
         self.assertEqual(sha256(existing), before['Red-2.jpg'])
         self.assertEqual(self.source_inventory(), before)
+
+    def test_rename_targets_cannot_fall_back_to_whole_folder_organizing(self):
+        sessions = Sessions(self.workspace)
+        state = sessions.load(self.session)
+        order = sessions.export(state, confirmed=True)
+        row = state['files'][0]
+        order['rename_targets'] = [{'id': row['id'], 'name': 'approved.jpg'}]
+        path = self.root.parent / 'contradictory.json'
+        before = sessions.file(self.session).read_bytes(), self.source_inventory()
+        for operation in (None, 'organize', 'export-only'):
+            if operation:
+                order['operation'] = operation
+            path.write_text(json.dumps(order), encoding='utf8')
+            with self.subTest(operation=operation):
+                with self.assertRaisesRegex(InputError, 'rename-only'):
+                    sessions.restore_order(self.session, order, state['revision'])
+                for program in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v34.py'):
+                    result = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / program), 'run',
+                                             '--workspace', str(self.workspace), '--order', str(path), '--only-organize'],
+                                            capture_output=True, encoding='utf8', timeout=30)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn('rename-only', json.loads(result.stdout)['error'])
+                self.assertEqual((sessions.file(self.session).read_bytes(), self.source_inventory()), before)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows extended paths')
+    def test_replacement_draft_accepts_equivalent_root_spellings_and_checks_identity(self):
+        sessions = Sessions(self.workspace)
+        state = sessions.load(self.session)
+        orders = [sessions.export(state, confirmed=True),
+                  sessions.export({**state, 'scope': {'mode': 'colors', 'colors': ['Red']}}, confirmed=True)]
+        sessions.file(self.session).unlink()
+        replacement = self.command('open', '--root', self.root)
+        sid = replacement['session_id']
+        self.command('confirm-product', '--session', sid, '--sku', 'ME1')
+        manifest = self.root.parent / 'equivalent-root.json'
+        args = ('preview', '--order', manifest, '--session', sid, '--only-organize', '--root', self.root)
+        for order in orders:
+            with self.subTest(version=order['format_version']):
+                order['source_root'] = chr(92) * 2 + '?' + chr(92) + str(self.root)
+                manifest.write_text(json.dumps(order), encoding='utf8')
+                self.assertEqual(self.command(*args)['session_id'], sid)
+                red = next(row for row in order['files'] if row['color'] == 'Red')
+                red['file_id'] = [0, 0]
+                manifest.write_text(json.dumps(order), encoding='utf8')
+                self.assertIn('身份', self.command(*args, expect=2)['error'])
+                order['source_root'] = str(self.root.parent)
+                manifest.write_text(json.dumps(order), encoding='utf8')
+                self.assertIn('目录', self.command(*args, expect=2)['error'])
 
     def test_confirmed_order_with_no_original_draft_can_use_a_verified_local_replacement(self):
         root = self.root.parent / 'Photos awaiting SKU'

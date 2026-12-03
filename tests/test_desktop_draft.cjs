@@ -5,6 +5,20 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const asset = filename => readFileSync(path.join(__dirname, '../app/assets', filename), 'utf8');
+test('a launcher tab retains its credential on refresh and a fresh tab starts without it', () => {
+  const values = new Map();
+  const storage = {setItem: (k, v) => values.set(k, v), getItem: k => values.get(k) ?? null};
+  function open(token, sessionStorage) {
+    const context = {window: {}, BOOT: {token}, sessionStorage};
+    vm.runInNewContext(asset('desktop-session.js'), context);
+    return context.BOOT.token;
+  }
+  assert.equal(open('synthetic-write', storage), 'synthetic-write');
+  assert.equal(open(null, storage), 'synthetic-write');
+  assert.equal(open(null, {getItem: () => null}), null);
+  assert.equal(open('synthetic-write', undefined), 'synthetic-write');
+});
+
 test('workspace navigation serializes open and end and honors an explicitly cleared bookmark', async () => {
   const calls = [];
   let releaseFirst;
@@ -89,8 +103,9 @@ function fixture(api) {
       elements.set(id, {
         hidden: true, dataset: {}, handlers,
         addEventListener(name, handler) { handlers.set(name, handler); },
+        removeEventListener(name, handler) { if (handlers.get(name) === handler) handlers.delete(name); },
         querySelector(selector) {
-          return id === 'draft-discard-dialog' || id === 'pack-dialog' ? dialogLabels[selector] ?? null : null;
+          return ['draft-discard-dialog','pack-dialog','preview-dialog','slot-preview-dialog'].includes(id) ? dialogLabels[selector] ?? null : null;
         },
         querySelectorAll() { return []; },
         replaceChildren() {},
@@ -1523,6 +1538,56 @@ test('reviewed ZIP failure keeps the same batch naming undo beside the packaging
   h.S.session.pending_job = 'recovering';
   h.context.renderResult();
   assert.doesNotMatch(h.$('result').innerHTML, /data-job-action="undo"/);
+});
+
+test('returning from an output preview cancels a pending save and stays disabled after submission',async()=>{
+  for(const slot of [false,true]){
+    for(const stopAt of ['save','rejected','accepted']){
+      const routes=[];
+      let releaseSave,reply;
+      const h=fixture(async(route)=>{
+        routes.push(route);
+        if(route==='/api/save')return new Promise(resolve=>{releaseSave=()=>resolve({revision:2,product:'DEMO'});});
+        assert.equal(route,'/api/run');
+        return new Promise((resolve,reject)=>{reply=()=>stopAt==='rejected'?reject(Error('synthetic rejection')):resolve({session_id:'draft'});});
+      });
+      vm.runInContext(section('async function submitBatch(', 'async function saveOrderDownload('),h.context);
+      const dialog=h.$(slot?'slot-preview-dialog':'preview-dialog');
+      const back=dialog.querySelector('[data-close]');
+      h.context.pollJob=async()=>{};
+      h.context.setSession(draft());
+      const plan={action:'package',preview_id:'review'};
+      h.S.preview=plan;
+      if(slot){
+        const addon=asset('addons-v33.js');
+        h.context.T33={slotPreview:plan,slotOwner:h.S.session};
+        vm.runInContext(addon.slice(addon.indexOf('function visibleSlotPreview('),addon.indexOf('function slotButtons('))+
+          addon.slice(addon.indexOf("$('slot-execute').onclick"),addon.indexOf("$('slot-export-order').onclick")),h.context);
+      }
+      const confirm=slot?h.$('slot-execute').onclick:h.context.execute;
+      dialog.showModal();h.S.dirty++;
+      const confirming=confirm();await tick();
+      assert.deepEqual(routes,['/api/save']);
+      if(stopAt==='save')dialog.close();
+      releaseSave();await tick();
+      if(stopAt==='save'){
+        await confirming;assert.deepEqual(routes,['/api/save']);
+        continue;
+      }
+      assert.equal(back.disabled,true);
+      let prevented=false;
+      dialog.handlers.get('cancel')({preventDefault(){prevented=true;}});
+      assert.equal(prevented,true);
+      await confirm();
+      assert.deepEqual(routes,['/api/save','/api/run']);
+      reply();
+      if(stopAt==='rejected')await assert.rejects(confirming,/synthetic rejection/);
+      else await confirming;
+      assert.equal(back.disabled,false);
+      assert.equal(dialog.handlers.has('cancel'),false);
+      assert.equal(dialog.open,stopAt==='rejected');
+    }
+  }
 });
 
 test('a reviewed ZIP preview and confirmation belong to the visible draft and batch', async () => {

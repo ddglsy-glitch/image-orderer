@@ -48,6 +48,7 @@ class RetryCompatibilityTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-retry-')
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(base / 'coordination')))
         self.input = base / 'ME42 photos'
         self.output = base / 'out'
         self.input.mkdir()

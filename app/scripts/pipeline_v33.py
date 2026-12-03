@@ -1,12 +1,12 @@
 """3.3 dispatcher; ordinary organizing keeps the retained 3.2 transaction semantics."""
 from zipfile import BadZipFile
 
-from image_zip import load_json, require
+from image_zip import require
 from rename_files import durable_json
 from pipeline_v3 import INTERRUPTED_ORGANIZE_ERROR, batch_is_running, legacy_worker_active
 from pipeline_v32 import Pipeline as BasePipeline
 from export_v33 import SLOT_WORKER, SlotExport, without_unpublished_delivery
-from task_journal import compare_and_write, worker_active
+from task_journal import compare_and_write, read_task, worker_active
 
 
 class Pipeline(BasePipeline):
@@ -27,7 +27,7 @@ class Pipeline(BasePipeline):
         if recovered is not None:
             return recovered
         if path.exists():
-            task = load_json(path)
+            task = read_task(path)
             if task.get('stage') == 'reviewed-packaging' or task.get('pack_preview_id'):
                 return super().task(job_id)
             if task.get('operation') == 'export-only':

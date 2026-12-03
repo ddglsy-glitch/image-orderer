@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 
 from image_zip import InputError, load_json, require
-from path_identity import location_key, windows_spellings
+from path_identity import local_input_path, location_key, windows_spellings
 from task_journal import (COMPLETED_RENAME_STATES, ORIGINAL_FILE_JOURNALS, PENDING_RENAME_STATES, file_claim,
                           rename_record_roots, rename_roots_overlap, transaction as registry_transaction)
 
@@ -266,9 +266,9 @@ def overlaps(directory, keys, ancestors, own):
 def transaction(root, *, required=True):
     # Desktop and CLI (including separate workspaces) must resolve aliases to
     # the same lock without adding private files to the user's source folder.
+    canonical = local_input_path(root)
     directory = active_directory()
     directory.mkdir(parents=True, exist_ok=True)
-    canonical = Path(root).resolve()
     keys = _lock_keys(canonical)
     ancestors = {key for parent in canonical.parents for key in _lock_keys(parent)}
     own = getattr(_held, 'paths', None)

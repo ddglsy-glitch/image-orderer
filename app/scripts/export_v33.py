@@ -11,6 +11,7 @@ import time
 import uuid
 import zipfile
 from contextlib import ExitStack, contextmanager, nullcontext
+from path_identity import local_input_path
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,10 +21,10 @@ import task_journal
 import scope_v32 as scopes
 from image_zip import color_key, load_json, require, sha256
 from image_validation import require_image
-from output_mapping import hold_output_directory, output_directory_id
+from output_mapping import confirmed_output_id, hold_output_directory, output_directory_id, preview_output_id
 from picture_move import remove_empty_directory_verified, remove_file_verified
 from rename_files import durable_json, valid_name
-from session_v3 import check_file, identity, now, path_key, position, require_output_outside_sources, slot
+from session_v3 import check_file, existing_directory, identity, now, path_key, position, require_output_outside_sources, slot
 from catalog_data import CATALOG_REQUIRED, color_spelling
 
 
@@ -84,7 +85,8 @@ class SlotExport:
         return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def prepare(self, session_id, action='package', *, colors=None, slots=None, output_root=None,
-                mapping_override=None, mapping_path=None, expected_mapping_sha256=None, mapping_sheet=None):
+                mapping_override=None, mapping_path=None, expected_mapping_sha256=None, mapping_sheet=None,
+                expected_output_id=None):
         require(action in {'images', 'package'}, '按位置生成只支持 ASIN 图片或 ZIP')
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, '任务正在执行')
@@ -107,7 +109,7 @@ class SlotExport:
                 catalog_file = self.sessions.workspace / 'catalogs' / state['catalog_version'] / 'catalog.json'
             else:
                 require(mapping_path, '临时映射需要记录来源文件')
-                mapping, catalog_file = mapping_override, Path(mapping_path).resolve()
+                mapping, catalog_file = mapping_override, local_input_path(mapping_path)
             self.sessions.check_mapping_colors(state, mapping, participating, '商品报告' if mapping_override is None else '临时映射')
             normalized = scopes.normalize_mapping(mapping, [{'label': c, 'order': [r['id'] for r in rows if r['color'] == c]}
                                                             for c in participating], scope)
@@ -122,15 +124,14 @@ class SlotExport:
                                     'file_id': row['file_id']})
             if action == 'package':
                 archive_stage.split_entries(entries)
-            output = Path(str(output_root or self.sessions.settings()['output_root'] or '')).resolve()
-            require((output_root or self.sessions.settings()['output_root']) and output.is_dir(), '请先选择已有输出目录')
-            output_id = identity(output)
+            output = existing_directory(output_root or self.sessions.settings()['output_root'], '请先选择已有输出目录')
+            output_id = preview_output_id(output, expected_output_id)
             require_output_outside_sources(output, state['root'], allowed)
             valid_name(state['product'])
             job_id = 'v3-' + uuid.uuid4().hex[:24]
             delivery = output / (state['product'] + '_' + job_id)
             require(not delivery.exists(), '输出批次已存在')
-            mapping_sha256 = sha256(catalog_file)
+            mapping_sha256 = image_zip.local_input_digest(catalog_file)
             if expected_mapping_sha256:
                 require(mapping_sha256 == expected_mapping_sha256, '读取期间临时映射已变化，请重新预览')
             plan = {'kind': 'slot-export', 'operation': 'export-only', 'tool_version': self.pipeline.version, 'preview_id': uuid.uuid4().hex,
@@ -176,7 +177,7 @@ class SlotExport:
         require_output_outside_sources(plan['output_root'], state['root'], allowed)
         for row in plan['source_files']:
             require_image(check_file(row, allowed))
-        require(sha256(plan['catalog_file']) == plan['mapping_sha256'], '固定映射发生变化，请提供原版本或重新预览')
+        require(image_zip.local_input_digest(plan['catalog_file']) == plan['mapping_sha256'], '固定映射发生变化，请提供原版本或重新预览')
         if retry:
             self.pipeline.validate_previous_mapping(plan, state)
         else:
@@ -193,6 +194,7 @@ class SlotExport:
                 'files': plan['source_files'], 'selection_signature': plan['signature'], 'missing': plan['missing'], 'exported_at': now()}
 
     def from_manifest(self, data, *, output_root=None):
+        image_zip.require_order_operation(data)
         require(data.get('format') == 'glassbox-image-order' and data.get('format_version') == 5
                 and data.get('kind') == 'confirmed' and data.get('operation') == 'export-only', '需要第5版已确认的只读输出清单')
         original = self.pipeline.preview(data['source_preview_id'])
@@ -203,21 +205,19 @@ class SlotExport:
                 and original['product'] == data.get('product') and original['catalog_version'] == data.get('catalog_version')
                 and original['source_files'] == data.get('files') and original['missing'] == data.get('missing'),
                 '确认单与本机预览记录不一致，请重新预览')
-        require(sha256(original['catalog_file']) == original['mapping_sha256'], '确认单使用的映射已变化')
+        require(image_zip.local_input_digest(original['catalog_file']) == original['mapping_sha256'], '确认单使用的映射已变化')
         older_preview = (original.get('tool_version') != self.pipeline.version
                          or original.get('output_preview_revision') != getattr(self.pipeline, 'output_preview_revision', None))
         if older_preview:
             pinned = self.sessions.workspace / 'catalogs' / str(original['catalog_version']) / 'catalog.json'
-            require(Path(original['catalog_file']).resolve() == pinned.resolve(),
+            require(local_input_path(original['catalog_file']) == pinned.resolve(),
                     '旧版确认单使用临时映射，请用当前版本重新预览并核对 ASIN')
         plan = self.prepare(data['task_id'], data['action'], colors=data['colors'], slots=data['slots'],
                             output_root=output_root or original['output_root'],
                             mapping_override=None if older_preview else original['mapping'],
                             mapping_path=original['catalog_file'], expected_mapping_sha256=original['mapping_sha256'],
-                            mapping_sheet=original.get('mapping_sheet'))
+                            mapping_sheet=original.get('mapping_sheet'), expected_output_id=confirmed_output_id(original, output_root))
         require(plan['signature'] == data['selection_signature'], '确认清单与当前所选图片不一致，请重新预览')
-        if output_root is None and 'output_root_id' in original:
-            require(original['output_root_id'] == plan['output_root_id'], '输出目录已变化，请重新预览')
         if older_preview:
             expected = {(row['id'], row['target']) for row in original['entries']}
             actual = {(row['id'], row['target']) for row in plan['entries']}
@@ -281,7 +281,7 @@ class SlotExport:
             else:
                 with task_journal.transaction(journal):
                     if journal.is_file():
-                        return load_json(journal)
+                        return task_journal.read_task(journal)
                     durable_json(job / 'plan-v33.json', plan)
                     durable_json(job / 'input-order-v5.json', self.manifest(plan))
                     durable_json(journal, task)
@@ -723,12 +723,13 @@ class SlotExport:
         receipt = job / COMPLETION_RECEIPT
         if 'completion_receipt_format' in plan or receipt.exists() or receipt.is_symlink():
             require(plan.get('completion_receipt_format', COMPLETION_RECEIPT_FORMAT) == COMPLETION_RECEIPT_FORMAT
-                    and self._bound_json(receipt) == self._completion_data(plan, task, folder),
+                    and archive_stage.matches_delivery_receipt(self._bound_json(receipt), self._completion_data(plan, task, folder),
+                                                               'outputs' if plan['output_mode'] == 'images' else None),
                     '已发布的成品与原交付凭据不一致，已保留')
         elif plan['output_mode'] == 'images':
             generated = job / 'images-generated.json'
             if generated.exists() or generated.is_symlink():
-                require(self._bound_json(generated) == task['generated_inventory'],
+                require(archive_stage.matches_image_inventory(self._bound_json(generated), task['generated_inventory']),
                         '已发布图片与原交付记录不一致，已保留')
 
     def recover_published(self, journal, task, *, repair_legacy_status=False):
@@ -760,14 +761,13 @@ class SlotExport:
             expected = {entry['target']: entry for entry in plan['entries']}
             files = self._direct_children(images)
             require({path.name for path in files} == expected.keys(), '已有 ASIN 图片清单与本批不同')
-            inventory = {}
-            for path in files:
-                require(path.is_file(), '已有 ASIN 图片目录包含无关项目')
-                entry = expected[path.name]
-                archive_stage.verify_image(path, entry)
-                inventory[path.name] = {'source': path.name, 'target': path.name, 'size': entry['size'], 'sha256': entry['sha256']}
+            allowed = sorted({entry['asin'] for entry in expected.values()})
+            inventory = self.pipeline._inventory(images, set(allowed))
+            require(inventory.keys() == expected.keys() and all(
+                (row['size'], row['sha256']) == (expected[name]['size'], expected[name]['sha256'])
+                for name, row in inventory.items()), '已有 ASIN 图片与本批不同，已保留')
             task.update(status='images-ready', images_dir=str(final / 'ASIN图片'), generated_inventory=inventory,
-                        allowed_asins=sorted({e['asin'] for e in plan['entries']}))
+                        allowed_asins=allowed)
         else:
             batches = self._zip_batches(plan)
             names = self._package_names(plan, batches)

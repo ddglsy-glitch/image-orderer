@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -26,6 +27,7 @@ class ResumeTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='image-orderer-342-resume-')
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(base / 'coordination')))
         self.root = base / 'Synthetic Pictures'
         self.root.mkdir()
         self.workspace = base / 'workspace'

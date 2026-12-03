@@ -39,6 +39,7 @@ class DesktopApiRecoveryTests(unittest.TestCase):
     def setUp(self):
         base = self.enterContext(TemporaryDirectory(prefix='image-orderer-api-recovery-'))
         self.base = Path(base).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'coordination')))
         self.server = LocalServer(self.base / 'workspace', runtime_directory=self.base / 'runtime')
         worker = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
         worker.start()
@@ -1049,6 +1050,75 @@ class DesktopApiRecoveryTests(unittest.TestCase):
         self.assertEqual(result.name, 'B000000002.MAIN.png')
         self.assertEqual(result.read_bytes(), photo.read_bytes())
         self.assertFalse(any(new_default.iterdir()))
+
+    def test_confirmed_output_directory_survives_desktop_to_cli_handoff(self):
+        import subprocess
+        from local_app_v31 import LocalServer as RetainedServer
+
+        report = self.base / 'report.tsv'
+        report.write_text('SKU\tASIN\nME42-Red-S\tB000000001\n', encoding='utf8')
+        self.server.reports.apply(self.server.reports.preview(report)['preview_id'])
+        workspace = self.server.sessions.workspace
+        for tag, entry in [('v31', 'workflow_v31.py'), ('v32', 'workflow_v32.py'), ('v34', 'workflow_v34.py')]:
+            with self.subTest(entry=entry):
+                source = self.photo('ME42 ' + tag, 'Red.png')
+                expected = source.read_bytes()
+                chosen = self.base / ('chosen ' + tag)
+                chosen.mkdir()
+                server = self.server
+                if tag == 'v31':
+                    server = self.enterContext(RetainedServer(workspace))
+                    worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                    worker.start()
+                    self.addCleanup(server.shutdown)
+                sessions = server.sessions
+                state = sessions.open_root(source.parent)
+                sessions.set_output(chosen)
+                args = {'session_id':state['session_id'], 'revision':state['revision']}
+                status, _, body = self.response('/api/preview', {**args, 'action':'package'}, server=server)
+                self.assertEqual(status, 200, body)
+                preview = json.loads(body)
+                status, _, body = self.response('/api/export', {**args, 'kind':'confirmed',
+                                                'preview_id':preview['preview_id']}, server=server)
+                self.assertEqual(status, 200, body)
+                manifest = self.base / (tag + '.json')
+                manifest.write_bytes(body)
+                if tag == 'v34':
+                    slot_plan = server.pipeline.exports.prepare(state['session_id'], 'images', output_root=chosen)
+                    slot_order = server.pipeline.exports.manifest(slot_plan)
+                original = chosen.with_name(chosen.name + ' original')
+                chosen.rename(original)
+                chosen.mkdir()
+                if tag == 'v34':
+                    self.assertEqual(self.request('/api/slot-from-order', {'order':slot_order})[0], 400)
+                    with self.assertRaisesRegex(ValueError, '输出目录已变化'):
+                        server.pipeline.exports.from_manifest(slot_order, output_root=chosen)
+
+                def run(command, *flags, expect=0):
+                    script = Path(__file__).resolve().parents[1] / 'app' / 'scripts' / entry
+                    result = subprocess.run([sys.executable, '-B', '-X', 'utf8', str(script), command, '--workspace',
+                                             str(workspace), '--order', str(manifest), *map(str,flags)],
+                                            capture_output=True, encoding='utf8')
+                    self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
+                    return json.loads(result.stdout)
+                for flags in [(), ('--output-root', chosen)]:
+                    result = run('run', *flags, expect=2)
+                    self.assertIn('输出目录已变化', result['error'])
+                    self.assertFalse(list(chosen.iterdir()))
+                    self.assertEqual(source.read_bytes(), expected)
+                legacy = json.loads(body)
+                del legacy['output_root_id']
+                manifest.write_text(json.dumps(legacy), encoding='utf8')
+                self.assertEqual(Path(run('preview')['output_root']), chosen)
+                manifest.write_bytes(body)
+                destination = self.base / ('relocated ' + tag)
+                destination.mkdir()
+                result = run('run', '--output-root', destination)
+                archive = Path(result['zip_files'][0])
+                self.assertTrue(archive.is_relative_to(destination))
+                with ZipFile(archive) as package:
+                    self.assertEqual(package.read('B000000001.MAIN.png'), expected)
+                self.assertFalse(list(chosen.iterdir()))
 
     def test_long_folder_exports_bound_both_archive_and_download_names(self):
         report = self.base / 'report.tsv'

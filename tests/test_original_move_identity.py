@@ -184,3 +184,71 @@ class OriginalMoveIdentityTests(unittest.TestCase):
             picture_move.move_picture_verified(source, destination, expected)
         self.assertEqual(source.read_bytes(), changed)
         self.assertFalse(destination.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows directory sharing')
+    def test_new_archive_parent_is_pinned_while_its_original_is_hashed(self):
+        root, (first, extra) = self.photos('archive-parent')
+        state = self.sessions.open_root(root)
+        sid = state['session_id']
+        self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'position': None} if row['source_path'] == str(extra) else row for row in state['files']]})
+        plan = self.pipeline.prepare(sid, 'organize')
+        moved = next(row for row in plan['entries'] if row['old'] == str(extra))
+        archived = Path(moved['new'])
+        self.assertFalse(archived.parent.exists())
+        original = identity(extra)
+        attempts = []
+        verify = picture_move._require_verified
+
+        def check_sharing(stream, source, entry):
+            if entry.get('id') == moved['id'] and source.name.startswith('.__glassbox_') and archived.parent.exists():
+                parked = archived.parent.with_name('renamed-parent')
+                try:
+                    archived.parent.rename(parked)
+                except PermissionError as exc:
+                    attempts.append(exc.winerror)
+                else:
+                    parked.rename(archived.parent)
+                    self.fail('The archive parent was released before verifying the source')
+            return verify(stream, source, entry)
+
+        with patch.object(picture_move, '_require_verified', side_effect=check_sharing):
+            done = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(done['status'], 'organized', done)
+        self.assertEqual(len(attempts), 1)
+        self.assertIn(attempts[0], (5, 32))
+        self.assertEqual(identity(archived), original)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows volume-local moves')
+    def test_volume_boundary_error_restores_staged_originals(self):
+        import ctypes
+        root, originals = self.photos('volume-boundary')
+        first, extra = originals
+        proofs = [(identity(p), p.read_bytes()) for p in originals]
+        state = self.sessions.open_root(root)
+        sid = state['session_id']
+        self.sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'position': None} if row['source_path'] == str(extra) else row for row in state['files']]})
+        plan = self.pipeline.prepare(sid, 'organize')
+        destination = Path(next(entry['new'] for entry in plan['entries'] if entry['old'] == str(extra)))
+        set_info = picture_move._set_file_info
+        refused = []
+
+        def simulate_volume_boundary(handle, operation, buffer, length):
+            if operation == picture_move.FILE_RENAME_INFO_CLASS:
+                info = picture_move.FileRenameInfo.from_buffer(buffer)
+                offset = picture_move.FileRenameInfo.FileName.offset
+                name = ctypes.string_at(ctypes.addressof(buffer) + offset, info.FileNameLength).decode('utf-16-le')
+                if name == picture_move._extended_path(destination):
+                    refused.append(name)
+                    ctypes.set_last_error(17)  # ERROR_NOT_SAME_DEVICE
+                    return 0
+            return set_info(handle, operation, buffer, length)
+
+        with patch.object(picture_move, '_set_file_info', side_effect=simulate_volume_boundary):
+            done = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(done['status'], 'organize-failed')
+        self.assertEqual(len(refused), 1)
+        self.assertFalse(destination.exists())
+        self.assertEqual([(identity(p), p.read_bytes()) for p in originals], proofs)
+        self.assertEqual(list(root.glob('.__glassbox_*')), [])

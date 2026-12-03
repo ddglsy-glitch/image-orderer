@@ -1,12 +1,11 @@
 """Authenticated loopback service for the dedicated Windows drop window."""
 import argparse
 from functools import partial
-import hmac
 import os
 import secrets
 import threading
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 import local_app_v33 as previous
 from catalog_data import color_spelling
@@ -87,9 +86,6 @@ class Handler(previous.Handler):
             return super().do_GET()
         try:
             if url.path == '/':
-                require(self.headers.get('Host') == self.server.origin.removeprefix('http://'), '请求主机不合法')
-                if not hmac.compare_digest(parse_qs(url.query).get('key', [''])[0], self.server.token):
-                    self.authenticate()
                 template = (previous.ASSETS / 'image-orderer-v34.html').read_text(encoding='utf-8')
                 self.send_page(template, VERSION, colorKeys=True)
             else:

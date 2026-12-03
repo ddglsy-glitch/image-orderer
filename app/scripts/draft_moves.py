@@ -7,7 +7,7 @@ from stat import S_ISREG
 
 from image_zip import PHOTO_EXT, _relative_source_path, load_json, require
 from path_identity import in_named_tree, in_namespace_of
-from session_v3 import archive_directory, check_file
+from session_v3 import archive_directory, check_file, recorded_archive_root
 
 
 def _matches_current_path(path, row):
@@ -40,6 +40,7 @@ def _committed_records(workspace, root):
                 if not archive_owner and shared_root is None:
                     continue
             task = load_json(path.with_name('task.json'))
+            recorded_archive_root(record, path.parent)
             if (task['task_id'] != path.parent.name or task['session_id'] != record['session_id']
                     or Path(task['root']) != owner
                     or record['format'] != 'glassbox-organize-record' or record['format_version'] != 3
@@ -84,6 +85,7 @@ def _committed_records(workspace, root):
             owner = Path(plan['destination'])
             if (plan['mode'] != 'suffix' or task['mode'] != 'suffix'
                     or plan['task_id'] != task['task_id'] or task['task_id'] != path.parent.name
+                    or record.get('task_id', path.parent.name) != path.parent.name
                     or task['destination'] != str(owner) or not owner.is_absolute()
                     or plan['sources'] != record['allowed_roots'] or plan['sources'] != [str(owner)]):
                 continue
@@ -163,7 +165,8 @@ def _legacy_rename_record(path, root):
     if not owner.is_absolute() or not (related or _parent_archive_path(root, owner, include_container=True)):
         return None
     task = load_json(path.with_name('task.json'))
-    if (task['task_id'] != path.parent.name or Path(task['root']) != owner
+    if (task['task_id'] != path.parent.name or record.get('task_id', path.parent.name) != path.parent.name
+            or Path(task['root']) != owner
             or task['output'] != str(path.parent)
             or task.get('rename_record', str(path)) != str(path)):
         return None

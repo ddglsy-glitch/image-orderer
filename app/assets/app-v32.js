@@ -557,20 +557,30 @@ async function pollJob(task, session = S.session) {
     notice(task.error || '执行失败',true);
 }
 
-async function submitBatch(request, onAccepted, stillConfirmed = () => true) {
+async function submitBatch(request, onAccepted, stillConfirmed = () => true, reviewDialog = null) {
   const session = S.session;
   if (!session || S.working) return;
+  const preventCancel = event => event.preventDefault();
+  const back = reviewDialog?.querySelector('[data-close]');
   S.working = true;
   render();
   try {
     await flush();
-    if (S.session !== session || !stillConfirmed()) return;
+    if (S.session !== session || !stillConfirmed() || (reviewDialog && !reviewDialog.open)) return;
+    if (reviewDialog) {
+      back.disabled = true;
+      reviewDialog.addEventListener('cancel', preventCancel);
+    }
     const task = await request();
     if (S.session !== session) return;
     if (task.session_id !== session.session_id) throw Error('提交的批次不属于当前草稿');
     onAccepted?.();
     await pollJob(task, session);
   } finally {
+    if (reviewDialog) {
+      back.disabled = false;
+      reviewDialog.removeEventListener('cancel', preventCancel);
+    }
     S.working = false;
     render();
     renderResult();
@@ -583,7 +593,7 @@ async function execute(){
   return submitBatch(() => {
     requireOutputProduct(plan.action);
     return api('/api/run',{preview_id:plan.preview_id});
-  }, () => $('preview-dialog').close(), () => S.preview === plan);
+  }, () => $('preview-dialog').close(), () => S.preview === plan, $('preview-dialog'));
 }
 async function saveOrderDownload(response, fallbackName) {
   if (!response.ok) {

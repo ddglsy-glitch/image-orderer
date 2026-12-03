@@ -15,6 +15,7 @@ from root_journal import transaction as source_transaction
 from image_zip import InputError, load_json, require, sha256, write_json
 from task_journal import compare_and_write, transaction as task_transaction, worker_active, worker_claim
 
+from path_identity import local_input_path, same_named_location
 from project_paths import DEFAULT_WORKSPACE, LOCAL_DIRECTORY
 
 
@@ -40,8 +41,7 @@ def pinned_catalog(workspace, order, *, optional=False):
         if optional and not (Path(workspace) / "catalog-current.json").exists():
             return None, None, None
         _, path = catalog_data.current_catalog(workspace)
-    data, digest = image_zip.read_verified_input(path, load_json)
-    require(data.get("version") == path.parent.name, "商品数据与启用的版本记录不一致")
+    data, digest = image_zip.read_verified_input(path, catalog_data.read_catalog_version, path.parent.name)
     return data, path, digest
 
 
@@ -69,6 +69,7 @@ def legacy_package_product(workspace, order, requested, catalog=None):
 
 def require_executable_order(workspace, path, order):
     require(isinstance(order, dict), '清单必须是一个 JSON 对象')
+    image_zip.require_order_operation(order)
     message = '这是批次内部的记录快照，不能执行。请从草稿重新预览并导出确认清单'
     require('batch_snapshot' not in order, message)
     if 'operation' in order or 'action' in order or order.get('kind') != 'confirmed':
@@ -116,7 +117,7 @@ def retained_draft_mapping(sessions, state, mapping, requested, *, sheet=None, c
 
 def check_draft_root(requested, recorded):
     if requested is not None:
-        require(requested and recorded and Path(requested).resolve() == Path(recorded).resolve(),
+        require(requested and recorded and same_named_location(local_input_path(requested), local_input_path(recorded)),
                 "--root 与清单或草稿的原图目录不同，请核对要处理的任务")
 
 
@@ -157,7 +158,7 @@ def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
     if args.sheet is not None:
         options['mapping_sheet'] = args.sheet
     order = load_json(args.order) if args.order else None
-    if order is not None:
+    if args.order:
         require_executable_order(sessions.workspace, args.order, order)
         check_draft_root(args.root, order.get("source_root"))
         require(order.get("format_version") in order_versions and order.get("kind") == "confirmed",
@@ -233,7 +234,13 @@ def retained_prepare(sessions, pipeline, args, *, order_versions, **options):
         mapping, digest = retained_draft_mapping(sessions, mapping_state, args.mapping, args.sku,
                                                 sheet=args.sheet, colors=colors)
         if hasattr(args, "output_root"):
+            from output_mapping import confirmed_output_id
+
             options["output_root"] = args.output_root or (order or {}).get("output_root")
+            if action != "organize":
+                options["expected_output_id"] = confirmed_output_id(order, args.output_root)
+        elif action != "organize" and order and "output_root_id" in order:
+            raise InputError("此确认清单指定了输出目录，请使用新版图序 CLI 执行")
         return pipeline.prepare(state["session_id"], action, operation=operation, targets=targets,
                                 mapping_override=mapping, mapping_path=args.mapping, expected_mapping_sha256=digest,
                                 **options)
@@ -254,15 +261,52 @@ def undo_target(workspace, task, record):
     return None, path
 
 
-def undo_rename_record(path):
+def legacy_rename_owner(path, task, record):
+    """Reject contradictory metadata. An older interrupted record may have no ownership receipt."""
+    job = path.parent
+    require(isinstance(task, dict) and isinstance(record, dict)
+            and record.get('format') == 'glassbox-rename-record' and record.get('format_version') == 1
+            and task.get('task_id') == job.name and task.get('output') == str(job)
+            and task.get('root') == record.get('root') and task.get('root')
+            and task.get('status') in {'prepared', 'renamed', 'rename-failed', 'undone'}
+            and task.get('rename_record', str(path)) == str(path)
+            and record.get('task_id', job.name) == job.name
+            and 'package_confirmation' not in task, '旧改名记录与本批任务日志不一致')
+    if 'task_id' not in record:
+        # Older records lack a job ID. A frozen handoff independently identifies the
+        # approved files and their resulting names, even when two jobs shared a root.
+        if task.get('rename_record') == str(path) and task.get('input_order_sha256') and (
+                task['input_order_sha256'] == record.get('input_order_sha256')):
+            return True
+        handoff = path.with_name('order-after-rename.json')
+        require(task.get('order', str(handoff)) == str(handoff), '旧改名交接清单与本批任务日志不一致')
+        if task.get('rename_record') != str(path) or not handoff.is_file():
+            return False
+        original = rename_files.checked_rename_order(path, record)
+        entries = record['entries']
+        expected = rename_files.rebind_order(original, {row['old']: row['new'] for row in entries})
+        expected['rename_record'] = str(path)
+        with_ids = rename_files.bind_renamed_files(expected, entries, 'new')
+        require(rename_files.matches_order_handoff(load_json(handoff), with_ids, expected, original.get('ui')),
+                '旧改名交接清单与本批任务日志不一致')
+    return True
+
+
+def undo_rename_record(path, workspace):
     path = Path(path).resolve()
-    result = rename_files.undo(path)
-    task_path = path.parent / "task.json"
-    if task_path.exists():
-        with task_transaction(task_path):
+    task_path = path.with_name('task.json')
+    if path.name != 'rename-record.json' or path.parent.parent != Path(workspace) / 'tasks' or not task_path.exists():
+        result = rename_files.undo(path)
+    else:
+        root = Path(load_json(path)['root']).resolve()
+        with source_transaction(root), task_transaction(task_path):
             task = load_json(task_path)
-            restored = str(task_path.parent / "order-restored.json")
-            if task.get("status") != "undone" or task.get("restored_order") != restored:
+            record = load_json(path)
+            require(Path(record['root']).resolve() == root, '改名记录的原图目录已变化')
+            owned = legacy_rename_owner(path, task, record)
+            result = rename_files.undo(path)
+            restored = str(path.with_name("order-restored.json"))
+            if owned and (task.get("status") != "undone" or task.get("restored_order") != restored):
                 task.update(status="undone", restored_order=restored)
                 rename_files.durable_json(task_path, task)
     return {"status": result["status"], "record": str(path)}
@@ -335,19 +379,16 @@ def refresh_legacy_task(path, task):
     record_path = path.with_name("rename-record.json")
     if not record_path.is_file():
         return refresh_legacy_package_task(path, task)
-    record = load_json(record_path)
-    require(record.get("format") == "glassbox-rename-record" and record.get("format_version") == 1,
-            "批次的旧改名记录无效")
-    root = Path(record["root"]).resolve()
-    require(root == Path(task["root"]).resolve(), "批次和旧改名记录的目录不一致")
+    root = Path(task["root"]).resolve()
     with source_transaction(root, required=False) as claimed:
         if not claimed:
             return task
         record = load_json(record_path)
+        require(legacy_rename_owner(record_path, task, record), '旧改名记录缺少本批归属依据，请核对批次')
         status = record["status"]
         refreshed = dict(task, rename_record=str(record_path))
         if status == "undone":
-            undo_rename_record(record_path)
+            undo_rename_record(record_path, path.parents[2])
             return load_json(path)
         if status == "applied":
             refreshed.update(status="renamed", recovery_status="applied")
@@ -425,6 +466,14 @@ FILE_COMMAND_ARGUMENTS = {
 
 
 def check_command_arguments(parser, args):
+    from path_identity import local_input_path
+    for field in ('root', 'source', 'order', 'mapping', 'slots', 'record', 'output_root', 'output', 'workspace', 'runtime'):
+        value = getattr(args, field, None)
+        if value:
+            local_input_path(value)
+    for folder in getattr(args, 'folder', None) or ():
+        if folder:
+            local_input_path(folder)
     if args.command == 'open':
         require(args.root, 'open 需要 --root')
         require(args.sku is None, 'open 不支持 --sku。请打开目录后使用最新版 confirm-product 确认本任务的款号')
@@ -481,9 +530,10 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--runtime")
     args = parser.parse_args(argv)
-    workspace = Path(args.workspace).resolve()
     try:
         check_command_arguments(parser, args)
+        from path_identity import local_input_path
+        workspace = local_input_path(args.workspace)
         require(args.record is None or args.command == "undo", "--record 仅用于 undo")
         require(args.command == "catalog" or all(value is None for value in (args.sku_column, args.asin_column)),
                 "这些报告字段选项仅用于 catalog --incremental")
@@ -531,7 +581,8 @@ def main(argv=None):
         elif args.command == "page":
             data, _ = catalog_data.current_catalog(workspace)
             template = Path(__file__).resolve().parent.parent / "assets/image-orderer-v2.html"
-            output = Path(args.output) if args.output else LOCAL_DIRECTORY / "legacy-page.html"
+            page_directory = LOCAL_DIRECTORY if workspace == DEFAULT_WORKSPACE.resolve() else workspace / "exports"
+            output = Path(args.output) if args.output else page_directory / "legacy-page.html"
             catalog_data.publish_page(template, output, data, workspace=workspace)
             result = {"status": "passed", "page": str(output.resolve()), "catalog_version": data["version"], "sha256": sha256(output)}
         elif args.command == "undo":
@@ -542,7 +593,7 @@ def main(argv=None):
                 state = Pipeline(Sessions(workspace)).undo(job_id)
                 print(json.dumps({"status": "undone", "session_id": state["session_id"], "root": state["root"]}, ensure_ascii=False, indent=2))
                 return 0
-            result = undo_rename_record(record)
+            result = undo_rename_record(record, workspace)
         elif args.command == "status":
             from pipeline_v3 import Pipeline
             from session_v3 import Sessions
@@ -564,6 +615,7 @@ def main(argv=None):
         else:
             require(args.root and args.order, "需要 --root 原图目录和 --order 已确认清单")
             order, order_sha256 = image_zip.read_verified_input(args.order, load_json)
+            require(isinstance(order, dict), "清单必须是一个 JSON 对象")
             require(order.get("format_version") != 3, "第 3 版清单请使用 run / preview；目录已记录，无需 --root")
             if args.command in {"check", "rename"}:
                 _, entries = rename_files.check_plan(args.root, order)

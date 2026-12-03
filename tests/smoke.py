@@ -113,6 +113,14 @@ def install_twice(project):
     install_with_shadowed_python(project)
     venv = project / ".venv"
     check((venv / "Scripts/python.exe").is_file(), "Setup did not create project-local Python")
+    config = venv / "pyvenv.cfg"
+    original = config.read_text("utf8")
+    inherited = original.replace("include-system-site-packages = false", "include-system-site-packages = true")
+    check(inherited != original, "Clean setup should use an isolated environment")
+    config.write_text(inherited, encoding="utf8")
+    run_entry(project, INSTALL, "-NonInteractive")
+    check("include-system-site-packages = false" in config.read_text("utf8"),
+          "Reinstalling should repair an environment that inherited global packages")
     host = installed_host(project)
     first = sha256(host / "ImageOrderer.exe")
     windowed = venv / "Scripts/pythonw.exe"

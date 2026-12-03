@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hmac
 import json
 import os
 from pathlib import Path
@@ -15,11 +14,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import local_app_v3 as legacy
 from catalog_v31 import Reports
-from image_zip import InputError, load_json, require
-from launch_support import runtime_process_fields
+from image_zip import InputError, require
 from local_app_v32 import Handler as VersionedZipHandler
 from pipeline_v31 import Pipeline
-from rename_files import durable_json
 from session_v31 import Sessions, VERSION
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
@@ -55,10 +52,6 @@ class Handler(legacy.Handler):
             return super().do_GET()
         try:
             if url.path == "/":
-                require(self.headers.get("Host") == self.server.origin.removeprefix("http://"), "请求主机不合法")
-                key = parse_qs(url.query).get("key", [""])[0]
-                if not hmac.compare_digest(key, self.server.token):
-                    self.authenticate()
                 template = (ASSETS / "image-orderer-v31.html").read_text(encoding="utf-8")
                 self.send_page(template, VERSION)
                 return
@@ -120,6 +113,8 @@ class Handler(legacy.Handler):
                 result = self.server.sessions.export(state, confirmed=confirmed)
                 if plan:
                     result.update(operation=plan["operation"], action="images" if plan.get("output_mode") == "images" else plan["action"], output_root=plan.get("output_root"))
+                    if "output_root_id" in plan:
+                        result["output_root_id"] = plan["output_root_id"]
                     if plan["operation"] == "rename-only":
                         result["rename_targets"] = [{"id": row["id"], "name": Path(row["new"]).name} for row in plan["summary"]]
                 self.send_order(result, state, "确认清单" if confirmed else "草稿")
@@ -173,20 +168,7 @@ class Handler(legacy.Handler):
 
 
 def serve(workspace, *, port=0, runtime=None):
-    server = LocalServer(workspace, port=port)
-    if runtime:
-        runtime = Path(runtime)
-        runtime.parent.mkdir(parents=True, exist_ok=True)
-        durable_json(runtime, {"port": server.server_port, "token": server.token, **runtime_process_fields(),
-                               "workspace": str(server.sessions.workspace), "version": VERSION})
-    try:
-        if not runtime:
-            legacy.announce_server(server)
-        server.serve_forever(poll_interval=0.2)
-    finally:
-        server.server_close()
-        if runtime and runtime.exists() and load_json(runtime).get("pid") == os.getpid():
-            runtime.unlink()
+    return legacy.serve(workspace, port=port, runtime=runtime, server_type=LocalServer)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ from catalog_data import color_spelling
 from export_v33 import SlotExport
 from image_zip import load_json, require
 from output_mapping import OUTPUT_PREVIEW_REVISION
+from pipeline_v3 import read_organize_plan
 from pipeline_v31 import legacy_retry_signature
 from pipeline_v33 import Pipeline as PreviousPipeline
 from scope_v32 import includes, signature
@@ -69,7 +70,7 @@ class Pipeline(PreviousPipeline):
                         and plan['session_id'] == task['session_id'], '本批按位置输出记录不匹配')
                 self.exports.validate_selection(state, plan, retry=True)
                 return True
-            plan = load_json(job / 'plan-v3.json')
+            plan = read_organize_plan(job, task)
             if task.get('version') in self.supported_versions:
                 candidate, expected = self.retry_inputs(state, plan, task)
                 return signature(candidate, plan['scope']) == expected
@@ -93,9 +94,9 @@ class Pipeline(PreviousPipeline):
                         self.sessions.check_product(state, selected_ids=selected_ids)
             return super().start(preview_id, background=background)
 
-    def _package(self, plan, state, task):
+    def _package(self, plan, state, task, *, retry=False):
         self.validate_previous_mapping(plan, state)
-        return super()._package(plan, state, task)
+        return super()._package(plan, state, task, retry=retry)
 
     def retry_inputs(self, state, plan, task):
         self._check_retry_product(state, plan, task)

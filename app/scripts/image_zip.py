@@ -15,6 +15,8 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+from path_identity import local_input_path
+
 VERSION = "2.0.0"
 SUPPORTED = {".jpg", ".jpeg", ".png", ".bmp"}
 V1_PHOTO_EXT = SUPPORTED | {".webp", ".gif", ".tif", ".tiff", ".heic", ".heif", ".avif", ".svg"}
@@ -59,10 +61,24 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def local_input_digest(path):
+    return sha256(local_input_path(path))
+
+
 def load_json(path):
     with JSON_IO_LOCK:
         raw = Path(path).read_text(encoding="utf-8-sig")
     return json.loads(raw)
+
+
+def require_order_operation(order):
+    if order.get('format_version') in (3, 4, 5, 6) and 'rename_targets' in order:
+        require(order.get('operation') == 'rename-only', '含改名目标的清单必须明确指定 rename-only，请重新核对清单')
+
+
+def confirmed_preview(record, preview_id):
+    require(isinstance(record, dict) and record.get('preview_id') == preview_id, '预览编号与记录不一致，请重新预览')
+    return record
 
 
 def write_json(path, value):
@@ -71,16 +87,16 @@ def write_json(path, value):
 
 
 def read_verified_input(path, read, *args, **kwargs):
-    digest = sha256(path)
-    value = read(path, *args, **kwargs)
-    require(sha256(path) == digest, f"读取期间输入文件发生变化：{Path(path).name}")
+    digest = local_input_digest(path)
+    value = read(local_input_path(path), *args, **kwargs)
+    require(local_input_digest(path) == digest, f"读取期间输入文件发生变化：{Path(path).name}")
     return value, digest
 
 
 def verify_inputs(paths, digests):
     for key, path in paths.items():
         if path:
-            require(sha256(path) == digests[key], f"打包输入文件发生变化，请重新核对：{Path(path).name}")
+            require(local_input_digest(path) == digests[key], f"打包输入文件发生变化，请重新核对：{Path(path).name}")
 
 
 def color_key(value):
@@ -103,13 +119,13 @@ def _relative_source_path(root, relative):
 
 def safe_source(root, relative):
     path = _relative_source_path(root, relative)
-    require(path.resolve().is_relative_to(root), f"文件超出图片目录：{relative}")
+    require(local_input_path(path).is_relative_to(root), f"文件超出图片目录：{relative}")
     require(path.is_file(), f"源文件缺失：{relative}")
     return path
 
 
 def validate_order(root, order, *, selected_files=False, verify_files=True):
-    return _order_inputs(Path(root).resolve(), order, selected_files=selected_files, verify_files=verify_files)
+    return _order_inputs(local_input_path(root), order, selected_files=selected_files, verify_files=verify_files)
 
 
 def legacy_inventory_only(root, order, *, verify_files=True, whole_directory=True):
@@ -178,9 +194,6 @@ def _order_inputs(root, order, *, selected_files=False, verify_files):
     photo_extensions = V1_PHOTO_EXT if order["format_version"] == 1 else PHOTO_EXT
     if order["format_version"] == 1:
         require(order.get("unassigned") == [], "还有未分组图片")
-    else:
-        require(order.get("unmarked_policy") == "keep" and isinstance(order.get("untouched"), list),
-                "缺少未标记图片的保留说明")
     records = order.get("files")
     require(isinstance(records, list) and records, "排序单没有图片")
     inventory_only = legacy_inventory_only(root, order, verify_files=verify_files, whole_directory=not selected_files)
@@ -209,10 +222,16 @@ def _order_inputs(root, order, *, selected_files=False, verify_files):
         expected = set(files) - inventory_only
         require(current == expected, "目录图片清单变化，请重新选目录并确认。新增："
                 + ", ".join(sorted(current - expected)) + "；缺失：" + ", ".join(sorted(expected - current)))
+    return root, files, confirmed_groups(order, files)
+
+
+def confirmed_groups(order, files):
+    """Verify the selected and retained partition against the already checked inventory."""
+    normal_rename = order.get('format_version') == 2 and order.get('operation') == 'order-and-rename'
     groups = order.get("groups")
     require(isinstance(groups, list) and groups, "没有颜色分组")
     seen, ids, keys = set(), set(), set()
-    selected = 0
+    selected = set()
     for group in groups:
         require(isinstance(group, dict), "无效分组")
         gid, label = group.get("id"), group.get("label")
@@ -229,18 +248,37 @@ def _order_inputs(root, order, *, selected_files=False, verify_files):
             require(isinstance(relative, str) and relative in files and relative not in seen,
                     f"源图重复使用、同时排除或不存在：{relative}")
             seen.add(relative)
+        selected.update(ordered)
+        if normal_rename and 'slots' in group:
+            require(isinstance(group['slots'], dict) and group['slots'].keys() <= set(ordered),
+                    f"内嵌槽位包含本组以外的图片：{label}")
         for relative in ordered:
-            require(files[relative]["source"].suffix.lower() in SUPPORTED,
+            require(PurePosixPath(relative).suffix.lower() in SUPPORTED,
                     f"无法打包的图片格式，请先明确排除：{relative}")
-        selected += len(ordered)
     if order["format_version"] == 2:
+        require(order.get("unmarked_policy") == "keep" and isinstance(order.get("untouched"), list),
+                "缺少未标记图片的保留说明")
         for relative in order["untouched"]:
             require(isinstance(relative, str) and relative in files and relative not in seen,
                     f"未标记图片重复或不存在：{relative}")
             seen.add(relative)
     require(seen == set(files), "有图片未编号或未明确保留/排除")
-    require(selected > 0, "所有图片均被排除，无图可打包")
-    return root, files, groups
+    require(selected, "所有图片均被排除，无图可打包")
+    if normal_rename:
+        renames = order.get('renames')
+        require(isinstance(renames, list) and all(isinstance(row, dict) and isinstance(row.get('source'), str)
+                and isinstance(row.get('target'), str) for row in renames)
+                and len(renames) == len(selected) and {row['source'] for row in renames} == selected,
+                '改名清单必须逐图对应所有已标记图片，不能重复或遗漏')
+        ui = order.get('ui', {})
+        require(isinstance(ui, dict), '清单中的界面设置无效')
+        if 'marks' in ui:
+            marks = ui['marks']
+            require(isinstance(marks, list) and all(isinstance(row, list) and len(row) == 2
+                    and isinstance(row[0], str) and isinstance(row[1], dict) for row in marks)
+                    and len(marks) == len(selected) and {row[0] for row in marks} == selected,
+                    '保存的图片标记与已确认分组不一致，不能重复或遗漏')
+    return groups
 
 
 SIZES = {"XS", "S", "M", "L", "XL", "XXL", "XXXL", "XXXXL", "XXXXXL", "XXS", "2XS",
@@ -344,8 +382,14 @@ def report_header(rows):
     return next((cells for _, cells in rows if any(str(cell).strip() for cell in cells if cell is not None)), [])
 
 
+def asin_text(value):
+    text = str(value).strip()
+    # Keep malformed source data legible without manufacturing a different ASIN.
+    return text.upper() if re.fullmatch(r"[A-Za-z0-9]{10}", text) else text
+
+
 def asin_column_values(row, columns):
-    return {str(row[i]).strip().upper() if i < len(row) and row[i] is not None else ""
+    return {asin_text(row[i]) if i < len(row) and row[i] is not None else ""
             for i in columns}
 
 
@@ -360,7 +404,7 @@ def _mapping_object(pairs):
 def asin_color_conflicts(rows):
     entries = {}
     for product, color, asin in rows:
-        asin = asin.upper()
+        asin = asin_text(asin)
         if product and color and re.fullmatch(r'[A-Z0-9]{10}', asin):
             entries.setdefault(asin, {}).setdefault((product, color_spelling(color)), color)
     return {asin: [(product, color) for (product, _), color in matches.items()]
@@ -385,12 +429,12 @@ def require_unambiguous_asins(conflicts, mapping, colors=None):
     for label, asins in mapping.items():
         if wanted is None or color_spelling(label) in wanted:
             for value in asins:
-                if pairs := conflicts.get(value.strip().upper()):
-                    raise InputError(asin_conflict_message(value.strip().upper(), pairs))
+                if pairs := conflicts.get(asin_text(value)):
+                    raise InputError(asin_conflict_message(asin_text(value), pairs))
 
 
 def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None, known_products=()):
-    path = Path(path)
+    path = local_input_path(path)
     require(sheet is None or sheet and path.suffix.lower() == '.xlsx', '--sheet 仅用于指定临时 XLSX 映射的工作表')
     if path.suffix.lower() == ".json":
         with JSON_IO_LOCK:
@@ -506,11 +550,11 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
             label = sku_color(seller_sku, spu)
             require(label, f"第 {n} 行无法从 SKU 提取颜色")
             require(asin, f"第 {n} 行 ASIN 为空")
-            canonical_asin = asin.upper()
-            require(asin_by_sku.setdefault(seller_sku, canonical_asin) == canonical_asin,
+            require(re.fullmatch(r"[A-Z0-9]{10}", asin), f"无效或空 ASIN：{asin!r}（第 {n} 行）")
+            require(asin_by_sku.setdefault(seller_sku, asin) == asin,
                     f"第 {n} 行 SKU 对应多个 ASIN：{seller_sku}")
             add_asin(label, asin)
-            selected_asins.add(canonical_asin)
+            selected_asins.add(asin)
         require(output, f"未找到款号 {spu} 的映射")
         for asin in selected_asins:
             if asin in ambiguous_products:
@@ -541,7 +585,7 @@ def normalize_mapping(mapping, groups, *, other="本次未输出的颜色", lega
         result.setdefault(key, [])
         for value in values:
             require(isinstance(value, str), f"ASIN 应为文本：{label}")
-            asin = value.strip().upper()
+            asin = asin_text(value)
             require(re.fullmatch(r"[A-Z0-9]{10}", asin), f"无效或空 ASIN：{value!r}（{label}）")
             require(asin not in asin_colors or asin_colors[asin] == key, f"同一 ASIN 分配到不同颜色：{asin}")
             asin_colors[asin] = key
@@ -560,23 +604,23 @@ def normalize_mapping(mapping, groups, *, other="本次未输出的颜色", lega
         if isinstance(values, str):
             values = [values]
         if isinstance(values, list):
-            require(not any(isinstance(value, str) and value.strip().upper() in asin_colors for value in values),
+            require(not any(isinstance(value, str) and asin_text(value) in asin_colors for value in values),
                     f"所选 ASIN 同时对应{other}，须先核对冲突")
     return result
 
 
-def verify_v2_fallback(order, inferred):
-    """A historical sequence is valid unless a surviving mark contradicts its implied slot."""
-    if not inferred or order.get("kind") != "confirmed" or order.get("format_version") != 2:
+def verify_v2_positions(order, positions):
+    """Check each explicit or inferred slot against independently saved marks and rename targets."""
+    if not positions or order.get("kind") != "confirmed" or order.get("format_version") != 2:
         return
-    message = "第 2 版确认单缺少槽位，顺排结果与原标记不一致。请重新导出清单，或打包时用 --slots 明确指定："
+    message = "第 2 版确认单的槽位或顺排结果与原标记不一致。请重新导出清单，或打包时用 --slots 明确指定："
     for rename in order.get("renames", []):
         relative = rename["source"]
-        if relative not in inferred:
+        if relative not in positions:
             continue
         if order.get("operation") != "order-and-rename" and "slot" not in rename and "color" not in rename:
             continue  # A filename replacement alone does not confirm a slot.
-        color, position = inferred[relative]
+        color, position = positions[relative]
         slot = "MAIN" if position == 1 else f"PT{position - 1:02d}"
         path = PurePosixPath(relative)
         target = path.with_name(f"{color}-{position}{path.suffix}").as_posix()
@@ -586,10 +630,10 @@ def verify_v2_fallback(order, inferred):
     ui = order.get("ui", {})
     marks = ui.get("marks", []) if isinstance(ui, dict) else []
     for item in marks:
-        if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str) or item[0] not in inferred:
+        if not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str) or item[0] not in positions:
             continue
         relative, mark = item
-        color, position = inferred[relative]
+        color, position = positions[relative]
         require(isinstance(mark, dict) and mark.get("color") == color and type(mark.get("position")) is int
                 and mark["position"] == position, message + relative)
 
@@ -603,11 +647,9 @@ def make_plan(root, order, mapping, mode="full", slots=None, numbering="sequenti
             require_image(files[relative]["source"])
     plan = _assemble_plan(root, files, groups, order, mapping, mode, slots, numbering)
     if order["format_version"] == 2 and slots is None:
-        missing = {path for group in groups if "slots" not in group for path in group["order"]}
-        if missing:
-            inferred = {entry["source"]: (entry["color"], 1 if entry["slot"] == "MAIN" else int(entry["slot"][2:]) + 1)
-                        for entry in plan["entries"] if entry["source"] in missing}
-            verify_v2_fallback(order, inferred)
+        positions = {entry["source"]: (entry["color"], 1 if entry["slot"] == "MAIN" else int(entry["slot"][2:]) + 1)
+                     for entry in plan["entries"]}
+        verify_v2_positions(order, positions)
     return plan
 
 
@@ -798,6 +840,7 @@ def legacy_package_publication(workspace, order, plan):
 def build(root, order, mapping, output, *, mode="full", slots=None, numbering="sequential",
           max_files=MAX_FILES, max_bytes=MAX_BYTES, order_path=None, mapping_path=None, slots_path=None,
           selected_files=False, input_hashes=None, publication=nullcontext, legacy_workspace=None, mapping_sheet=None):
+    output = local_input_path(output)
     paths = {"order": order_path, "mapping": mapping_path, "slots": slots_path}
     digests = dict(input_hashes or {})
     for key, path in paths.items():
@@ -808,7 +851,6 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
     if legacy_workspace is not None:
         publication = legacy_package_publication(legacy_workspace, order, plan)
     batches = split_entries(plan["entries"], max_files, max_bytes)
-    output = Path(output).resolve()
     source_root = Path(plan["root"])
     from session_v3 import require_output_outside_sources
     require_output_outside_sources(output, source_root)
@@ -940,7 +982,11 @@ def main():
     parser.add_argument("--max-bytes", type=int, default=MAX_BYTES)
     args = parser.parse_args()
     try:
+        for source in (args.root, args.order, args.mapping, args.slots, args.workspace, args.output):
+            if source:
+                local_input_path(source)
         order, order_sha256 = read_verified_input(args.order, load_json)
+        require(isinstance(order, dict), '清单必须是一个 JSON 对象')
         bound = order.get('product')
         require(bound is None or isinstance(bound, str), '确认清单款号无效')
         if bound and bound.strip() and args.spu is not None:

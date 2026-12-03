@@ -632,6 +632,29 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         self.assertEqual(json.loads(chosen.read_text(encoding='utf8'))['task_id'], session_id)
         self.assertFalse(list(self.base.glob('.json-*.writing')))
 
+    def test_draft_export_rejects_another_session_even_while_publication_is_pending(self):
+        sid = self.sessions.open_root(self.photos)['session_id']
+        other = self.base / 'ME43 photos'
+        other.mkdir()
+        Image.new('RGB', (3, 2), 'blue').save(other / 'Blue.png')
+        other_sid = self.sessions.open_root(other)['session_id']
+        output = self.base / 'exported'
+        output.mkdir()
+        target = output / 'draft.json'
+        command = ('export', '--workspace', self.workspace, '--output', target, '--session')
+        self.cli(*command, sid)
+        before = target.stat().st_ino, target.read_bytes()
+        self.cli(*command, other_sid, expect=2)
+        self.assertEqual((target.stat().st_ino, target.read_bytes()), before)
+        for published in (False, True):
+            self._interrupt_export((*command, sid), after_publish=published)
+            protected = {p: (p.stat().st_ino, p.read_bytes()) for p in output.rglob('*') if p.is_file()}
+            self.cli(*command, other_sid, expect=2)
+            self.assertEqual({p: (p.stat().st_ino, p.read_bytes()) for p in output.rglob('*') if p.is_file()}, protected)
+            self.cli(*command, sid)
+            self.assertEqual(json.loads(target.read_bytes())['task_id'], sid)
+            self.assertEqual(list(output.iterdir()), [target])
+
     def test_draft_update_preserves_a_changed_or_newly_replaced_output(self):
         from rename_files import export_draft
 
@@ -812,6 +835,100 @@ with patch.object(rename_files, sys.argv.pop(1), side_effect=lambda *args: os._e
         for _ in range(2):
             self.cli('--workspace', self.workspace, 'export', '--session', session_id, '--output', target)
         self.assertEqual(json.loads(target.read_text(encoding='utf-8'))['task_id'], session_id)
+
+    def test_legacy_page_defaults_are_isolated_for_each_workspace(self):
+        import shutil
+
+        # Keep even a broken default destination away from the real checkout.
+        checkout = self.base / 'checkout'
+        top = checkout / 'app'
+        shutil.copytree(SCRIPTS, top / 'scripts', ignore=shutil.ignore_patterns('__pycache__'))
+        (top / 'assets').mkdir()
+        shutil.copyfile(SCRIPTS.parent / 'assets' / 'image-orderer-v2.html', top / 'assets' / 'image-orderer-v2.html')
+        program = top / 'scripts' / 'workflow.py'
+        workspaces = [None, self.workspace, checkout / 'custom workspace']
+        pages = []
+        for i, workspace in enumerate(workspaces, 1):
+            options = ['--workspace', workspace] if workspace else []
+            report = self.base / f'report-{i}.tsv'
+            asin = f'SYNTH0000{i}'
+            report.write_text(f'seller-sku\tasin1\nME4{i}-Red-S\t{asin}\n', encoding='utf8')
+            self.cli('catalog', *options, '--source', report, script=program)
+            saved = self.cli('page', *options, script=program)
+            path = Path(saved['page'])
+            self.assertIn(asin.encode(), path.read_bytes())
+            pages.append((workspace, path, path.read_bytes()))
+        self.assertEqual(len({p for _, p, _ in pages}), len(pages), [str(p) for _, p, _ in pages])
+        for workspace, path, original in pages:
+            if workspace:
+                self.assertTrue(path.is_relative_to(workspace), path)
+            else:
+                self.assertEqual(path, checkout / '.local' / 'legacy-page.html')
+            self.assertEqual(path.read_bytes(), original)
+
+        shutil.copyfile(DEFAULT_SCRIPTS.parents[1] / '.gitignore', checkout / '.gitignore')
+        # Pass empty-valued Git settings explicitly after Windows environment mocks.
+        git_env = dict(os.environ)
+        subprocess.run(['git', 'init', '-q', str(checkout)], env=git_env, check=True)
+        self.cli('open', *options, '--root', self.photos, script=program.with_name('workflow_v34.py'))
+        (workspace / 'notes.md').write_text('synthetic user notes', encoding='utf-8')
+        visible = subprocess.check_output(
+            ['git', '-C', str(checkout), '-c', 'core.excludesFile=' + os.devnull, 'ls-files',
+             '--others', '--exclude-standard', '--', workspace.name],
+            env=git_env, text=True, encoding='utf-8')
+        self.assertEqual(visible.splitlines(), [workspace.name + '/notes.md'])
+
+        # An occupied default path still goes through the regular export checks.
+        path.write_bytes(b'unrelated local HTML')
+        failed = self.cli('page', *options, expect=2, script=program)
+        self.assertIn('不能覆盖已有文件', failed['error'])
+        self.assertEqual(path.read_bytes(), b'unrelated local HTML')
+        chosen = self.base / 'chosen.html'
+        self.assertEqual(self.cli('page', *options, '--output', chosen, script=program)['page'], str(chosen))
+        self.assertIn(asin.encode(), chosen.read_bytes())
+
+    def test_package_cli_keeps_the_first_organize_record_error_and_batch_id(self):
+        report = self.base / 'report.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tSYNTH00001\n', encoding='utf8')
+        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        output = self.base / 'out'
+        output.mkdir()
+        invoke = """
+import runpy, sys
+from pathlib import Path
+from unittest.mock import patch
+program, *args = sys.argv[1:]
+sys.path.insert(0, str(Path(program).parent))
+import pipeline_v3
+save = pipeline_v3.durable_json
+def fail(path, value):
+    if path.name == 'organize-record.json':
+        raise PermissionError('synthetic first organize receipt failure')
+    return save(path, value)
+sys.argv = [program, *args]
+with patch.object(pipeline_v3, 'durable_json', fail):
+    runpy.run_path(program, run_name='__main__')
+"""
+        original = self.original.stat().st_ino, self.original.read_bytes()
+        for script in ('workflow_v31.py', 'workflow_v34.py'):
+            with self.subTest(script=script):
+                sid = self.cli('open', '--workspace', self.workspace, '--root', self.photos, script=script)['session_id']
+                draft = self.sessions.file(sid).read_bytes()
+                plan = self.cli('preview', '--workspace', self.workspace, '--session', sid, '--output-root', output,
+                                script=script)
+                result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', invoke, str(SCRIPTS / script),
+                                         'run', '--workspace', str(self.workspace), '--preview-id', plan['preview_id']],
+                                        capture_output=True, encoding='utf8', timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                task = json.loads(result.stdout)
+                self.assertEqual(task.get('error'), 'synthetic first organize receipt failure', task)
+                self.assertEqual((task['task_id'], task['status']), (plan['job_id'], 'organize-failed'))
+                job = self.pipeline.task_path(task['task_id'])
+                self.assertEqual(json.loads((job / 'task.json').read_bytes()), task)
+                self.assertFalse((job / 'organize-record.json').exists())
+                self.assertEqual(self.sessions.file(sid).read_bytes(), draft)
+                self.assertEqual((self.original.stat().st_ino, self.original.read_bytes()), original)
+                self.assertFalse(list(output.iterdir()))
 
     def test_legacy_page_does_not_replace_an_existing_photo(self):
         report = self.base / 'report.tsv'

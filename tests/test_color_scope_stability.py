@@ -37,6 +37,7 @@ class ColorScopeStabilityTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-color-scope-')
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'coordination')))
         self.workspace, self.root, self.output = self.base / 'workspace', self.base / 'ME1', self.base / 'output'
         self.root.mkdir()
         self.output.mkdir()
@@ -52,6 +53,89 @@ class ColorScopeStabilityTests(unittest.TestCase):
         for i, filename in enumerate(filenames):
             Image.new('RGB', (5, 4), (i, 100, 200)).save(self.root / filename)
         return self.sessions.open_root(self.root)
+
+    def test_scoped_retry_verifies_frozen_slots_after_unselected_photo_is_replaced(self):
+        state = self.draft(['Red', 'Blue'], ['Red-10.png', 'Red-20.png', 'Blue-10.png'])
+        sid = state['session_id']
+        plan = self.pipeline.prepare(sid, 'package', scope=colors('Red'), output_root=self.output)
+        blue = self.root / 'Blue-10.png'
+        held_blue = blue.rename(self.base / 'original-blue.png')
+        blue.write_bytes(held_blue.read_bytes())
+        with self.assertRaisesRegex(InputError, '缺失或已改动'):
+            self.pipeline.start(plan['preview_id'], background=False)
+        self.assertTrue((self.root / 'Red-10.png').exists())
+        blue.rename(self.base / 'replacement-blue.png')
+        held_blue.rename(blue)
+
+        with patch('archive_stage.ArchiveStage.build', side_effect=OSError('synthetic output failure')):
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed', failed)
+        red = self.root / 'Red-1.png'
+        second = self.root / 'Red-2.png'
+        original = red.read_bytes()
+        expected_second = second.read_bytes()
+        draft = self.sessions.load(sid)
+        self.sessions.update(sid, dict(revision=draft['revision'], layout=draft['files'], scope=colors('Blue')))
+        held_blue = blue.rename(self.base / 'saved-blue.png')
+        Image.new('RGB', (7, 6), 'blue').save(blue)
+        blue_id, blue_bytes = blue.stat().st_ino, blue.read_bytes()
+        held_red = red.rename(self.base / 'original-red.png')
+        red.write_bytes(original)
+        self.assertNotEqual(held_red.stat().st_ino, red.stat().st_ino)
+        rejected = self.command('retry', '--task', failed['task_id'], expect=2)
+        self.assertIn(red.name, rejected['error'])
+        self.assertFalse(list(self.output.rglob('*.zip')))
+        red.rename(self.base / 'replacement-red.png')
+        held_red.rename(red)
+        ready = self.command('retry', '--task', failed['task_id'])
+        self.assertEqual(ready['status'], 'packaged', ready)
+        path, = ready['zip_files']
+        with ZipFile(path) as archive:
+            self.assertEqual(set(archive.namelist()), {'B000000001.MAIN.png', 'B000000001.PT01.png'})
+            self.assertEqual(archive.read('B000000001.MAIN.png'), original)
+            self.assertEqual(archive.read('B000000001.PT01.png'), expected_second)
+        self.assertEqual((blue.stat().st_ino, blue.read_bytes()), (blue_id, blue_bytes))
+        self.assertEqual(self.sessions.load(sid)['scope'], colors('Blue'))
+
+    def test_first_output_rechecks_full_inventory_after_organizing(self):
+        draft = self.draft(['Red', 'Blue'], ['Red-10.png', 'Blue-10.png'])
+        plan = self.pipeline.prepare(draft['session_id'], 'package', scope=colors('Red'), output_root=self.output)
+        blue = self.root / 'Blue-10.png'
+        package = self.pipeline._package
+        def replace_after_organizing(plan, state, task):
+            self.assertEqual(task['status'], 'organized')
+            keep = blue.rename(self.base / 'old-blue.png')
+            blue.write_bytes(keep.read_bytes())
+            return package(plan, state, task)
+        with patch.object(self.pipeline, '_package', side_effect=replace_after_organizing):
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed', failed)
+        self.assertIn(blue.name, failed['error'])
+        self.assertFalse(list(self.output.rglob('*.zip')))
+        retry = self.pipeline.retry_package(failed['task_id'], background=False)
+        self.assertEqual(retry['status'], 'packaged', retry)
+        with ZipFile(retry['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B000000001.MAIN.png'])
+            self.assertEqual(archive.read('B000000001.MAIN.png'), (self.root / 'Red-1.png').read_bytes())
+
+    def test_scoped_retry_worker_rechecks_a_selected_identity_after_admission(self):
+        state = self.draft(['Red', 'Blue'], ['Red-10.png', 'Blue-10.png'])
+        plan = self.pipeline.prepare(state['session_id'], 'package', scope=colors('Red'), output_root=self.output)
+        with patch('archive_stage.ArchiveStage.build', side_effect=OSError('synthetic output failure')):
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed', failed)
+        red = self.root / 'Red-1.png'
+        start = self.pipeline._start_retry_worker
+        def change_selected(*args, **kwargs):
+            held = red.rename(self.base / 'approved.png')
+            red.write_bytes(held.read_bytes())
+            self.assertNotEqual(held.stat().st_ino, red.stat().st_ino)
+            return start(*args, **kwargs)
+        with patch.object(self.pipeline, '_start_retry_worker', side_effect=change_selected):
+            result = self.pipeline.retry_package(failed['task_id'], background=False)
+        self.assertEqual(result['status'], 'package-failed', result)
+        self.assertIn(red.name, result['error'])
+        self.assertFalse(list(self.output.rglob('*.zip')))
 
     def command(self, command, *args, expect=0):
         result = subprocess.run(

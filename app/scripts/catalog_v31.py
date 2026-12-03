@@ -10,7 +10,7 @@ from pathlib import Path
 
 import catalog_data as base
 import task_journal
-from image_zip import REPORT_EXT, InputError, load_json, require, sha256
+from image_zip import REPORT_EXT, InputError, confirmed_preview, load_json, require
 from rename_files import durable_json
 
 
@@ -19,26 +19,58 @@ def _require_workbook_sheet(source, sheet):
             '文本报告不支持指定工作表。请取消工作表选择，再重新预览。')
 
 
-def _verify_legacy_preview(saved, source):
-    public = saved['public']
+def _preview_version(source_hash, schema, selection):
+    identity = f"{source_hash}|cleaner:{schema}|" + json.dumps(selection, sort_keys=True)
+    return hashlib.sha256(identity.encode()).hexdigest()[:16]
+
+
+def _confirmed_report_source(public, data):
+    error = '报告预览的来源、工作表、列或版本与确认记录不一致，请重新预览'
+    require(isinstance(data, dict) and data.get('format') == 'glassbox-product-catalog'
+            and data.get('format_version') == 1 and isinstance(data.get('source'), dict), error)
+    origin = data['source']
+    require(isinstance(public.get('source'), str) and public['source'] == origin.get('path'), error)
+    source = Path(public['source'])
+    schema, digest = data.get('cleaner_schema'), origin.get('sha256')
+    selection = {key: public.get(key) for key in ('sheet', 'sku_column', 'asin_column')}
+    require(source.is_absolute() and public.get('source_name') == source.name == origin.get('name')
+            and origin.get('mode') == 'full' and origin.get('selection') == selection
+            and isinstance(origin.get('imported_at'), str) and origin['imported_at']
+            and not data.get('sku_conflict_asin_claims')
+            and type(schema) is int and 0 < schema <= base.CLEANER_SCHEMA
+            and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)
+            and public.get('version') == data.get('version') == _preview_version(digest, schema, selection), error)
+    _require_workbook_sheet(source, selection['sheet'])
+    return source
+
+
+def _verify_preview_rows(public, data, source):
+    error = '报告预览的工作表、字段或明细与原报告不一致，请重新预览'
     try:
-        base.require_child_asin_header(public['headers'], public['asin_column'])
-    except InputError as exc:
-        raise InputError('旧报告预览的子 ASIN 列无法核验，请重新预览并选择对应列') from exc
-    try:
-        with base.open_report_rows(source, public.get('sheet')) as (rows, _):
+        with base.open_report_rows(source, public['sheet']) as (rows, sheets):
             headers = base.report_header(rows)
+            listed = public.get('sheets')
+            require(isinstance(listed, list) and public.get('headers') == headers, error)
+            # Early Excel previews also listed chart sheets, which contain no mapping rows.
+            if data['cleaner_schema'] < base.CLEANER_SCHEMA:
+                listed = [name for name in listed if name in sheets]
+            require(listed == sheets and (public['sheet'] in sheets if sheets else public['sheet'] is None), error)
             records, issues = base.clean_selected_rows(headers, rows, public['sku_column'], public['asin_column'])
     except InputError as exc:
-        raise InputError('旧报告预览无法用当前解析规则核验，请重新预览') from exc
+        raise InputError(f'报告预览无法用当前解析规则核验（{exc}），请重新预览') from exc
 
-    fields = ('seller_sku', 'asin', 'spu', 'color', 'color_key', 'source_row', 'usable')
-    data = saved['data']
-    previous = [{key: row.get(key) for key in fields} for row in data['records']]
-    previous_index = {**data, 'all_colors': base.comparable_color_index(data['all_colors'])}
-    require(records == previous and issues == data['issues']
-            and all(previous_index[key] == value for key, value in base.build_index(records).items()),
-            '旧报告预览的 SKU、尺码或颜色解析已变化，请重新预览并确认实际映射')
+    origin = data['source']
+    provenance = {'source_path': origin['path'], 'source_sha256': origin['sha256'],
+                  'source_cleaner_schema': data['cleaner_schema']}
+    require(len(data['records']) == len(records) and issues == data.get('issues'), error)
+    for saved, actual in zip(data['records'], records):
+        # Older native previews omitted the cleaner schema on each row.
+        require(all(saved.get(key, value) == value for key, value in provenance.items())
+                and {key: value for key, value in saved.items() if key not in provenance} == actual, error)
+    require(public.get('needs_columns') is False and public.get('records') == len(records)
+            and public.get('usable') == sum(row['usable'] for row in records)
+            and public.get('products') == len(data['products']) and public.get('issues') == len(issues)
+            and public.get('issue_details') == issues[:50], error)
 
 
 class Reports:
@@ -48,10 +80,11 @@ class Reports:
         self.staging = self.workspace / "report-previews-v31"
 
     def preview(self, source, *, sheet=None, sku_column=None, asin_column=None):
-        source = Path(str(source).strip().strip('"')).resolve()
+        from path_identity import local_input_path
+        source = local_input_path(str(source).strip().strip('"'))
         require(source.is_file() and source.suffix.lower() in REPORT_EXT, "请选择 TXT、TSV、CSV 或 XLSX 商品报告")
         _require_workbook_sheet(source, sheet)
-        source_hash = sha256(source)
+        source_hash = base.report_digest(source)
         with base.open_report_rows(source, sheet) as (rows, sheets):
             headers = base.report_header(rows)
             if sheets:
@@ -72,7 +105,11 @@ class Reports:
             try:
                 records, issues = base.clean_selected_rows(headers, rows, sku_column, asin_column)
                 index = base.build_index(records)
-                require(index["products"], "未识别到款号与颜色，请核对 SKU 列和内容")
+                if not index["products"]:
+                    info.update(records=len(records), issues=len(issues), issue_details=issues[:50])
+                    if all(not row["seller_sku"] and not row["asin"] for row in records):
+                        raise InputError(f"所选 SKU 与子 ASIN 列均为空，首个有数据的行为第 {records[0]['source_row']} 行")
+                    raise InputError("未识别到款号与颜色，请核对 SKU 列和内容")
             except base.ReportReadError:
                 raise
             except InputError as exc:
@@ -83,13 +120,12 @@ class Reports:
                 return {**info, "needs_columns": True, "message": message}
         self.staging.mkdir(parents=True, exist_ok=True)
         preview_id = uuid.uuid4().hex
-        require(sha256(source) == source_hash, "报告读取期间发生变化，请重新预览")
+        require(base.report_digest(source) == source_hash, "报告读取期间发生变化，请重新预览")
         for row in records:
             row.update(source_sha256=source_hash, source_path=str(source), source_cleaner_schema=base.CLEANER_SCHEMA)
         old = self.sessions.catalog()
         selection = {"sheet": info["sheet"], "sku_column": sku_column, "asin_column": asin_column}
-        identity = f"{source_hash}|cleaner:{base.CLEANER_SCHEMA}|" + json.dumps(selection, sort_keys=True)
-        version = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        version = _preview_version(source_hash, base.CLEANER_SCHEMA, selection)
         data = {"format": "glassbox-product-catalog", "format_version": 1, "cleaner_schema": base.CLEANER_SCHEMA, "version": version,
                 "source": {"path": str(source), "name": source.name, "sha256": source_hash, "imported_at": base.now(),
                            "mode": "full", "selection": selection}, "records": records, "issues": issues, **index}
@@ -113,22 +149,34 @@ class Reports:
         with self.sessions.lock, task_journal.transaction(self.workspace / 'catalog-current.json'):
             require(not self.sessions.busy, "请等待当前文件操作完成后更新报告")
             saved = load_json(self.staging / (preview_id + ".json"))
-            data = saved["data"]
+            confirmed_preview(saved.get('public') if isinstance(saved, dict) else None, preview_id)
+            public, data = saved["public"], saved["data"]
+            source = _confirmed_report_source(public, data)
+            base.require_catalog_indexes(data)
             conflicts = base.report_conflicts(data['records'], data['products'])
             usable_mappings = base.usable_mapping_count(data["records"], data["products"])
             require(usable_mappings, base.NO_USABLE_MAPPINGS)
-            source = Path(data['source']['path'])
             source_hash = data['source']['sha256']
-            require(sha256(source) == source_hash, "报告在预览后发生变化，请重新预览")
+            require(base.report_digest(source) == source_hash, "报告在预览后发生变化，请重新预览")
             current = self.sessions.catalog()
             require(current["version"] in {saved["previous_version"], data["version"]}, "已有其他报告更新，请重新查看差异")
+            _verify_preview_rows(public, data, source)
+            require(base.report_digest(source) == source_hash, '报告在复核期间发生变化，请重新预览')
+            changes = saved.get('changes')
+            require(isinstance(changes, dict) and all(isinstance(values, list) for values in changes.values())
+                    and public.get('changes') == {key: len(value) for key, value in changes.items()}
+                    and public.get('change_details') == {key: value[:50] for key, value in changes.items()},
+                    '报告预览的差异明细不一致，请重新预览')
             if current['version'] != data['version']:
-                require(conflicts == saved['public'].get('conflict_details', {}),
+                require(conflicts == public.get('conflict_details', {})
+                        and public.get('conflicts') == len(conflicts)
+                        and public.get('usable_mappings', usable_mappings) == usable_mappings,
                         '报告的 ASIN 冲突需重新确认，请重新预览')
-                _require_workbook_sheet(source, saved['public'].get('sheet'))
-                if data.get('cleaner_schema', 0) < base.CLEANER_SCHEMA:
-                    _verify_legacy_preview(saved, source)
-                    require(sha256(source) == source_hash, '报告在复核期间发生变化，请重新预览')
+                expected = base.diff_catalog(current, data, new_conflicts=conflicts)
+                if data['cleaner_schema'] <= 12 and set(changes) == {'added', 'removed', 'changed'}:
+                    # Early native previews presented conflicts separately from SKU changes.
+                    expected = {key: expected[key] for key in changes}
+                require(changes == expected, '报告预览的差异与当前报告不一致，请重新预览')
             directory = self.workspace / "catalogs" / data["version"]
             directory.mkdir(parents=True, exist_ok=True)
             snapshot = directory / "catalog.json"

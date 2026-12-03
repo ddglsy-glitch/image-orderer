@@ -18,7 +18,7 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'app' / 'scripts'
@@ -112,7 +112,9 @@ class DesktopLaunchTests(unittest.TestCase):
                             connection.request('GET', '/?' + entry_url.query)
                             response = connection.getresponse()
                             self.assertEqual(response.status, 200)
-                            self.assertTrue(response.getheader('Set-Cookie', '').startswith(f'glassbox_{entry_url.port}='))
+                            cookie = response.getheader('Set-Cookie', '').partition(';')[0]
+                            self.assertTrue(cookie.startswith(f'glassbox_{entry_url.port}='))
+                            self.assertNotEqual(cookie.partition('=')[2], parse_qs(entry_url.query)['key'][0])
                             script = re.search(r'<script nonce="([0-9a-f]+)">window\.BOOT=', response.read().decode())
                             self.assertIsNotNone(script)
                             nonce = script[1]
@@ -120,10 +122,51 @@ class DesktopLaunchTests(unittest.TestCase):
                             self.assertNotIn(nonce, entry_url.query)
                             nonces.add(nonce)
                         self.assertEqual(len(nonces), 2)
+                        connection.request('GET', '/', headers={'Cookie': cookie})
+                        reload = connection.getresponse()
+                        self.assertEqual(reload.status, 200)
+                        boot = re.search(rb'window\.BOOT=(.*?);</script>', reload.read())
+                        self.assertIsNone(json.loads(boot[1])['token'])
                 finally:
                     process.terminate()
                     process.wait(timeout=5)
                     reader.join(timeout=5)
+
+    def test_direct_serve_never_replaces_existing_registration_or_business_files(self):
+        from http.server import ThreadingHTTPServer
+        from local_app_v3 import serve as v30
+        from local_app_v31 import serve as v31
+        from local_app_v32 import serve as v32
+        from local_app_v33 import serve as v33
+        from local_app_v34 import serve as v34
+
+        _, live = self.existing_backend()
+        report = self.base / 'report.txt'
+        report.write_bytes(b'seller-sku\tasin1\nME42-Red-S\tB000000091\n')
+        for serve in (v30, v31, v32, v33, v34):
+            for path in (report, self.runtime):
+                with self.subTest(entry=serve.__module__, path=path.name):
+                    before = path.stat().st_ino, path.read_bytes()
+                    with patch.object(ThreadingHTTPServer, 'serve_forever') as started:
+                        with self.assertRaisesRegex(InputError, '登记.*已存在'):
+                            serve(self.workspace, runtime=path)
+                        started.assert_not_called()
+                    self.assertEqual((path.stat().st_ino, path.read_bytes()), before)
+        self.assertEqual(read_runtime(self.runtime, self.workspace)[0], live)
+
+    def test_direct_serve_leaves_a_replacement_at_shutdown(self):
+        from http.server import ThreadingHTTPServer
+        from local_app_v34 import serve
+
+        replacement = self.base / 'replacement.json'
+        def replace_while_running(*args, **kwargs):
+            replacement.write_bytes(self.runtime.read_bytes())
+            self.assertNotEqual(self.runtime.stat().st_ino, replacement.stat().st_ino)
+            replacement.replace(self.runtime)
+        with patch.object(ThreadingHTTPServer, 'serve_forever', side_effect=replace_while_running):
+            with self.assertRaisesRegex(InputError, '登记.*已变化'):
+                serve(self.workspace, runtime=self.runtime)
+        self.assertEqual(json.loads(self.runtime.read_bytes())['pid'], os.getpid())
 
     def test_fingerprint_uses_source_and_ignores_workspace_data(self):
         project = self.base / 'project'

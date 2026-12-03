@@ -16,7 +16,7 @@ import catalog_data
 import image_zip
 import scope_v32
 from archive_stage import file_fingerprint
-from path_identity import in_named_tree, inside_any, named_path
+from path_identity import in_named_tree, inside_any, local_input_path, named_path, same_named_location
 from picture_move import hold_directory
 from image_validation import inspect_image
 from image_zip import InputError, color_key, load_json, require, sha256
@@ -69,7 +69,7 @@ def existing_directory(value, message):
     require(isinstance(value, (str, Path)), message)
     text = str(value).strip().strip('"').strip()
     require(text, message)
-    directory = Path(text).resolve()
+    directory = local_input_path(text)
     require(directory.is_dir(), message)
     return directory
 
@@ -112,15 +112,55 @@ def archive_directory(root):
     return root.parent / generated_component(root.name, suffix)
 
 
+def recorded_archive_root(record, job, plan=None):
+    job_id = job.name
+    root = Path(record['root'])
+    allowed = record['allowed_roots']
+    require(root.is_absolute() and isinstance(allowed, list) and str(root) in allowed
+            and record.get('job_id', job_id) == job_id, '整理记录与本批计划不一致')
+    if 'archive_root' in record:
+        expected = str(archive_directory(root) / job_id)
+        require(record['archive_root'] == expected and expected in allowed, '整理记录与本批计划不一致')
+    else:
+        # Historical writers appended exactly this batch's sibling archive as the final allowed root.
+        expected = str(root.parent / (root.name + '-未选用图片') / job_id)
+        if plan is None:
+            plan = load_json(job / 'plan-v3.json')
+        require('job_id' not in record and 'archive_location' not in record and allowed[-1] == expected
+                and isinstance(plan, dict) and 'archive_location' not in plan and plan.get('job_id') == job_id
+                and plan.get('archive_root') == expected
+                and all(plan.get(key) == record[key] for key in ('session_id', 'root', 'allowed_roots')),
+                '旧整理记录与本批冻结的备用目录范围不一致')
+    return expected
+
+
 def new_archive_root(root, job_id):
     archive = archive_directory(root) / job_id
     require(archive.resolve() == archive, '备用目录指向其他位置，请核对后重新预览')
     return archive
 
 
+def require_external_archive(root, archive, entries):
+    if archive.is_relative_to(root):
+        require(not any(Path(entry['new']).is_relative_to(archive) for entry in entries),
+                '卷根目录没有可用的同级备用目录。请把本批图片放入子目录后再整理额外图。')
+
+
 def require_output_outside_sources(output, root, allowed=()):
+    output = local_input_path(output)
     root = Path(root)
-    require(not inside_any(output, (root, archive_directory(root), *allowed)),
+    allowed = tuple(map(Path, allowed))
+    archives = [archive_directory(root)]
+    # A child draft can own individual photos in an ancestor's archive. Keep that
+    # archive out of delivery choices without widening the child's read/move scope.
+    external = [path for path in allowed if not in_named_tree(path, root)]
+    if external:
+        for ancestor in root.parents:
+            if ancestor.name:
+                archive = archive_directory(ancestor)
+                if any(in_named_tree(path, archive) for path in external):
+                    archives.append(archive)
+    require(not inside_any(output, (root, *archives, *allowed)),
             "输出目录必须位于原图和备用目录之外")
 
 
@@ -301,7 +341,7 @@ def restore_v1_membership(data, actual, assignments, inventory_only, save):
 
 def check_file(row, allowed):
     path = Path(row["source_path"])
-    resolved = path.resolve()
+    resolved = local_input_path(path)
     require(any(in_named_tree(resolved, root) for root in allowed), f"图片超出已选择目录：{path}")
     require(path.is_file() and identity(path) == row["file_id"] and path.stat().st_size == row["size"]
             and sha256(path) == row["sha256"], f"图片缺失或已改动：{path.name}")
@@ -383,13 +423,34 @@ class Sessions:
         require_recovered_sources(self.workspace, roots, excluding=excluding, allow_own_drops=allow_own_drops)
 
     def __init__(self, workspace):
-        self.workspace = Path(workspace).resolve()
+        self.workspace = local_input_path(workspace)
         self.directory = self.workspace / "sessions-v3"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.busy = set()
+        self._batch_summaries = {}
         # Keep the current and previous full reports handy when switching drafts.
         self._cached_snapshot = lru_cache(maxsize=2)(read_snapshot)
+
+    def batch_summary(self, path):
+        """Read just the ownership and edit guards from an unchanged batch journal once."""
+        stamp = file_fingerprint(path)
+        cached = self._batch_summaries.get(path)
+        if cached is not None and cached[0] == stamp:
+            # A Windows sharing lock can deny reads without changing any timestamps.
+            with path.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                # Path.stat and fstat can report different ctimes for a renamed file on Windows.
+                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) == stamp[:4]:
+                    return cached[1]
+        job = load_json(path)
+        require(isinstance(job, dict) and isinstance(job.get('session_id'), str), '任务日志缺少草稿标识')
+        keys = ('session_id', 'task_id', 'status', 'action', 'recovery_status', 'naming_undo_status',
+                'undo_worker_lock', 'undo_worker_pid', 'undo_recovery_pending')
+        summary = {key: job[key] for key in keys if key in job}
+        require(file_fingerprint(path) == stamp, '任务日志已变化，请刷新后重试')
+        self._batch_summaries[path] = stamp, summary
+        return summary
 
     def file(self, session_id):
         require(isinstance(session_id, str) and re.fullmatch(r"[0-9a-f]{32}", session_id), "无效任务标识")
@@ -398,7 +459,7 @@ class Sessions:
     def load(self, session_id):
         path = self.file(session_id)
         require(path.is_file(), "找不到这个任务，请重新选择目录")
-        return load_json(path)
+        return read_draft_record(path)
 
     def lock_draft_evidence(self):
         from task_journal import transaction
@@ -644,6 +705,7 @@ class Sessions:
 
     def import_order(self, session_id, data, *, preserve_scope=False, save=True, expected_revision=None,
                      retain_unselected=None):
+        image_zip.require_order_operation(data)
         with self.lock, self.lock_session(session_id):
             state = self.load(session_id)
             if expected_revision is not None:
@@ -665,7 +727,8 @@ class Sessions:
             assignments = {}
             overflow, unassigned = [], set()
             if data["format_version"] == 3:
-                require(data.get("source_root") == state["root"], "清单原图目录不一致，请选择正确目录")
+                require(isinstance(data.get("source_root"), str) and same_named_location(data["source_root"], state["root"]),
+                        "清单原图目录不一致，请选择正确目录")
                 if retain_unselected is not None:
                     retain_unselected(state)
                 source_records = data.get("files", [])
@@ -702,13 +765,15 @@ class Sessions:
                     require("file_id" not in row or row["file_id"] == f["file_id"],
                             f"旧清单中的图片身份已变化，请重新核对：{row['path']}")
                     seen.add(row["path"])
+                if not legacy_v1 and data.get('kind') == 'confirmed' and data.get('operation') == 'order-and-rename':
+                    image_zip.confirmed_groups(data, actual.keys() | inventory_only)
                 restored_ids = {row['id'] for row in actual.values()}
                 assignments = {uid: {'id': uid, 'color': row['color'],
                                      'position': row['position'] if save and uid not in restored_ids else None}
                                for uid, row in by_id.items()}
                 chosen = set()
                 sequence_marks = legacy_sequence_marks(data, save)
-                inferred = {}
+                positions = {}
                 for group in data.get("groups", []):
                     slots = group.get("slots", {})
                     require(isinstance(slots, dict), "旧清单槽位记录无效")
@@ -721,8 +786,8 @@ class Sessions:
                         else:
                             require(legacy_v1 or rank <= 100, f"旧清单缺少可核实的槽位：{path}")
                             n = rank
-                            if not legacy_v1:
-                                inferred[path] = (group["label"], n)
+                        if not legacy_v1:
+                            positions[path] = (group["label"], n)
                         require(n not in occupied, f"旧清单中颜色 {group['label']} 的槽位重复")
                         occupied.add(n)
                         f = actual[path]
@@ -731,7 +796,7 @@ class Sessions:
                             overflow.append(f["id"])
                             n = None
                         assignments[f["id"]] = {"id": f["id"], "color": group["label"], "position": n}
-                image_zip.verify_v2_fallback(data, inferred)
+                image_zip.verify_v2_positions(data, positions)
                 if data["format_version"] == 1:
                     unassigned = restore_v1_membership(data, actual, assignments, inventory_only, save)
                     if unassigned:

@@ -510,6 +510,78 @@ class MergeRecoveryTests(unittest.TestCase):
         fresh = self.preparation.prepare('suffix', root=root, suffix='-copy')
         self.assertEqual(self.preparation.start(fresh['preview_id'], background=False)['status'], 'renamed')
 
+    def test_suffix_fixes_the_physical_source_directory_through_rename_and_undo(self):
+        from contextlib import contextmanager
+        from picture_move import hold_directory
+
+        root = self.sources[0]
+        sid = self.sessions.open_root(root)['session_id']
+        source = root / 'Red-1.png'
+        proof = identity(source), sha256(source)
+        active = []
+
+        @contextmanager
+        def directory_lease(path, file_id, *args):
+            with hold_directory(path, file_id, *args):
+                active.append((path, file_id))
+                try:
+                    yield
+                finally:
+                    active.pop()
+
+        def expect_lease(method):
+            def checked(*args, **kwargs):
+                self.assertIn((root, identity(root)), active)
+                return method(*args, **kwargs)
+            return checked
+
+        with (patch('preparation_v33.hold_directory', side_effect=directory_lease),
+              patch.object(self.preparation, '_scan', side_effect=expect_lease(self.preparation._scan)),
+              patch.object(self.preparation, '_verify', side_effect=expect_lease(self.preparation._verify)),
+              patch.object(self.preparation, '_sync_paths', side_effect=expect_lease(self.preparation._sync_paths))):
+            plan = self.preparation.prepare('suffix', root=root, session_id=sid)
+            self.assertEqual(plan['suffix_root_id'], identity(root))
+            parked = root.rename(self.base / 'parked-originals')
+            root.mkdir()
+            try:
+                with self.assertRaisesRegex(InputError, '后缀改名源目录已变化'):
+                    self.preparation.start(plan['preview_id'], background=False)
+                self.assertEqual(list(root.iterdir()), [])
+                self.assertFalse(self.preparation.task_dir(plan['task_id']).exists())
+            finally:
+                root.rmdir()
+                parked.rename(root)
+            performed = self.preparation.start(plan['preview_id'], background=False)
+            self.assertEqual(performed['status'], 'renamed', performed)
+            self.assertEqual(load_json(Path(performed['rename_record']))['suffix_root_id'], plan['suffix_root_id'])
+            self.assertEqual(self.preparation.undo(performed['task_id'])['status'], 'undone')
+        self.assertEqual((identity(source), sha256(source)), proof)
+
+    def test_suffix_requires_a_new_preview_but_an_old_record_can_still_restore_its_originals(self):
+        root = self.sources[0]
+        photo = root / 'Red-1.png'
+        plan = self.command('suffix-preview', '--root', root)
+        unbound = dict(plan)
+        unbound.pop('suffix_root_id')
+        preview_file = self.preparation.plans / (plan['preview_id'] + '.json')
+        durable_json(preview_file, unbound)
+        refusal = self.command('suffix-run', '--preview-id', plan['preview_id'], expect=2)
+        self.assertIn('缺少源目录身份', refusal['error'])
+        self.assertTrue(photo.is_file())
+        self.assertFalse(self.preparation.task_dir(plan['task_id']).exists())
+
+        durable_json(preview_file, plan)
+        done = self.command('suffix-run', '--preview-id', plan['preview_id'])
+        self.assertEqual(done['status'], 'renamed')
+        record_path = Path(done['rename_record'])
+        record = load_json(record_path)
+        record.pop('suffix_root_id')
+        durable_json(record_path, record)
+        durable_json(record_path.with_name('plan.json'), unbound)
+        self.assertEqual(self.command('prep-undo', '--task', done['task_id'])['status'], 'undone')
+        self.assertTrue(photo.is_file())
+        self.assertEqual(self.command('prep-undo', '--task', done['task_id'])['status'], 'undone')
+
     def test_suffix_rejects_first_move_preflight_without_blocking_new_batches(self):
         root = self.sources[0]
         source = root / 'Red-1.png'
@@ -541,6 +613,34 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertEqual(sha256(root / 'Red-1-.png'), edited_sha)
         self.assertEqual(self.command('prep-undo', '--task', fresh['task_id'])['status'], 'undone')
         self.assertEqual(sha256(source), edited_sha)
+
+    def test_suffix_undo_requires_its_own_frozen_record_in_every_state(self):
+        plans = [self.preparation.prepare('suffix', root=root) for root in self.sources]
+        for plan in plans:
+            self.assertEqual(self.preparation.start(plan['preview_id'], background=False)['status'], 'renamed')
+        own, other = [self.preparation.task_dir(plan['task_id']) / 'rename-record.json' for plan in plans]
+        files = [next(root.glob('*.png')) for root in self.sources]
+        originals = [(identity(path), sha256(path)) for path in files]
+        saved, foreign = load_json(own), load_json(other)
+        journal = own.with_name('task.json')
+        before = journal.read_bytes()
+        for status in ('applied', 'moving', 'needs-recovery', 'undone'):
+            with self.subTest(status=status):
+                # Simulate a restore from a neighboring historical batch without a job-id field.
+                misplaced = {k: v for k, v in foreign.items() if k != 'task_id'}
+                own.write_text(json.dumps(dict(misplaced, status=status)), encoding='utf8')
+                with self.assertRaisesRegex(InputError, '确认清单不一致'):
+                    self.preparation.undo(plans[0]['task_id'])
+                self.assertEqual([(identity(path), sha256(path)) for path in files], originals)
+                self.assertEqual(journal.read_bytes(), before)
+        saved.pop('task_id', None)
+        own.write_text(json.dumps(saved), encoding='utf8')
+        self.assertEqual(self.preparation.undo(plans[0]['task_id'])['status'], 'undone')
+        self.assertEqual(self.preparation.undo(plans[0]['task_id'])['status'], 'undone')
+        own.write_text(json.dumps(dict(foreign, status='undone')), encoding='utf8')
+        with self.assertRaisesRegex(InputError, '确认清单不一致'):
+            self.preparation.undo(plans[0]['task_id'])
+        self.assertEqual((identity(files[1]), sha256(files[1])), originals[1])
 
     def test_prep_undo_releases_old_unstaged_failure_but_preserves_real_recovery(self):
         for staged, root in zip((False, True), self.sources):

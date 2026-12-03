@@ -448,6 +448,29 @@ class SlotPublicationTests(unittest.TestCase):
         self.assertTrue(old_package.is_file())
         self.assertTrue(new_package.is_file())
 
+    def test_recovered_slot_images_verify_pinned_and_historical_content_only_receipts(self):
+        from session_v3 import identity
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                plan = self.plan('images')
+                run = self.worker(plan['preview_id'], 'after-publication')
+                self.assertEqual(run.returncode, 73, run.stderr)
+                job = self.pipeline.task_path(plan['job_id'])
+                receipt = job / COMPLETION_RECEIPT
+                saved = load_json(receipt)
+                for name, row in saved['outputs'].items():
+                    photo = Path(plan['delivery_root']) / 'ASIN图片' / name
+                    self.assertEqual(row['file_id'], identity(photo))
+                    if legacy:
+                        row.pop('file_id')
+                if legacy:
+                    durable_json(receipt, saved)
+                    durable_json(job / 'images-generated.json', saved['outputs'])
+                recovered = self.pipeline.task(plan['job_id'])
+                self.assertEqual(recovered['status'], 'images-ready', recovered)
+                for name, row in recovered['generated_inventory'].items():
+                    self.assertEqual(row['file_id'], identity(Path(recovered['images_dir']) / name))
+
     def test_published_legacy_slot_can_be_recovered_without_the_new_receipt(self):
         plan = self.plan()
         plan.pop('completion_receipt_format')

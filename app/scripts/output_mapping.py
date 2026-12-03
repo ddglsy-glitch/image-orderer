@@ -4,19 +4,46 @@ from pathlib import Path
 
 import image_zip
 import scope_v32 as scopes
-from image_zip import InputError, load_json, require, sha256
+from image_zip import InputError, load_json, require
 from picture_move import hold_directory
-from session_v3 import DraftUnavailable, identity, read_draft_record
+from path_identity import local_input_path, named_path
+from session_v3 import DraftUnavailable, identity, read_draft_record, require_output_outside_sources
 from session_v33 import Sessions as ProvenanceSessions
 
 
-OUTPUT_PREVIEW_REVISION = 13
+OUTPUT_PREVIEW_REVISION = 14
 RETAINED_OUTPUT_VERSIONS = {'3.1.0', '3.2.1'}
+
+
+def confirmed_output_id(order, override):
+    if not order or 'output_root_id' not in order:
+        return None  # Older ordinary confirmations only recorded a path.
+    saved = order.get('output_root')
+    require(isinstance(saved, str) and Path(saved).is_absolute(), '确认清单缺少有效输出目录')
+    if override:
+        chosen = local_input_path(override)
+        if named_path(Path(override).absolute()) != named_path(Path(saved)):
+            try:
+                original = local_input_path(saved)
+            except InputError:
+                return None  # A new local destination need not probe the old network drive.
+            if named_path(chosen) != named_path(original):
+                return None
+    expected = order['output_root_id']
+    require(isinstance(expected, list) and len(expected) == 2 and all(type(n) is int for n in expected),
+            '确认清单的输出目录身份无效，请重新预览')
+    return expected
+
+
+def preview_output_id(root, expected=None):
+    observed = identity(root)
+    require(expected is None or observed == expected, '输出目录已变化，请重新预览')
+    return observed
 
 
 def output_directory_id(plan, *, allow_legacy=False):
     root = Path(plan['output_root'])
-    require(root.is_dir() and root.resolve() == root, '输出目录已变化，请重新预览')
+    require(local_input_path(root) == root and root.is_dir(), '输出目录已变化，请重新预览')
     current = identity(root)
     if 'output_root_id' in plan:
         require(plan['output_root_id'] == current, '输出目录已变化，请重新预览')
@@ -52,6 +79,7 @@ def validate_reviewed_mapping(pipeline, task):
             and plan['output_mode'] == 'images' and frozen['product'] == task['product']
             and frozen['catalog_version'] == task['catalog_version'],
             '已生成图片与本批的原输出计划不一致，请重新预览并核对 ASIN')
+    require_output_outside_sources(plan['output_root'], plan['root'], plan.get('allowed_roots', ()))
     state, selected_ids = reviewed_product_state(pipeline, task, plan, slot_export, frozen)
     if not (current_output_preview(pipeline, plan)
             or (plan.get('tool_version') == task.get('version') in RETAINED_OUTPUT_VERSIONS
@@ -60,7 +88,7 @@ def validate_reviewed_mapping(pipeline, task):
         mapping_state = state
         if slot_export:
             pinned = pipeline.sessions.workspace / 'catalogs' / str(task['catalog_version']) / 'catalog.json'
-            if Path(plan['catalog_file']).resolve() != pinned.resolve():
+            if local_input_path(plan['catalog_file']) != pinned.resolve():
                 # Old slot plans did not record exact-product evidence. The
                 # original draft revision can still supply it if it exists.
                 try:
@@ -123,8 +151,8 @@ def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):
         frozen = plan.get('before', state)
         product = plan.get('product', frozen['product'])
         version = plan.get('catalog_version', frozen['catalog_version'])
-        path = Path(plan['catalog_file']).resolve()
-        require(sha256(path) == plan['mapping_sha256'], '映射数据发生变化')
+        path = local_input_path(plan['catalog_file'])
+        require(image_zip.local_input_digest(path) == plan['mapping_sha256'], '映射数据发生变化')
         pinned = sessions.workspace / 'catalogs' / str(version) / 'catalog.json'
         if path == pinned.resolve():
             mapping = scopes.mapping_for(sessions.catalog(version), product, scope, colors)

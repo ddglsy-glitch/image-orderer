@@ -99,6 +99,8 @@ try {
     Confirm-LocalStorage $local
     Confirm-LocalStorage $runtime
     Confirm-LocalStorage (Join-Path $venv 'Scripts')
+    Confirm-LocalStorage (Join-Path $venv 'Lib')
+    Confirm-LocalStorage (Join-Path $venv 'Lib\site-packages')
     [void][IO.Directory]::CreateDirectory($local)
     try {
         $installLock = [IO.File]::Open((Join-Path $local 'install.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
@@ -106,7 +108,14 @@ try {
         throw '无法锁定图序的安装目录。请等待当前安装完成，或检查本目录的写入权限。'
     }
 
-    $venvProbe = $pythonProbe + '; import pathlib, tkinter; tkinter.Tcl(); assert sys.prefix != sys.base_prefix and pathlib.Path(sys.prefix).resolve() == pathlib.Path(sys.executable).parent.parent.resolve()'
+    $venvProbe = $pythonProbe + [Environment]::NewLine + @'
+from pathlib import Path
+import site, tkinter
+tkinter.Tcl()
+root = Path(sys.prefix).resolve()
+assert sys.prefix != sys.base_prefix and root == Path(sys.executable).resolve().parent.parent
+assert all(Path(prefix).resolve() == root for prefix in site.PREFIXES)
+'@
     $venvPython = Join-Path $venv 'Scripts\python.exe'
     $venvPythonw = Join-Path $venv 'Scripts\pythonw.exe'
     if (-not (Test-Python $venvPython $venvProbe) -or -not (Test-Python $venvPythonw $venvProbe)) {
@@ -114,10 +123,21 @@ try {
         Invoke-Checked $basePython @('-I', '-B', '-X', 'utf8', '-m', 'venv', $venv) '创建 Python 环境失败。请检查所在目录的写入权限和 Python 的 venv 组件。'
     }
     if (-not (Test-Python $venvPython $venvProbe) -or -not (Test-Python $venvPythonw $venvProbe)) {
-        throw '图序的 .venv 未能启动命令行或桌面解释器，或无法加载 Tcl/Tk。请检查 CPython 3.13 x64 的 Tcl/Tk 组件，再重新安装图序。'
+        throw '图序的 .venv 未能通过解释器、Tcl/Tk 或项目环境隔离校验。请检查 CPython 3.13 x64 及项目目录，再重新安装图序。'
     }
 
-    $dependencies = "import importlib.metadata as metadata; from PIL import Image; import openpyxl; assert metadata.version('Pillow') == '13.0.0' and metadata.version('openpyxl') == '3.1.5' and metadata.version('et-xmlfile') == '2.0.0'"
+    $dependencies = @'
+from importlib.metadata import distribution
+from pathlib import Path
+import sys, et_xmlfile, openpyxl
+from PIL import Image
+root = Path(sys.prefix).resolve()
+for name, version, module in (('Pillow', '13.0.0', Image), ('openpyxl', '3.1.5', openpyxl), ('et-xmlfile', '2.0.0', et_xmlfile)):
+    package = distribution(name)
+    assert package.version == version
+    assert Path(package.locate_file('')).resolve().is_relative_to(root)
+    assert Path(module.__file__).resolve().is_relative_to(root)
+'@
     if (-not (Test-Python $venvPython $dependencies)) {
         Write-Host '正在安装并验证图序的 Python 依赖…'
         $requirements = Join-Path $PSScriptRoot 'requirements.txt'

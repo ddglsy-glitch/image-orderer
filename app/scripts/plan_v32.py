@@ -1,6 +1,7 @@
 """Resolve and freeze the color scope before any original-file operation."""
 from __future__ import annotations
 import copy
+import os
 import uuid
 from pathlib import Path
 from catalog_data import CATALOG_REQUIRED
@@ -8,10 +9,13 @@ from catalog_data import CATALOG_REQUIRED
 import archive_stage
 from catalog_data import color_spelling
 from image_validation import require_image
-from image_zip import require, sha256, color_key
-from output_mapping import RETAINED_OUTPUT_VERSIONS
+import image_zip
+from image_zip import require, color_key
+from path_identity import local_input_path
+from output_mapping import RETAINED_OUTPUT_VERSIONS, preview_output_id
 from rename_files import durable_json, require_movable_picture, valid_name
-from session_v3 import identity, draft_root_id, new_archive_root, path_key, now, require_color_confirmation, require_output_outside_sources, slot
+from session_v3 import (draft_root_id, existing_directory, new_archive_root, path_key, now, require_color_confirmation,
+                        require_external_archive, require_output_outside_sources, slot)
 from pipeline_v3 import exact_sibling_rename, in_scope
 import scope_v32 as scopes
 
@@ -27,7 +31,7 @@ def batch_members(files, summary):
 
 def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
             operation='organize', targets=None, mapping_override=None, mapping_path=None, expected_mapping_sha256=None,
-            mapping_sheet=None, approved_state=None):
+            mapping_sheet=None, approved_state=None, expected_output_id=None):
     require(action in {'organize','package','images'} and operation in {'organize','rename-only'},'未知执行方式')
     require(operation!='rename-only' or action=='organize','高级替换仅负责改名')
     sessions = pipeline.sessions
@@ -53,9 +57,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         if action != 'organize':
             chosen = output_root or sessions.settings()['output_root']
             require(chosen,'请先选择输出目录')
-            output = Path(chosen).resolve()
-            require(output.is_dir(),'输出目录不存在，请重新选择')
-            output_id = identity(output)
+            output = existing_directory(chosen, '输出目录不存在，请重新选择')
+            output_id = preview_output_id(output, expected_output_id)
             require_output_outside_sources(output, root, original_scope)
         require(len({tuple(f['file_id']) for f in state['files']})==len(state['files']),'多张图片指向同一文件，无法安全整理')
         job_id = 'v3-' + uuid.uuid4().hex[:24]
@@ -101,10 +104,11 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
         moving = {path_key(r['source_path']) for r in rows if r['id'] in desired}
         for row in rows:
             if row['id'] not in desired:continue
-            target=Path(desired[row['id']]);in_scope(target,allowed)
+            target=Path(desired[row['id']])
             key=path_key(target)
             require(key not in destinations,'多张图片将同名：'+target.name)
-            require(not target.exists() or key in moving,'目标名被未处理文件占用：'+str(target))
+            require(key in moving or not os.path.lexists(target),'目标名被未处理文件占用：'+str(target))
+            in_scope(target,allowed)
             destinations.add(key)
             if str(target)!=row['source_path']:
                 require_movable_picture(Path(row['source_path']))
@@ -113,6 +117,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             summary.append({'id':row['id'],'old':row['source_path'],'new':str(target),'color':row['color'],
                             'slot':slot(row['position']) if row['position'] else None,
                             'extra':row['position'] is None and operation=='organize'})
+        require_external_archive(root, archive, entries)
         mapping,catalog_file,output_count,asin_count=None,None,0,0
         asin_by_color = {}
         if action!='organize':
@@ -129,7 +134,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
                 catalog_file=str(sessions.workspace/'catalogs'/state['catalog_version']/'catalog.json')
             else:
                 require(mapping_path,'临时映射需要记录其来源文件')
-                mapping=mapping_override;catalog_file=str(Path(mapping_path).resolve())
+                mapping=mapping_override;catalog_file=str(local_input_path(mapping_path))
             if hasattr(sessions, 'check_mapping_colors'):
                 sessions.check_mapping_colors(state, mapping, colors, '商品报告' if mapping_override is None else '临时映射')
             groups=[{'label':c,'order':[r['id'] for r in selected if r['color']==c]} for c in colors]
@@ -141,7 +146,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             if action == 'package':
                 archive_stage.split_entries(estimates)
             output_count=len(estimates)
-        mapping_sha256=sha256(catalog_file) if catalog_file else None
+        mapping_sha256=image_zip.local_input_digest(catalog_file) if catalog_file else None
         if expected_mapping_sha256 and catalog_file:
             require(mapping_sha256 == expected_mapping_sha256, '读取期间临时映射已变化，请重新预览')
         before=copy.deepcopy(state)

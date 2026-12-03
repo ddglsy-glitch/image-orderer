@@ -5,6 +5,7 @@ import re
 import stat
 from pathlib import Path
 from stat import S_ISREG
+from path_identity import local_input_path
 
 
 def _scan_error(error, path=None):
@@ -25,7 +26,7 @@ def _drop_stage(folder, name):
 
 
 def _descend(folder, name):
-    # os.walk(followlinks=False) still descends into Windows directory junctions.
+    # Junctions are reported as directories even when symlinks are not followed.
     if os.name == 'nt':
         path = folder / name
         try:
@@ -37,21 +38,38 @@ def _descend(folder, name):
 
 
 def recursive_files(root, extensions=None, *, include_other=False, legacy_bare_only=False):
-    """Yield files using the standard non-following directory walk."""
+    """Inspect entries without following directory links while classifying them."""
     root = Path(root)
+    local_input_path(root)
     if _drop_stage(root.parent, root.name):
         return
-    for directory, children, names in os.walk(root, onerror=_scan_error):
-        folder = Path(directory)
-        children[:] = [name for name in children if _descend(folder, name)]
-        for name in names:
-            path = Path(directory) / name
+    remaining = [root]
+    while remaining:
+        folder = remaining.pop()
+        children = []
+        try:
+            with os.scandir(folder) as entries:
+                items = list(entries)
+        except OSError as error:
+            _scan_error(error, folder)
+        for entry in items:
+            name = entry.name
+            path = folder / name
             selected = (legacy_bare_photo_name(name, extensions) if legacy_bare_only
                         else extensions is None or path.suffix.lower() in extensions)
-            if not selected and not include_other:
-                continue
             try:
-                mode = path.stat().st_mode
+                if entry.is_dir(follow_symlinks=False):
+                    if _descend(folder, name):
+                        children.append(path)
+                    continue
+                if not selected and not include_other:
+                    continue
+                if entry.is_symlink():
+                    if os.name == 'nt' and path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+                        continue
+                    mode = local_input_path(path, strict=True).stat().st_mode
+                else:
+                    mode = path.stat().st_mode
             except FileNotFoundError as error:
                 # Unrelated temporary files may be retired during the walk.
                 # A missing picture still makes the selected inventory incomplete.
@@ -62,3 +80,4 @@ def recursive_files(root, extensions=None, *, include_other=False, legacy_bare_o
                 _scan_error(error, path)
             if S_ISREG(mode):
                 yield path
+        remaining.extend(reversed(children))

@@ -70,6 +70,7 @@ class RootAndDeliveryTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-guard-')
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'coordination')))
         self.root = self.base / 'S100-synthetic'
         self.root.mkdir()
         self.output = self.base / 'output'
@@ -86,6 +87,41 @@ class RootAndDeliveryTests(unittest.TestCase):
         reports = Reports(sessions)
         reports.apply(reports.preview(self.report)['preview_id'])
         return sessions, Pipeline(sessions), sessions.open_root(self.root)
+
+    def test_review_detects_identical_bytes_in_a_different_generated_file(self):
+        from pipeline_v31 import Pipeline as RetainedPipeline
+        from rename_files import durable_json
+        from session_v3 import identity
+
+        sid = self.state['session_id']
+        for route in ('ordinary', 'retained', 'slots'):
+            with self.subTest(route=route):
+                pipeline = RetainedPipeline(self.sessions) if route == 'retained' else self.pipeline
+                engine = pipeline.exports if route == 'slots' else pipeline
+                plan = engine.prepare(sid, 'images', output_root=self.output)
+                done = pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual(done['status'], 'images-ready', done)
+                photo, = Path(done['images_dir']).iterdir()
+                initial = done['generated_inventory'][photo.name]
+                self.assertEqual(initial['file_id'], identity(photo))
+                self.assertEqual(pipeline.preview_output(done['task_id'])['changes']['changed'], [])
+                parked = photo.rename(self.base / (route + '-original.png'))
+                shutil.copyfile(parked, photo)
+                self.assertNotEqual(initial['file_id'], identity(photo))
+                review = pipeline.preview_output(done['task_id'])
+                self.assertEqual(review['changes'], {'added': [], 'removed': [], 'changed': [photo.name]})
+                self.assertEqual(review['files'][photo.name]['file_id'], identity(photo))
+                packed = pipeline.pack_output(review['preview_id'], background=False)
+                self.assertEqual(packed['status'], 'packaged', packed)
+                with ZipFile(packed['zip_files'][0]) as archive:
+                    self.assertEqual(archive.read(photo.name), photo.read_bytes())
+                journal = self.pipeline.task_path(done['task_id']) / 'task.json'
+                saved = json.loads(journal.read_bytes())
+                saved['generated_inventory'][photo.name].pop('file_id')
+                durable_json(journal, saved)
+                self.assertEqual(pipeline.preview_output(done['task_id'])['changes']['changed'], [])
+                Image.new('RGB', (2, 4), 'green').save(photo)
+                self.assertEqual(pipeline.preview_output(done['task_id'])['changes']['changed'], [photo.name])
 
     @contextmanager
     def worker(self, plan, boundary):

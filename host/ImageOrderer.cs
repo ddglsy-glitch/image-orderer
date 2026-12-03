@@ -124,6 +124,29 @@ namespace GlassBox.ImageOrderer
             return @"\\?\" + path;
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint GetDriveTypeW(string root);
+
+        private static bool IsLocalDropPath(string path)
+        {
+            string name = path.Replace('/', '\\');
+            bool extended = name.StartsWith(@"\\?\", StringComparison.Ordinal);
+            if (extended) name = name.Substring(4);
+            string root;
+            if (name.Length >= 3 && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z'))
+                && name[1] == ':' && name[2] == '\\')
+                root = name.Substring(0, 3);
+            else {
+                int slash = name.IndexOf('\\');
+                Guid volume;
+                if (!extended || slash <= 6 || !name.StartsWith("Volume", StringComparison.OrdinalIgnoreCase)
+                    || !Guid.TryParseExact(name.Substring(6, slash - 6), "B", out volume)) return false;
+                root = @"\\?\" + name.Substring(0, slash + 1);
+            }
+            uint type = GetDriveTypeW(root);
+            return type == 2 || type == 3 || type == 5 || type == 6;
+        }
+
         private static void EnsureRegistrationDirectory(string directory)
         {
             if (CreateDirectoryW(directory, IntPtr.Zero))
@@ -464,10 +487,9 @@ namespace GlassBox.ImageOrderer
                     var file = item as CoreWebView2File;
                     if (file == null || String.IsNullOrWhiteSpace(file.Path) || !Path.IsPathRooted(file.Path))
                         throw new IOException("请从 Windows 资源管理器拖入实际的本地文件夹或图片");
-                    var path = Path.GetFullPath(file.Path);
-                    if (path.StartsWith(@"\\", StringComparison.Ordinal) || (!File.Exists(path) && !Directory.Exists(path)))
+                    if (!IsLocalDropPath(file.Path))
                         throw new IOException("拖入的项目不是可读取的本机文件或目录");
-                    paths.Add(path);
+                    paths.Add(file.Path); // The backend checks links and existence before scanning.
                 }
                 if (paths.Count == 0)
                     throw new IOException("没有接收到可读取的本地路径，请重新拖入或选择目录");

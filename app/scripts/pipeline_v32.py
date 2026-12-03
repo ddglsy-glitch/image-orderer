@@ -16,9 +16,10 @@ import task_journal
 from image_validation import require_image
 from image_zip import load_json, require, sha256
 from picture_move import hold_directory, remove_file_verified
+from path_identity import local_input_path
 from output_mapping import (OUTPUT_PREVIEW_REVISION, current_output_preview, output_directory_id, require_current_output_preview,
                             validate_previous_mapping, validate_reviewed_mapping)
-from pipeline_v3 import Pipeline as LegacyPipeline, legacy_worker_active, transition, undo_work_running
+from pipeline_v3 import Pipeline as LegacyPipeline, legacy_worker_active, read_organize_plan, read_organize_record, transition, undo_work_running
 from pipeline_v31 import (Pipeline as OldPipeline, apply_naming_undo, committed_output_signature, discover_naming_undo,
                           naming_undo_entries)
 from plan_v32 import batch_members, prepare as prepare_scoped, package_order
@@ -90,7 +91,7 @@ def copy_verified(source, destination, expected, *, record_temporary=None):
 def batch_delivery(task):
     output = Path(task['output_root'])
     delivery = Path(task['delivery_root'])
-    require(delivery.parent == output and delivery.resolve() == delivery, '输出批次超出登记目录')
+    require(delivery.parent == output and local_input_path(delivery) == delivery, '输出批次超出登记目录')
     return delivery
 
 
@@ -164,7 +165,7 @@ class Pipeline(LegacyPipeline):
         if recovered is not None:
             return recovered
         if path.is_file():
-            task = load_json(path)
+            task = task_journal.read_task(path)
             if task.get('undo_worker_lock') == 'organize':
                 return self._reconcile_organize_undo(path, task)
             if task.get('undo_worker_lock') == 'naming':
@@ -191,7 +192,7 @@ class Pipeline(LegacyPipeline):
             with task_journal.transaction(path):
                 # Validation and cleanup can outlive another reader's recovery
                 # or a completed naming undo. Discover from the current journal.
-                task = load_json(path)
+                task = task_journal.read_task(path)
                 if task.get('stage') == 'reviewed-packaging':
                     return task
                 if task.get('version') in (self.supported_versions | {'3.1.0'}) and task.get('operation') != 'export-only':
@@ -200,7 +201,7 @@ class Pipeline(LegacyPipeline):
                         return task
                     if task.get('recovery_status') == 'needs-recovery':
                         record = path.with_name('organize-record.json')
-                        if record.is_file() and load_json(record)['status'] == 'undone':
+                        if record.is_file() and read_organize_record(record.parent, task)['status'] == 'undone':
                             task.update(status='undone', stage='undone', recovery_status='undone')
                             durable_json(path, task)
         return super().task(job_id)
@@ -229,12 +230,12 @@ class Pipeline(LegacyPipeline):
             inventory = self._inventory(folder, allowed_asins)
             receipt = self._ordinary_receipt(task, common_path, 'images')
             if receipt is not None:
-                require(receipt['delivery'] == str(folder) and receipt['inventory'] == inventory
+                require(receipt['delivery'] == str(folder) and archive_stage.matches_image_inventory(receipt['inventory'], inventory)
                         and receipt['directory_id'] == archive_stage.partial_file_identity(folder.lstat()),
                         '已发布 ASIN 图片与原交付回执不同')
             generated = job / 'images-generated.json'
             if generated.is_file():
-                require(load_json(generated) == inventory, '已生成的 ASIN 图片与原回执不一致')
+                require(archive_stage.matches_image_inventory(load_json(generated), inventory), '已生成的 ASIN 图片与原回执不一致')
         except (OSError, ValueError, KeyError, TypeError):
             return None
         return {'status': 'images-ready', 'stage': 'done', 'images_dir': str(folder),
@@ -294,7 +295,8 @@ class Pipeline(LegacyPipeline):
         if path.is_file():
             prior = load_json(path)
             if directory == delivery or prior['directory_id'] == receipt['directory_id']:
-                require(prior == receipt, '成品与原交付回执不同，现有文件已保留')
+                require(archive_stage.matches_delivery_receipt(prior, receipt, 'inventory' if 'inventory' in details else None),
+                        '成品与原交付回执不同，现有文件已保留')
         durable_json(path, receipt)
         if 'inventory' in details:
             durable_json(job / 'images-generated.json', details['inventory'])
@@ -347,7 +349,7 @@ class Pipeline(LegacyPipeline):
             self.sessions.require_recovered_sources(plan['allowed_roots'], excluding=plan['job_id'])
             self.sessions.verify(state)
             if plan.get('catalog_file'):
-                require(sha256(plan['catalog_file'])==plan['mapping_sha256'],'映射文件在预览后已变化，请重新预览')
+                require(image_zip.local_input_digest(plan['catalog_file'])==plan['mapping_sha256'],'映射文件在预览后已变化，请重新预览')
             # Older previews embedded the approved batch scope in the draft.
             plan = {**plan, 'before': {**plan['before'], 'scope': state['scope']}}
             if 'draft_before' in plan:
@@ -372,7 +374,8 @@ class Pipeline(LegacyPipeline):
         result = super()._execute_locked(plan, **kwargs)
         journal = self.task_path(plan['job_id']) / 'task.json'
         latest = self.task(plan["job_id"])
-        if plan["action"] == "package" and latest["status"] == "organize-failed":
+        if (plan["action"] == "package" and latest["status"] == "organize-failed"
+                and latest.get("recovery_status") == "applied"):
             record = load_json(self.task_path(plan["job_id"]) / "organize-record.json")
             if record["status"] == "applied":
                 # Even if the first output-stage journal write failed, the
@@ -382,20 +385,36 @@ class Pipeline(LegacyPipeline):
                 task_journal.compare_and_write(journal, latest, failed, durable_json)
         return result
 
-    def _package(self, plan, state, task):
+    def _verified_output_sources(self, plan, state):
+        require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
+        approved = {row['id'] for row in plan['summary'] if row.get('slot')}
+        rows = [row for row in state['files']
+                if row['position'] is not None and scopes.includes(plan['scope'], row['color'])]
+        require(approved and {row['id'] for row in rows} == approved and len(rows) == len(approved),
+                '本批输出图片与已确认的槽位不一致，请重新预览')
+        selected = {**state, 'files': rows}
+        self.sessions.verify_recorded_files(selected)
+        return selected
+
+    def _package(self, plan, state, task, *, retry=False):
         if not plan.get("output_root"):
             return super()._package(plan, state, task)
-        require_output_outside_sources(plan['output_root'], state['root'], self.sessions.allowed(state))
+        require_output_outside_sources(plan['output_root'], state['root'],
+                                       [*plan['allowed_roots'], *self.sessions.allowed(state)])
         job = self.task_path(task["task_id"])
         task.update(status="running", stage="packaging", output_mode=plan.get("output_mode", "zip"),
                     export_signature=content_signature(state, plan["scope"]), export_snapshot=copy.deepcopy(state),
                     output_root=plan["output_root"], delivery_root=plan["delivery_root"], failed_phase=None)
         task['ordinary_receipt_version'] = 1
         durable_json(job / "task.json", task)
-        self.sessions.verify(state)
-        require(sha256(plan["catalog_file"]) == plan["mapping_sha256"], "映射数据发生变化，请提供原版本后重试")
-        order = package_order(state, plan["scope"])
-        selected_files = state.get("input_mode") == "selected-files"
+        if retry:
+            output_state = self._verified_output_sources(plan, state)
+        else:
+            self.sessions.verify(state)
+            output_state = state
+        require(image_zip.local_input_digest(plan["catalog_file"]) == plan["mapping_sha256"], "映射数据发生变化，请提供原版本后重试")
+        order = package_order(output_state, plan["scope"])
+        selected_files = retry or state.get("input_mode") == "selected-files"
         common = image_zip.make_plan(state["root"], order, plan["mapping"], selected_files=selected_files)
         durable_json(job / "asin-output-plan.json", image_zip.delivery_plan(common))
         delivery = batch_delivery(plan)
@@ -695,12 +714,12 @@ class Pipeline(LegacyPipeline):
                 return self._older().retry_package(job_id, background=background)
             require(task["status"] == "package-failed", "这个批次不需要重试输出")
             state = self.sessions.load(task["session_id"])
-            plan = load_json(self.task_path(job_id) / "plan-v3.json")
+            plan = read_organize_plan(self.task_path(job_id), task)
             state, expected = self.retry_inputs(state, plan, task)
             require(content_signature(state, plan["scope"]) == expected, "图片位置、命名或映射已变化，请重新预览")
             require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "任务正在执行")
             require(not undo_work_running(task), '本批正在恢复命名')
-            self.sessions.verify(state)
+            self._verified_output_sources(plan, state)
             observed = dict(task)
             task.update(status="queued", stage="packaging", worker_pid=os.getpid(), export_signature=expected,
                         started_at=now())
@@ -711,7 +730,7 @@ class Pipeline(LegacyPipeline):
                         for archive in current['archive_roots']:
                             leases.enter_context(self.sessions.lock_root(archive))
                         require(content_signature(current, plan['scope']) == expected, '图片位置、命名或映射已变化，请重新预览')
-                        self._package(plan, current, task)
+                        self._package(plan, current, task, retry=True)
                 except Exception as exc:
                     task.update(status="package-failed", error=str(exc))
                     durable_json(self.task_path(job_id) / "task.json", task)
@@ -733,12 +752,18 @@ class Pipeline(LegacyPipeline):
             require(match is not None, "图片命名无效：" + path.name)
             extension = (match[3] or '').lower()
             require('.' + extension in image_zip.SUPPORTED, '成品图片扩展名无效：' + path.name + '（支持 JPG、JPEG、PNG、BMP）')
+            before = archive_stage.file_fingerprint(path)
+            file_id = list(before[:2])
             require_image(path)
             asin, position = match[1].upper(), match[2].upper()
             require(asin in allowed_asins, "图片不属于本批 ASIN：" + path.name)
             require((asin, position) not in occupied, "同一 ASIN 位置有重复图片：" + path.name)
             occupied.add((asin, position))
-            found[path.name] = {"source": path.name, "target": f"{asin}.{position}.{extension}", "size": path.stat().st_size, "sha256": sha256(path)}
+            with image_zip.open_source(path, {'file_id': file_id}) as contents:
+                digest = hashlib.file_digest(contents, 'sha256').hexdigest()
+            require(archive_stage.file_fingerprint(path) == before, '检查期间成品图片已变化：' + path.name)
+            found[path.name] = {"source": path.name, "target": f"{asin}.{position}.{extension}",
+                                "size": before[2], "sha256": digest, "file_id": file_id}
         require(found, "成品文件夹中没有可打包图片")
         return found
 
@@ -764,7 +789,8 @@ class Pipeline(LegacyPipeline):
             current = self._inventory(folder, set(task["allowed_asins"]))
             old = task["generated_inventory"]
             changes = {"added": sorted(current.keys() - old.keys()), "removed": sorted(old.keys() - current.keys()),
-                       "changed": sorted(k for k in current.keys() & old.keys() if current[k]["sha256"] != old[k]["sha256"])}
+                       "changed": sorted(k for k in current.keys() & old.keys() if current[k]["sha256"] != old[k]["sha256"]
+                                         or 'file_id' in old[k] and current[k]['file_id'] != old[k]['file_id'])}
             archive_stage.split_entries(list(current.values()))
             value = {"preview_id": uuid.uuid4().hex, "task_id": job_id, "images_dir": str(folder),
                      "files": current, "changes": changes, "image_count": len(current), "directory_ids": directory_ids}
@@ -822,8 +848,8 @@ class Pipeline(LegacyPipeline):
 
     def _reviewed_stage(self, task, preview_id):
         require(isinstance(preview_id, str) and re.fullmatch(r'[0-9a-f]{32}', preview_id), '成品预览标识无效')
-        preview = load_json(self.previews / (preview_id + '-output.json'))
-        require(preview['task_id'] == task['task_id'] and preview['preview_id'] == preview_id, '成品预览与本批不一致')
+        preview = image_zip.confirmed_preview(load_json(self.previews / (preview_id + '-output.json')), preview_id)
+        require(preview['task_id'] == task['task_id'], '成品预览与本批不一致')
 
         def source(row):
             images = self._reviewed_images(task)
@@ -891,8 +917,7 @@ class Pipeline(LegacyPipeline):
     def pack_output(self, preview_id, *, background=True):
         require(isinstance(preview_id, str) and re.fullmatch(r"[0-9a-f]{32}", preview_id), "成品预览标识无效")
         with self.guard, ExitStack() as admission:
-            preview = load_json(self.previews / (preview_id + "-output.json"))
-            require(preview['preview_id'] == preview_id, '成品预览与本批不一致')
+            preview = image_zip.confirmed_preview(load_json(self.previews / (preview_id + "-output.json")), preview_id)
             job = self.task_path(preview['task_id'])
             journal = job / 'task.json'
             candidate = load_json(journal)
@@ -920,6 +945,7 @@ class Pipeline(LegacyPipeline):
             self._pin_reviewed_directories(admission, task, images, preview['directory_ids'])
             require_output_outside_sources(task['output_root'], task['root'])
             self._validate_reviewed_mapping(task)
+            require(all('file_id' in row for row in preview['files'].values()), '旧成品预览没有图片身份，请重新检查成品再打包')
             current = self._inventory(images, set(task['allowed_asins']))
             require(str(images) == preview['images_dir'] and current == preview['files'], '成品在预览后发生变化，请重新检查并确认')
             folder = self._reviewed_destination(task, preview_id)
@@ -942,7 +968,8 @@ class Pipeline(LegacyPipeline):
                 try:
                     require(not folder.exists(), '本次 ZIP 输出目录已存在')
                     packages = stage.build()
-                    require(self._reviewed_images(task) == images and self._inventory(images, set(task['allowed_asins'])) == current,
+                    require(self._reviewed_images(task) == images
+                            and self._inventory(images, set(task['allowed_asins'])) == current,
                             '打包期间成品图片变化，请重新检查')
                     require(self._reviewed_destination(task, preview_id) == folder, '本次 ZIP 输出目录已变化')
                     def approve_publication():
@@ -977,7 +1004,7 @@ class Pipeline(LegacyPipeline):
                 leases.enter_context(self.sessions.lock_root(root))
             record = self.task_path(job_id) / 'organize-record.json'
             if record.is_file():
-                for root in load_json(record)['allowed_roots']:
+                for root in read_organize_record(record.parent, task)['allowed_roots']:
                     leases.enter_context(self.sessions.lock_root(root))
             leases.enter_context(hold_draft_root(state))
             return self._undo_with_lock(job_id)
@@ -991,7 +1018,7 @@ class Pipeline(LegacyPipeline):
         state = self.sessions.load(task["session_id"])
         require(state["session_id"] not in self.sessions.busy and path_key(state["root"]) not in self.running_roots, "目录正在执行")
         job = self.task_path(job_id)
-        record = load_json(job / "organize-record.json")
+        record = read_organize_record(job, task)
         if task.get('naming_undo_status') == 'needs-recovery':
             return apply_naming_undo(self, task, state, record, load_json(job / 'name-undo-v31.json'), durable_json, resume=True)
         if record["status"] in {"moving", "needs-recovery"}:
@@ -1007,7 +1034,7 @@ class Pipeline(LegacyPipeline):
 
     def _recover_scoped(self, task, state, record):
         job = self.task_path(task['task_id'])
-        plan = load_json(job/'plan-v3.json')
+        plan = read_organize_plan(job, task)
         draft_before = plan.get('draft_before')
         with self._claim_undo_work(task, state) as journal:
             changes = {}

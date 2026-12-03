@@ -79,7 +79,7 @@ async function loadFolder(fileList){
   }
   const list=[...state.files.values()];for(let i=0;i<list.length;i+=3){$("busy-text").textContent=`正在检查图片 ${Math.min(i+3,list.length)} / ${list.length}`;await Promise.all(list.slice(i,i+3).map(decode))}
   state.active=state.groups[0]?.id??"unassigned";state.dirty=state.files.size>0;render();notice(`已读取 ${state.files.size} 张图片、${state.groups.length} 个颜色。${ignored?`已忽略 ${ignored} 个非图片文件。`:""}`);
- }catch(e){notice(e.message,true);render()}finally{busy(false);$("folder-input").value=""}
+ }catch(e){notice(e.message,true);render()}finally{busy(false)}
 }
 function tile(f,g,preview=false){
  const i=g?g.order.indexOf(f.path):-1,excluded=g?.excluded.includes(f.path),badge=i>=0?String(i+1):excluded?"排除":"·";
@@ -189,13 +189,13 @@ async function importManifest(file){if(!file||state.busy)return;if(!state.files.
  state.groups=groups.filter(g=>members(g).length);
  for(const g of state.groups)g.excluded=g.excluded.filter(p=>visible.has(p));
  state.active=state.groups[0]?.id??"unassigned";state.view="number";state.dirty=!!repaired.size;render();notice("排序单已恢复。原文件校验通过。"+(repaired.size?`旧草稿中 ${repaired.size} 张图片的颜色名称无效，已放入待分组；请重新指定颜色并保存。`:""));
- }catch(e){notice(`导入失败：${e.message}`,true)}finally{busy(false);$("import-input").value=""}}
-$("folder-input").addEventListener("change",e=>loadFolder(e.target.files));
+ }catch(e){notice(`导入失败：${e.message}`,true)}finally{busy(false)}}
+$("folder-input").addEventListener("change",e=>{const files=[...e.target.files];e.target.value="";return loadFolder(files);});
 $("groups").addEventListener("click",e=>{const b=e.target.closest("[data-group]");if(b){state.active=b.dataset.group;render()}});
 $("main").addEventListener("click",e=>{const b=e.target.closest("[data-action],[data-command]");if(!b||state.busy)return;if(b.dataset.command){command(b.dataset.command);return}const p=b.dataset.path;({toggle,exclude,zoom,assign:openAssign}[b.dataset.action])(p)});
 $("draft-button").onclick=()=>exportManifest("draft");$("export-button").onclick=()=>exportManifest("confirmed");
 $("import-button").onclick=()=>state.files.size||state.legacyFiles.size?$("import-input").click():notice("请先选择原图片文件夹，再导入排序单。",true);
-$("import-input").onchange=e=>importManifest(e.target.files[0]);$("help-button").onclick=()=>$("help-dialog").showModal();
+$("import-input").onchange=e=>{const file=e.target.files[0];e.target.value="";return importManifest(file);};$("help-button").onclick=()=>$("help-dialog").showModal();
 $("apply-template").onclick=applyTemplate;$("assign-save").onclick=assign;
 document.querySelectorAll("[data-close]").forEach(b=>b.onclick=()=>b.closest("dialog").close());
 document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="z"&&!document.querySelector("dialog[open]")&&!(e.target instanceof HTMLInputElement)){e.preventDefault();undo()}});

@@ -1,5 +1,6 @@
 """An accepted worker must release its locks even when its first journal read fails."""
 
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import sys
@@ -24,6 +25,7 @@ class WorkerStartupTests(unittest.TestCase):
         directory = TemporaryDirectory(prefix='image-orderer-worker-')
         self.addCleanup(directory.cleanup)
         base = Path(directory.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(base / 'coordination')))
         self.photos = base / 'ME42 photos'
         self.photos.mkdir()
         output = base / 'output'
@@ -110,6 +112,53 @@ class WorkerStartupTests(unittest.TestCase):
         self.assertEqual(result['status'], 'images-ready', result)
         self.assertEqual(len(list(Path(result['images_dir']).iterdir())), 1)
         self.assertTrue(self.source.is_file())
+
+    def test_failed_organize_receipt_and_committed_output_failure_are_distinct(self):
+        import pipeline_v3
+        import pipeline_v31
+        import pipeline_v32
+
+        for pipeline, output_module in ((pipeline_v31.Pipeline, pipeline_v31), (Pipeline, pipeline_v32)):
+            with self.subTest(pipeline=pipeline.version):
+                self.pipeline = pipeline(self.sessions)
+                plan = self.pipeline.prepare(self.session, 'package')
+                task, worker = self.accept(self.pipeline.start, plan)
+                directory = self.pipeline.task_path(task['task_id'])
+                receipt = directory / 'organize-record.json'
+                draft = self.sessions.file(self.session).read_bytes()
+
+                def fail_prepared(path, value):
+                    if path == receipt:
+                        raise PermissionError('synthetic first organize receipt failure')
+                    return durable_json(path, value)
+
+                with patch.object(pipeline_v3, 'durable_json', fail_prepared):
+                    worker.run()
+                self.assert_released()
+                failed = self.pipeline.task(task['task_id'])
+                self.assertEqual((failed['status'], failed['error']),
+                                 ('organize-failed', 'synthetic first organize receipt failure'))
+                self.assertEqual(load_json(directory / 'task.json'), failed)
+                self.assertFalse(receipt.exists())
+                self.assertEqual(self.sessions.file(self.session).read_bytes(), draft)
+
+                def fail_packaging(path, value):
+                    if path.name == 'task.json' and value.get('status') == 'running' and value.get('stage') == 'packaging':
+                        raise PermissionError('synthetic first output receipt failure')
+                    return durable_json(path, value)
+
+                plan = self.pipeline.prepare(self.session, 'package')
+                with patch.object(output_module, 'durable_json', fail_packaging):
+                    failed = self.pipeline.start(plan['preview_id'], background=False)
+                self.assertEqual((failed['task_id'], failed['status'], failed['error']),
+                                 (plan['job_id'], 'package-failed', 'synthetic first output receipt failure'))
+                recorded = self.pipeline.task_path(plan['job_id']) / 'organize-record.json'
+                self.assertEqual(load_json(recorded)['status'], 'applied')
+                receipt_bytes = recorded.read_bytes()
+                retried = self.pipeline.retry_package(plan['job_id'], background=False)
+                self.assertEqual(retried['status'], 'packaged', retried)
+                self.assertEqual(recorded.read_bytes(), receipt_bytes)
+                self.assertTrue(self.source.is_file())
 
     def test_ordinary_read_error_leaves_no_queued_job_or_file_changes(self):
         plan = self.pipeline.prepare(self.session, 'organize')

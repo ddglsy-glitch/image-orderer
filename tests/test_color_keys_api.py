@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -26,6 +27,7 @@ class ColorKeysApiTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="image-orderer-color-keys-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(root / 'coordination')))
         self.folder = root / "ME1 synthetic"
         self.folder.mkdir()
         Image.new("RGB", (2, 3), "red").save(self.folder / "STRASSE-1.png")

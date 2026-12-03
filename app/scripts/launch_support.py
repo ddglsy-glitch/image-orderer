@@ -14,6 +14,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from image_zip import InputError, require
+from picture_move import open_stable_reader, remove_file_verified
+from path_identity import local_input_path
 from project_paths import PROJECT_ROOT
 
 
@@ -126,7 +128,22 @@ def read_registration_text(path):
             time.sleep(.025 * (attempt + 1))
 
 
-def exited_registration(path, text, info):
+def remove_registration(path, receipt):
+    for attempt in range(5):
+        try:
+            remove_file_verified(path, receipt)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if os.name != 'nt' or attempt == 4:
+                raise
+            time.sleep(.025 * (attempt + 1))
+        except InputError as exc:
+            raise InputError('图序后台登记已变化，现有文件已保留：' + str(path)) from exc
+
+
+def exited_registration(path, text, info, original=None):
     if registered_process_exited(info) is not True:
         return False
     try:
@@ -136,12 +153,24 @@ def exited_registration(path, text, info):
     except (OSError, UnicodeError) as exc:
         raise InputError("无法复核图序后台登记。请稍后再重新启动。") from exc
     require(current == text, "图序后台登记已变化。请重新启动以核对当前后台。")
+    if original is not None:
+        try:
+            with open_stable_reader(path) as stream:
+                stat = os.fstat(stream.fileno())
+                raw = stream.read()
+                require(os.path.samestat(original, stat) and
+                        raw.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n') == text,
+                        "图序后台登记已变化。请重新启动以核对当前后台。")
+        except FileNotFoundError:
+            return True
+        remove_registration(path, {'file_id': [stat.st_dev, stat.st_ino], 'size': len(raw),
+                                   'sha256': hashlib.sha256(raw).hexdigest()})
     return True
 
 
 def desktop_window_directory(runtime_directory, token):
     key = hashlib.sha256(token.encode("ascii")).hexdigest()
-    return Path(runtime_directory).resolve() / "desktop-windows" / key
+    return local_input_path(runtime_directory) / "desktop-windows" / key
 
 
 @contextmanager
@@ -209,11 +238,12 @@ def wait_for_backend_exit(runtime, info, *, stopping):
         time.sleep(.05)
 
 
-def read_runtime(path, workspace):
+def read_runtime(path, workspace, *, retire_exited=False):
     path = Path(path)
     restore = ("请先在原窗口完成批次并退出。"
                f"若已确认原后台退出，可将登记文件「{path}」移到其他位置，再重试。")
     try:
+        original = path.lstat() if retire_exited else None
         text = read_registration_text(path)
     except FileNotFoundError:
         return None
@@ -236,17 +266,17 @@ def read_runtime(path, workspace):
             "图序后台登记文件内容无效。" + restore)
     require(value["workspace"] == str(Path(workspace).resolve()),
             "图序后台登记属于另一工作区。请使用当前工作区对应的运行目录，或在原窗口完成批次并退出。")
-    if exited_registration(path, text, value):
+    if exited_registration(path, text, value, original):
         return None
     try:
         status, health = service_request(value, "GET", "/api/health")
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        if exited_registration(path, text, value):
+        if exited_registration(path, text, value, original):
             return None
         raise InputError("无法核对已登记的图序后台。请等待原后台回应，或在原窗口结束批次后退出。") from exc
     if not (status == 200 and isinstance(health, dict) and health.get("status") == "ok"
             and health.get("workspace") == value["workspace"] and health.get("version") == value["version"]):
-        if exited_registration(path, text, value):
+        if exited_registration(path, text, value, original):
             return None
         raise InputError("无法核对已登记的图序后台身份。请在原窗口结束批次后退出。")
     return value, health
@@ -278,7 +308,7 @@ def stop_verified_service(runtime, info):
 @contextmanager
 def startup_lock(workspace):
     """Serialize simultaneous double-clicks without retaining a stale lock."""
-    workspace = Path(workspace)
+    workspace = local_input_path(workspace)
     workspace.mkdir(parents=True, exist_ok=True)
     with (workspace / ".launcher.lock").open("a+b") as stream:
         if stream.seek(0, 2) == 0:
@@ -309,11 +339,11 @@ def startup_lock(workspace):
 
 
 def ensure_service(workspace, runtime_directory, version, *, replace_outdated=None):
-    workspace, runtime_directory = Path(workspace).resolve(), Path(runtime_directory).resolve()
+    workspace, runtime_directory = local_input_path(workspace), local_input_path(runtime_directory)
     runtime_directory.mkdir(parents=True, exist_ok=True)
     runtime = runtime_directory / "server.json"
     fingerprint = source_fingerprint()
-    active = read_runtime(runtime, workspace)
+    active = read_runtime(runtime, workspace, retire_exited=True)
     if active:
         info, health = active
         if health["version"] == version and health.get("source_fingerprint") == fingerprint:

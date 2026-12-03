@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hmac
 import os
 import secrets
 import threading
@@ -13,10 +12,8 @@ import local_app_v3 as legacy
 import local_app_v32 as previous
 from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
-from launch_support import runtime_process_fields
 from pipeline_v33 import Pipeline
 from preparation_v33 import Preparation
-from rename_files import durable_json
 from session_v33 import Sessions, VERSION
 
 ASSETS = Path(__file__).resolve().parent.parent / 'assets'
@@ -73,10 +70,6 @@ class Handler(previous.Handler):
             return super().do_GET()
         try:
             if url.path == '/':
-                require(self.headers.get('Host') == self.server.origin.removeprefix('http://'), '请求主机不合法')
-                key = parse_qs(url.query).get('key', [''])[0]
-                if not hmac.compare_digest(key, self.server.token):
-                    self.authenticate()
                 template = (ASSETS / 'image-orderer-v33.html').read_text(encoding='utf-8')
                 self.send_page(template, VERSION)
                 return
@@ -138,20 +131,7 @@ class Handler(previous.Handler):
 
 
 def serve(workspace, *, port=0, runtime=None, server_type=LocalServer):
-    server = server_type(workspace, port=port)
-    if runtime:
-        runtime = Path(runtime)
-        runtime.parent.mkdir(parents=True, exist_ok=True)
-        durable_json(runtime, {'port': server.server_port, 'token': server.token, **runtime_process_fields(),
-                              'workspace': str(server.sessions.workspace), 'version': server.version})
-    try:
-        if not runtime:
-            legacy.announce_server(server)
-        server.serve_forever(poll_interval=.2)
-    finally:
-        server.server_close()
-        if runtime and runtime.exists() and load_json(runtime).get('pid') == os.getpid():
-            runtime.unlink()
+    return legacy.serve(workspace, port=port, runtime=runtime, server_type=server_type)
 
 
 if __name__ == '__main__':

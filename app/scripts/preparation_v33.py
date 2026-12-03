@@ -13,8 +13,8 @@ from pathlib import Path
 
 import image_zip
 import task_journal
-from image_zip import InputError, load_json, require, sha256
-from path_identity import in_namespace_of, inside_any, location_key
+from image_zip import InputError, confirmed_preview, load_json, require, sha256
+from path_identity import in_namespace_of, inside_any, local_input_path, location_key
 from picture_move import hold_directory, remove_empty_directory_verified, remove_file_verified
 from pipeline_v3 import legacy_worker_active, transition
 from pipeline_v32 import copy_verified
@@ -26,10 +26,25 @@ from source_scan import recursive_files
 
 
 def require_merge_scope(roots, output):
+    output = local_input_path(output)
     require(len({location_key(root) for root in roots}) == len(roots), '源目录重复')
     for index, root in enumerate(roots):
         require(not inside_any(root, roots[:index] + roots[index + 1:]), '源目录互相包含，请移除重复范围')
     require(not inside_any(output, roots), '请选择源目录之外的已有保存位置')
+
+
+def hold_suffix_root(plan, *, recovering=False):
+    require(plan['sources'] == [plan['destination']], '后缀改名源目录与确认清单不一致')
+    root = Path(plan['destination'])
+    require(root.is_absolute() and local_input_path(root, strict=True) == root, '后缀改名源目录已变化，请核对原目录')
+    if recovering and 'suffix_root_id' not in plan:
+        # Old applied/interrupted batches can restore their individually identified originals.
+        file_id = identity(root)
+    else:
+        file_id = plan.get('suffix_root_id')
+        require(isinstance(file_id, list) and len(file_id) == 2 and all(type(n) is int for n in file_id),
+                '后缀改名预览缺少源目录身份，请重新预览')
+    return hold_directory(root, file_id, '后缀改名源目录已变化，请核对原目录并重新预览')
 
 
 def remove_owned_tree(path, parent, expected_name):
@@ -54,6 +69,26 @@ def verify_merge_directory(directory, directory_id, files):
     return contents
 
 
+def suffix_draft_warnings(rows, states):
+    sources = photo_inventory(rows, 'source')
+    warnings = []
+    for state in sorted(states, key=lambda state: state['session_id']):
+        for row in state['files']:
+            source = sources.get(path_key(row['source_path']))
+            if source is not None and source != (row['file_id'], row['size'], row['sha256']):
+                warnings.append(f"草稿 {state['session_id']} 的同名图片身份或内容已变化：{row['source_path']}。"
+                                "本批只给当前图片加后缀，这条草稿记录保留原路径。")
+    return warnings
+
+
+def matching_suffix_moves(files, moves, path_fields):
+    for row in files:
+        move = moves.get(tuple(row['file_id']))
+        if (move and row['size'] == move['size'] and row['sha256'] == move['sha256']
+                and any(path_key(row['source_path']) == path_key(move[field]) for field in path_fields)):
+            yield row, move
+
+
 class Preparation:
     def __init__(self, sessions, pipeline):
         self.sessions, self.pipeline = sessions, pipeline
@@ -73,7 +108,7 @@ class Preparation:
         if recovered is not None:
             return recovered
         require(path.is_file(), '找不到文件夹准备批次')
-        task = load_json(path)
+        task = task_journal.read_task(path)
         record = path.parent / 'rename-record.json'
         if task['mode'] == 'suffix' and task['status'] in {'renamed', 'prepare-failed'} and record.is_file():
             return self._reconcile_suffix(path, task, record)
@@ -102,8 +137,9 @@ class Preparation:
             return task
         # Undo already holds the source locks across moving the originals
         # and persisting the affected drafts, including in earlier versions.
+        plan = load_json(path.with_name('plan.json'))
         with ExitStack() as leases:
-            for root in sorted(task_journal.rename_record_roots(saved), key=path_key):
+            for root in sorted(plan['sources'], key=path_key):
                 if not leases.enter_context(self.sessions.lock_root(root, required=False)):
                     latest = load_json(path)
                     return dict(latest, status='running') if latest == task else latest
@@ -111,10 +147,11 @@ class Preparation:
             if latest != task:
                 return latest
             saved = load_json(record)
+            self._validate_suffix_record(path, task, plan, saved)
             if saved['status'] == 'undone':
                 recovered = self._undone_task(task, saved)
             elif saved['status'] == 'applied' and 'applied' in relevant:
-                recovered = self._recover_applied_suffix(path, task, saved)
+                recovered = self._renamed_suffix_task(task, plan, record, saved)
             elif saved['status'] in relevant and task.get('recovery_status') != 'needs-recovery':
                 recovered = dict(task, status='prepare-failed', recovery_status='needs-recovery',
                                  error='上次后缀改名或撤销中断，请恢复本批改名')
@@ -125,7 +162,11 @@ class Preparation:
     def _recover_execution(self, path, task, record):
         if task['mode'] == 'merge':
             return self._recover_merge(path, task)
-        status = load_json(record)['status'] if record.exists() else None
+        status = None
+        if record.exists():
+            saved = load_json(record)
+            self._validate_suffix_record(path, task, load_json(path.with_name('plan.json')), saved)
+            status = saved['status']
         if status in {'applied', 'undone'}:
             return self._reconcile_suffix(path, task, record)
         failed = dict(task, status='prepare-failed', error='上次执行中断，请按本批记录恢复或重新预览')
@@ -133,15 +174,12 @@ class Preparation:
             failed['recovery_status'] = 'needs-recovery'
         return task_journal.compare_and_write(path, task, failed, durable_json)[1]
 
-    def _recover_applied_suffix(self, path, task, record):
-        plan = load_json(path.with_name('plan.json'))
-        self._validate_suffix_record(path, task, plan, record)
-        return self._renamed_suffix_task(task, plan, path.with_name('rename-record.json'))
-
     @staticmethod
     def _validate_suffix_record(path, task, plan, record):
         require(plan['mode'] == task['mode'] == 'suffix' and plan['task_id'] == task['task_id'] == path.parent.name
                 and plan['destination'] == task['destination'] and plan['sources'] == record['allowed_roots'] == [task['destination']]
+                and record.get('task_id', task['task_id']) == task['task_id']
+                and plan.get('suffix_root_id') == record.get('suffix_root_id')
                 and record['format'] == 'glassbox-suffix-record' and record['format_version'] == 3,
                 '后缀改名记录与确认清单不一致')
         fields = ('id', 'sha256', 'size', 'file_id')
@@ -179,7 +217,7 @@ class Preparation:
         require(isinstance(preview_id, str) and re.fullmatch(r'[0-9a-f]{32}', preview_id), '无效准备预览')
         path = self.plans / (preview_id + '.json')
         require(path.is_file(), '准备预览不存在，请重新预览')
-        return load_json(path)
+        return confirmed_preview(load_json(path), preview_id)
 
     @staticmethod
     def _read_draft(file):
@@ -429,6 +467,9 @@ class Preparation:
                 output = None
             for source in sorted(roots, key=path_key):
                 leases.enter_context(self.sessions.lock_root(source))
+            if mode == 'suffix':
+                source_id = identity(roots[0])
+                leases.enter_context(hold_directory(roots[0], source_id, '后缀改名源目录已变化，请重新预览'))
             self.sessions.require_recovered_sources(roots)
             unavailable = set() if mode == 'merge' else None
             catalog, catalog_error = self.sessions.preparation_catalog()
@@ -470,6 +511,11 @@ class Preparation:
                     'session_revisions': {sid: s['revision'] for sid, s in states.items()}, 'created_at': now()}
             if catalog_error:
                 plan['catalog_warning'] = '商品报告暂时无法读取，仅使用已核实的颜色和常用颜色名称。'
+            if mode == 'suffix':
+                plan['suffix_root_id'] = source_id
+                warnings = suffix_draft_warnings(rows, states.values())
+                if warnings:
+                    plan['suffix_draft_warnings'] = warnings
             if mode == 'merge':
                 plan['merge_output_root_id'] = output_id
                 candidates, unresolved, exact_version, warning = self._merge_product_preview(scans, session_id, catalog, unavailable, catalog_error)
@@ -511,6 +557,8 @@ class Preparation:
                                   required=plan['session_revisions'], skip_unavailable=True)
             affected = {state['session_id'] for state in states}
             require(affected == set(plan['session_revisions']), '相关排图任务已变化，请重新预览')
+            require(suffix_draft_warnings(plan['rows'], states) == plan.get('suffix_draft_warnings', []),
+                    '同名图片与草稿记录的身份不一致，请重新预览并核对受影响的草稿')
         if plan['mode'] == 'merge':
             scans, unavailable = [], set()
             for root in roots:
@@ -536,7 +584,10 @@ class Preparation:
                 return self.task(plan['task_id'])
             require(not self.sessions.busy, '请等待当前任务完成')
             require(plan['mode'] != 'merge' or 'merge_unresolved_sources' in plan, '旧合并预览需重新核对款号，请重新预览')
-            self._verify(plan)
+            with ExitStack() as admission:
+                if plan['mode'] == 'suffix':
+                    admission.enter_context(hold_suffix_root(plan))
+                self._verify(plan)
             require(not any(Path(a).resolve().is_relative_to(Path(b).resolve()) or Path(b).resolve().is_relative_to(Path(a).resolve())
                             for a in plan['sources'] for b in self.pipeline.running_roots), '相关目录已有任务执行中')
             job.mkdir(exist_ok=True)
@@ -545,7 +596,7 @@ class Preparation:
                     'preparation_worker_claim': 1, 'progress': 0, 'total': len(plan['rows']), 'created_at': now()}
             with ExitStack() as pending_worker, task_journal.transaction(journal):
                 if journal.is_file():
-                    return load_json(journal)
+                    return task_journal.read_task(journal)
                 require(pending_worker.enter_context(task_journal.worker_claim(journal, 'preparation')),
                         '本批准备任务正在执行')
                 durable_json(job / 'plan.json', plan)
@@ -602,7 +653,9 @@ class Preparation:
             for root in plan['sources']:
                 self.pipeline.running_roots.discard(path_key(root))
 
-    def _lock_sources(self, plan, leases):
+    def _lock_sources(self, plan, leases, *, recovering=False):
+        if plan['mode'] == 'suffix':
+            leases.enter_context(hold_suffix_root(plan, recovering=recovering))
         roots = set(plan['sources'])
         for session_id in plan['session_revisions']:
             roots.add(read_draft_record(self.sessions.file(session_id))['root'])
@@ -686,26 +739,17 @@ class Preparation:
 
     def _sync_paths(self, rows, destination, session_ids):
         lookup = {tuple(r['file_id']): r for r in rows}
+        path_fields = ('source',) if destination == 'destination' else ('source', 'destination')
         affected = []
-
-        def matching_move(row):
-            move = lookup.get(tuple(row['file_id']))
-            if move and row['sha256'] == move['sha256'] and path_key(row['source_path']) in {
-                    path_key(move['source']), path_key(move['destination'])}:
-                return move
-            return None
-
         for session_id in session_ids:
             state = self.sessions.load(session_id)
             matched = changed = False
-            for row in state['files']:
-                move = matching_move(row)
-                if move:
-                    matched = True
-                    target = str(in_namespace_of(move[destination], row['source_path']))
-                    if row['source_path'] != target:
-                        row['source_path'] = target
-                        changed = True
+            for row, move in matching_suffix_moves(state['files'], lookup, path_fields):
+                matched = True
+                target = str(in_namespace_of(move[destination], row['source_path']))
+                if row['source_path'] != target:
+                    row['source_path'] = target
+                    changed = True
             if changed:
                 state['revision'] += 1
                 self.sessions.persist(state)
@@ -714,9 +758,17 @@ class Preparation:
         return affected
 
     @staticmethod
-    def _renamed_suffix_task(task, plan, record_file):
-        renamed = dict(task, status='renamed', progress=len(plan['rows']), affected_session_ids=list(plan['session_revisions']),
+    def _renamed_suffix_task(task, plan, record_file, record):
+        affected = record.get('affected_session_ids')
+        if affected is None:
+            # Older applied receipts saved the drafts just before synchronization.
+            moves = {tuple(row['file_id']): row for row in plan['rows']}
+            affected = [sid for sid, state in record['states_before'].items()
+                        if any(matching_suffix_moves(state['files'], moves, ('source', 'destination')))]
+        renamed = dict(task, status='renamed', progress=len(plan['rows']), affected_session_ids=affected,
                        rename_record=str(record_file), image_count=len(plan['rows']))
+        if plan.get('suffix_draft_warnings'):
+            renamed['suffix_draft_warnings'] = plan['suffix_draft_warnings']
         renamed.pop('recovery_status', None)
         renamed.pop('error', None)
         return renamed
@@ -724,21 +776,21 @@ class Preparation:
     def _suffix(self, plan, task):
         job = self.task_dir(plan['task_id'])
         states_before = {sid: self.sessions.load(sid) for sid in plan['session_revisions']}
-        record = {'format': 'glassbox-suffix-record', 'format_version': 3, 'status': 'prepared',
+        record = {'format': 'glassbox-suffix-record', 'format_version': 3, 'status': 'prepared', 'task_id': plan['task_id'],
                   'allowed_roots': plan['sources'], 'entries': [dict(id=r['id'], old=r['source'], new=r['destination'],
                   temporary=None, **{k: r[k] for k in ('size', 'sha256', 'file_id')}) for r in plan['rows']],
-                  'states_before': states_before}
+                  'states_before': states_before, 'suffix_root_id': plan['suffix_root_id']}
         record_file = job / 'rename-record.json'
         durable_json(record_file, record)
         transitioned = False
         try:
             transition(record, record_file, 'new')
             transitioned = True
-            self._sync_paths(plan['rows'], 'destination', states_before)
+            affected = self._sync_paths(plan['rows'], 'destination', states_before)
             self.sessions.remember_colors(plan['rows'], plan['task_id'])
-            record['status'] = 'applied'
+            record.update(status='applied', affected_session_ids=affected)
             durable_json(record_file, record)
-            durable_json(job / 'task.json', self._renamed_suffix_task(task, plan, record_file))
+            durable_json(job / 'task.json', self._renamed_suffix_task(task, plan, record_file, record))
         except Exception as exc:
             if not transitioned and record['status'] == 'prepared':
                 # The original files and drafts have not been touched.
@@ -768,20 +820,26 @@ class Preparation:
             job = self.task_dir(job_id)
             task = self.task(job_id)
             require(task['mode'] == 'suffix', '合并只创建副本，无需撤销原件')
-            if task['status'] == 'undone':
-                return task
             require(task['status'] not in {'queued', 'running'}, '本批仍在执行')
             plan = load_json(job / 'plan.json')
-            self._lock_sources(plan, leases)
+            record_file = job / 'rename-record.json'
+            # Replaying a completed undo does not require the original drafts.
+            if task['status'] == 'undone':
+                record = load_json(record_file)
+                self._validate_suffix_record(record_file, task, plan, record)
+                require(record['status'] == 'undone', '后缀撤销状态与本批记录不一致')
+                return task
+            self._lock_sources(plan, leases, recovering=True)
             states = self._states((row[key] for row in plan['rows'] for key in ('source', 'destination')),
                                   required=plan['session_revisions'], skip_unavailable=True)
             for state in states:
                 leases.enter_context(self.sessions.lock_root(state['root']))
             task = self.task(job_id)
-            if task['status'] == 'undone':
-                return task
-            record_file = job / 'rename-record.json'
             record = load_json(record_file)
+            self._validate_suffix_record(record_file, task, plan, record)
+            if task['status'] == 'undone':
+                require(record['status'] == 'undone', '后缀撤销状态与本批记录不一致')
+                return task
             require(record['status'] in {'applied', 'moving', 'needs-recovery'}, '本批未改名或已经撤销')
             if record['status'] == 'applied':
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
@@ -791,7 +849,6 @@ class Preparation:
                             and record['entries'] and all('temporary' in row and row['temporary'] is None
                                                          for row in record['entries']))
             if never_staged:
-                self._validate_suffix_record(record_file, task, plan, record)
                 affected_session_ids = []
             else:
                 transition(record, record_file, 'old')

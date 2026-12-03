@@ -26,6 +26,7 @@ class RecoveryWithNewPhotosTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-recovery-')
         self.addCleanup(temporary.cleanup)
         home = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(home / 'coordination')))
         self.root = home / 'Synthetic images'
         self.root.mkdir()
         self.red = self.image('Red (1).png', 15)

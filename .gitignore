@@ -1,5 +1,26 @@
 /.venv/
 /.local/
+# Generated records in a custom --workspace inside the checkout.
+catalog-current.json
+preferences-v31.json
+color-hints-v33.json
+catalogs/
+desktop-resume/
+drop-imports-v34/
+drop-previews-v34/
+prep-previews-v33/
+prep-tasks-v33/
+previews-v3/
+report-previews-v31/
+sessions-selected-v34/
+sessions-v3/
+**/tasks/v3-*/
+**/tasks/[0-9]*-[0-9]*-*/
+**/exports/legacy-page.html
+.task-journal.lock
+.launcher.lock
+.json-*.writing
+.page-*.writing
 __pycache__/
 *.py[cod]
 .pytest_cache/

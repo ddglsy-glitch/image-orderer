@@ -1,6 +1,50 @@
 """File-system identity and containment, including not-yet-created descendants."""
 import os
+import re
+import stat
 from pathlib import Path
+
+
+def _drive_type(anchor):
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(anchor))
+
+
+def _check_input_drive(path):
+    # Reject UNC and device paths lexically. Only pass local volume roots to Win32.
+    drive = _ordinary_spelling(path.drive + '\\')
+    if (not re.fullmatch(r'[a-z]:\\|\\\\\?\\Volume\{[a-f0-9-]{36}\}\\', drive, re.I)
+            or _drive_type(drive) not in (2, 3, 5, 6)):
+        from image_zip import InputError
+        raise InputError('请选择可读取的本地文件或目录：' + str(path))
+
+
+def local_input_path(value, *, strict=False):
+    path = Path(value)
+    if os.name == 'nt':
+        # A local directory or leaf link can name a share. Inspect each link
+        # itself before following it to collect metadata or enumerate its files.
+        def inspect(current, visiting):
+            current = current.absolute()
+            _check_input_drive(current)
+            for part in (*reversed(current.parents), current):
+                if part == part.parent:
+                    continue
+                try:
+                    tag = part.lstat().st_reparse_tag
+                except (FileNotFoundError, NotADirectoryError):
+                    break
+                if tag in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT):
+                    if part in visiting:
+                        from image_zip import InputError
+                        raise InputError('本地图片路径包含循环链接：' + str(part))
+                    inspect(part.parent / part.readlink(), visiting | {part})
+
+        inspect(path, set())
+    resolved = path.resolve(strict=strict)
+    if os.name == 'nt':
+        _check_input_drive(resolved)
+    return resolved
 
 
 def location_key(path):
@@ -45,13 +89,23 @@ def _ordinary_spelling(value):
     return value
 
 
+def windows_reserved_component(name):
+    """Match CPython 3.13's ntpath reserved-name rules, including on older engines (3.11+)."""
+    if name.endswith(('.', ' ')):
+        return name not in ('.', '..')
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        return True
+    stem = name.partition('.')[0].rstrip(' ').upper()
+    return re.fullmatch(r'CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]', stem) is not None
+
+
 def named_path(path):
     """Keep a stable entry name across ordinary and extended Win32 spellings, even after a rename."""
     path = Path(path)
     if os.name != 'nt' or not str(path).startswith('\\\\?\\'):
         return path
     regular = Path(_ordinary_spelling(str(path)))
-    if any(part == '..' or os.path.isreserved(part) for part in path.parts[1:]):
+    if any(part == '..' or windows_reserved_component(part) for part in path.parts[1:]):
         return path  # These entries can have different Win32 and extended-path meanings.
     return regular
 

@@ -191,6 +191,32 @@ function suffixHarness() {
   });
 }
 
+test('suffix preview and completion disclose same-name replacements and leave a stale draft alone', async () => {
+  const warning = '草稿 stale 的同名图片身份或内容已变化：C:/synthetic/Red.png。';
+  const plan = {preview_id: 'confirmed', mode: 'suffix', rows: [], sources: ['C:/synthetic'], skipped_non_images: 0,
+    destination: 'C:/synthetic', session_revisions: {stale: 1}, suffix_draft_warnings: [warning]};
+  const h = harness(async route => {
+    if (route === '/api/prep-preview') return plan;
+    if (route === '/api/prep-run') return {task_id: batchId, mode: 'suffix', status: 'renamed',
+      affected_session_ids: [], suffix_draft_warnings: [warning]};
+    if (route === '/api/prep-recent?details=1' || route === '/api/recent?details=1') return [];
+    assert.fail('Unexpected request ' + route);
+  });
+  const messages = [];
+  h.context.busy = () => {};
+  h.context.document.createElement = () => ({});
+  h.$('prep-result').append = item => messages.push(item.textContent);
+  h.context.setSession(draft('stale'));
+  h.dialog.showModal();
+  h.$('prep-mode').value = 'suffix';
+  await h.$('prep-preview').onclick();
+  assert.ok(h.$('prep-summary').textContent.includes(warning));
+  await h.$('prep-execute').onclick();
+  assert.ok(messages.includes(warning));
+  assert.equal(h.S.working, false);
+  assert.equal(h.S.session.revision, 1);
+});
+
 test('a suffix keeps the current layout read-only until its paths are synchronized', async () => {
   const h = suffixHarness();
   h.S.history.push({files: [{...h.S.files[0], position: 1}]});

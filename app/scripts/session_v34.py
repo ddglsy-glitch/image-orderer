@@ -12,7 +12,7 @@ from root_journal import require_no_registered_drops
 from path_identity import same_named_location
 from session_v3 import CatalogUnavailable, DraftUnavailable, path_key, read_draft_record, slot
 from session_v33 import Sessions as PreviousSessions
-from task_journal import PENDING_RENAME_STATES, planned_session
+from task_journal import PENDING_RENAME_STATES, planned_session, require_task_identity
 
 VERSION = '3.4.9'
 IMAGE_DRAFT_CACHE_SIZE = 4
@@ -294,10 +294,17 @@ class Sessions(PreviousSessions):
         known = None
         for path in (self.workspace / 'tasks').glob('v3-*/task.json'):
             try:
-                job = load_json(path)
-                require(isinstance(job, dict) and isinstance(job.get('session_id'), str), '任务日志缺少草稿标识')
-                if job['session_id'] == session_id and blocked(job):
-                    return True
+                job = self.batch_summary(path)
+                if job['session_id'] == session_id:
+                    # An old receipt may veto edits before a batch appears in the draft history.
+                    if (job.get('task_id', path.parent.name) != path.parent.name
+                            or not isinstance(job.get('status'), str) or blocked(job)):
+                        return True
+                    if 'task_id' not in job and planned_session(path.parent) not in (None, session_id):
+                        return True
+                else:
+                    # A misplaced receipt can also hide a batch linked by its plan or by the draft.
+                    require_task_identity(path, job)
             except (OSError, ValueError, KeyError, TypeError):
                 if known is None:
                     file = self.file(session_id)

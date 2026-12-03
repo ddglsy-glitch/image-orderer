@@ -27,9 +27,10 @@ from PIL import Image
 
 from image_validation import FORMAT_SUFFIXES
 from image_zip import InputError, load_json, require
-from launch_support import runtime_process_fields
+from launch_support import remove_registration, runtime_process_fields
 from pipeline_v3 import Pipeline
-from rename_files import durable_json
+from path_identity import local_input_path
+from rename_files import create_owned_json, durable_json
 from session_v3 import Sessions, VERSION, generated_component
 from task_journal import transaction
 
@@ -120,6 +121,10 @@ class LocalServer(ThreadingHTTPServer):
         self.origin = f"http://127.0.0.1:{self.server_port}"
 
     @property
+    def read_token(self):
+        return hmac.digest(self.token.encode(), b'imageorderer/read-cookie/v1', 'sha256').hex()
+
+    @property
     def start_url(self):
         return self.origin + "/?key=" + self.token
 
@@ -177,12 +182,13 @@ class Handler(BaseHTTPRequestHandler):
         return f'glassbox_{self.server.server_port}'
 
     def send_page(self, template, version, **options):
+        may_write = self.authenticate(bootstrap=True)
         nonce = secrets.token_hex(24)
         try:
             options.update(self.desktop_resume())
         except (OSError, ValueError, TypeError, KeyError):
             options.update(lastSession=None, resumeWarning='上次打开的草稿记录暂时无法读取，可从最近任务继续。')
-        boot = json.dumps(dict(token=self.server.token, version=version, **options)).replace("<", "\\u003c")
+        boot = json.dumps(dict(token=self.server.token if may_write else None, version=version, **options)).replace("<", "\\u003c")
         script = f'<script nonce="{nonce}">window.BOOT={boot};</script><script src="/assets/desktop-session.js"></script>'
         self.send_data(template.replace("<!--BOOT-->", script), content_type="text/html; charset=utf-8",
                        cookie=True, script_nonce=nonce)
@@ -237,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
                          "img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; object-src 'none'; "
                          "frame-ancestors 'none'; form-action 'none'")
         if cookie:
-            self.send_header("Set-Cookie", f"{self.auth_cookie_name}={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
+            self.send_header("Set-Cookie", f"{self.auth_cookie_name}={self.server.read_token}; HttpOnly; SameSite=Strict; Path=/")
         if filename:
             self.send_header("Content-Disposition", "attachment; filename=order.json; filename*=UTF-8''" + quote(filename))
         self.end_headers()
@@ -332,7 +338,7 @@ class Handler(BaseHTTPRequestHandler):
             require(stat.st_size == row["size"], error)
             copy_verified_snapshot(source, snapshot, row["size"], row["sha256"], error)
 
-    def authenticate(self, *, write=False):
+    def authenticate(self, *, write=False, bootstrap=False):
         require(self.headers.get("Host") == self.server.origin.removeprefix("http://"), "请求主机不合法")
         origin = self.headers.get("Origin")
         require(origin is None or origin == self.server.origin, "不接受其他网页发起的请求")
@@ -343,9 +349,13 @@ class Handler(BaseHTTPRequestHandler):
             pass
         cookie = cookies.get(self.auth_cookie_name)
         token = self.headers.get("X-Glassbox-Token", "")
-        has_header = hmac.compare_digest(token, self.server.token)
-        has_cookie = bool(cookie) and hmac.compare_digest(cookie.value, self.server.token)
-        require(has_header if write else has_header or has_cookie, "本机会话已失效，请通过启动器重新打开")
+        authorized = hmac.compare_digest(token.encode(), self.server.token.encode())
+        if bootstrap:
+            key = parse_qs(urlsplit(self.path).query).get("key", [""])[0]
+            authorized = authorized or hmac.compare_digest(key.encode(), self.server.token.encode())
+        read_only = bool(cookie) and hmac.compare_digest(cookie.value.encode(), self.server.read_token.encode())
+        require(authorized or (not write and read_only), "本机会话已失效，请通过启动器重新打开")
+        return authorized
 
     def body(self):
         self._body_started = True
@@ -399,10 +409,6 @@ class Handler(BaseHTTPRequestHandler):
         try:
             url = urlsplit(self.path)
             if url.path == "/":
-                require(self.headers.get("Host") == self.server.origin.removeprefix("http://"), "请求主机不合法")
-                key = parse_qs(url.query).get("key", [""])[0]
-                if not hmac.compare_digest(key, self.server.token):
-                    self.authenticate()
                 template = (ASSETS / "image-orderer-v3.html").read_text(encoding="utf-8")
                 self.send_page(template, VERSION)
                 return
@@ -551,23 +557,32 @@ def announce_server(server):
     print(f"图序本机入口 {server.origin}/?key={server.token}", flush=True)
 
 
-def serve(workspace, *, port=0, runtime=None):
-    server = LocalServer(workspace, port=port)
-    if runtime:
-        runtime = Path(runtime)
-        runtime.parent.mkdir(parents=True, exist_ok=True)
-        durable_json(runtime, {"port": server.server_port, "token": server.token, **runtime_process_fields(),
-                               "workspace": str(server.sessions.workspace), "version": VERSION})
+@contextmanager
+def service_registration(path, value):
+    path = Path(path).absolute()
+    local_input_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    require(not os.path.lexists(path), '图序后台登记位置已存在，请使用空闲路径：' + str(path))
     try:
-        if not runtime:
-            announce_server(server)
-        server.serve_forever(poll_interval=0.2)
+        receipt = create_owned_json(path, value)
+    except FileExistsError as exc:
+        raise InputError('图序后台登记位置已存在，请使用空闲路径：' + str(path)) from exc
+    try:
+        yield
     finally:
-        server.server_close()
-        if runtime and runtime.exists():
-            data = load_json(runtime)
-            if data.get("pid") == os.getpid():
-                runtime.unlink()
+        remove_registration(path, receipt)
+
+
+def serve(workspace, *, port=0, runtime=None, server_type=LocalServer):
+    with server_type(workspace, port=port) as server:
+        if runtime is None:
+            announce_server(server)
+            server.serve_forever(poll_interval=.2)
+        else:
+            registration = {'port': server.server_port, 'token': server.token, **runtime_process_fields(),
+                            'workspace': str(server.sessions.workspace), 'version': server.version}
+            with service_registration(runtime, registration):
+                server.serve_forever(poll_interval=.2)
 
 
 if __name__ == "__main__":

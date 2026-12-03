@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from itertools import chain
 from pathlib import Path
 
+import csv_export
+from path_identity import local_input_path
 from image_zip import (ASIN_HEADERS, CHILD_ASIN_HEADERS, InputError, ambiguous_color_variants, asin_color_conflicts,
                        asin_conflict_message, asin_column_values, color_key, color_spelling, cross_product_asin_conflicts,
                        header_key, load_json,
@@ -21,7 +23,8 @@ from picture_move import open_stable_reader
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
-CLEANER_SCHEMA = 12
+CLEANER_SCHEMA = 14
+ASCII_ASIN_SCHEMA = 13
 IMPLICIT_SKU_COLUMNS_SCHEMA = 11
 CHILD_ASIN_SCHEMA = 5
 IMPLICIT_ASIN_COLUMNS_SCHEMA = 9
@@ -30,6 +33,12 @@ INCREMENTAL_SCHEMA = 3
 NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
 NO_USABLE_INCREMENTAL_MAPPINGS = "增量报告没有可用的款号颜色映射，请核对问题行或冲突。原有效报告保留"
 SKU_HEADERS = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
+
+CATALOG_CSV_FIELDS = ("seller_sku", "asin", "spu", "color", "source_row", "usable")
+
+
+def report_digest(source):
+    return sha256(local_input_path(source))
 
 
 class ReportReadError(InputError):
@@ -77,7 +86,7 @@ def text_report_delimiter(stream):
 
 
 def _report_text_encoding(source):
-    with source.open('rb') as stream:
+    with local_input_path(source).open('rb') as stream:
         prefix = stream.read(4)
         if prefix.startswith((b'\xff\xfe', b'\xfe\xff')):
             return 'utf-16'
@@ -100,18 +109,18 @@ def numbered_report_rows(source):
     source = Path(source)
     suffix = source.suffix.lower()
     if suffix == ".xlsx":
-        with xlsx_workbook(source) as book:
+        with xlsx_workbook(local_input_path(source)) as book:
             require(book.worksheets, "报告没有可读取的工作表")
             yield from sheet_rows(book.worksheets[0])
         return
     encoding = _report_text_encoding(source)
     try:
-        with source.open(encoding=encoding, newline="") as stream:
+        with local_input_path(source).open(encoding=encoding, newline="") as stream:
             delimiter = {".csv": ",", ".tsv": "\t"}.get(suffix)
             if delimiter is None:
                 delimiter = text_report_delimiter(stream)
                 stream.seek(0)
-            reader = csv.reader(stream, delimiter=delimiter)
+            reader = csv.reader(stream, delimiter=delimiter, strict=True)
             number = 1
             for cells in reader:
                 yield number, cells
@@ -119,7 +128,7 @@ def numbered_report_rows(source):
     except UnicodeDecodeError as exc:
         raise ReportReadError('无法识别报告的文本编码。请另存为 CSV UTF-8 或 XLSX。') from exc
     except csv.Error as exc:
-        raise ReportReadError(f'无法读取报告「{source.name}」的文本字段。请检查超长字段或分隔符后重新导入。') from exc
+        raise ReportReadError(f'无法读取报告「{source.name}」第 {number} 行的文本字段。请检查引号、分隔符或超长字段后重新导入。') from exc
 
 
 def report_rows(source):
@@ -132,7 +141,7 @@ def open_report_rows(source, sheet=None):
     """Keep the reader open while consuming rows, including for a named XLSX sheet."""
     with ExitStack() as resources:
         if source.suffix.lower() == ".xlsx":
-            book = resources.enter_context(xlsx_workbook(source))
+            book = resources.enter_context(xlsx_workbook(local_input_path(source)))
             names = [worksheet.title for worksheet in book.worksheets]
             require(sheet is None or sheet in names, "工作表不存在")
             require(names, "报告没有可读取的工作表")
@@ -183,13 +192,18 @@ def clean_selected_rows(headers, rows, sku_column, asin_column):
             and all(0 <= i < len(headers) for i in (sku_column, asin_column)),
             "SKU 与子 ASIN 必须选择两个不同的有效列")
     require_child_asin_header(headers, asin_column)
-    selected = ((number, [row[i] if i < len(row) else "" for i in (sku_column, asin_column)]) for number, row in rows)
-    return clean_rows(["seller-sku", "asin1"], selected)
+    return _clean_column_rows(rows, [sku_column], [asin_column])
 
 
 def clean_report(source):
-    rows = numbered_report_rows(source)
-    return clean_full_rows(report_header(rows), rows)
+    with open_report_rows(Path(source)) as (rows, sheets):
+        records, issues = clean_full_rows(report_header(rows), rows)
+    if sheets:
+        # Full catalog imports read the first sheet. Keep its identity when a
+        # later increment reads the same rows with an explicit sheet selection.
+        for row in chain(records, issues):
+            row["source_sheet"] = sheets[0]
+    return records, issues
 
 
 def clean_full_rows(headers, rows):
@@ -206,10 +220,14 @@ def clean_rows(headers, rows):
     sku_columns = [i for i, key in enumerate(keys) if key in SKU_HEADERS]
     asin_columns = [i for i, key in enumerate(keys) if key in ASIN_HEADERS]
     require(sku_columns and asin_columns, "报告需要 seller-sku / SKU / MSKU 与 asin1 / ASIN 列")
+    return _clean_column_rows(rows, sku_columns, asin_columns)
+
+
+def _clean_column_rows(rows, sku_columns, asin_columns):
     records, issues = [], []
     sku_asins = defaultdict(set)
     for number, cells in rows:
-        if not any(cells):
+        if not any(cell and not cell.isspace() for cell in cells):
             continue
         skus = {cells[i].strip() for i in sku_columns if i < len(cells) and cells[i].strip()}
         asins = asin_column_values(cells, asin_columns)
@@ -403,12 +421,23 @@ def diff_catalog(old, new, *, new_conflicts=None):
     return changes
 
 
+def require_catalog_indexes(data):
+    try:
+        expected = build_index(data["records"])
+        colors = comparable_color_index(data["all_colors"])
+        require(data["products"] == expected["products"] and data["sku_lookup"] == expected["sku_lookup"]
+                and colors == expected["all_colors"], "款号、SKU 或颜色索引与报告明细不一致")
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise InputError(f"商品报告快照索引无法核验：{exc}。请从可信备份恢复报告快照") from exc
+
+
 def read_catalog_version(path, version):
     data = load_json(path)
     require(isinstance(data, dict) and data.get("version") == version, "商品数据与指定的版本记录不一致")
     require(all(isinstance(data.get(key), kind) for key, kind in (
         ("source", dict), ("products", dict), ("sku_lookup", dict), ("all_colors", list),
         ("records", list), ("issues", list))), "商品数据快照字段不完整")
+    require_catalog_indexes(data)
     return data
 
 
@@ -456,9 +485,9 @@ def current_catalog(workspace):
 
 def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_column=None, asin_column=None,
                    return_changes=False):
-    source, workspace = Path(source).resolve(), Path(workspace).resolve()
+    source, workspace = local_input_path(source), Path(workspace).resolve()
     require(source.is_file(), f"商品报告不存在：{source}")
-    source_hash = sha256(source)
+    source_hash = report_digest(source)
     selection = None
     if incremental:
         require(sheet is None or source.suffix.lower() == ".xlsx", "只有 XLSX 报告可以指定 --sheet")
@@ -473,7 +502,7 @@ def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_colu
     else:
         require(all(value is None for value in (sheet, sku_column, asin_column)), "请选择 report-preview 预览报告字段，或使用 catalog --incremental")
         records, issues = clean_report(source)
-    require(sha256(source) == source_hash, '报告读取期间发生变化，请重试')
+    require(report_digest(source) == source_hash, '报告读取期间发生变化，请重试')
     workspace.mkdir(parents=True, exist_ok=True)
     with transaction(workspace / 'catalog-current.json'):
         return activate_catalog(source, workspace, source_hash, records, issues, incremental=incremental,
@@ -545,7 +574,7 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
                 sheet = (previous_source.get("selection") or {}).get("sheet")
                 if sheet:
                     inherited.setdefault("source_sheet", sheet)
-                if inherited["source_cleaner_schema"] < IMPLICIT_SKU_COLUMNS_SCHEMA:
+                if inherited["source_cleaner_schema"] < ASCII_ASIN_SCHEMA:
                     inherited.setdefault("source_selection", previous_source.get("selection"))
                     inherited.setdefault("source_first_sheet", previous_source.get("mode") == "full")
                 if _claim_key(inherited, previous_source.get("sha256")) in previous_claims:
@@ -567,6 +596,10 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
     version_input = f"{source_hash}|cleaner:{CLEANER_SCHEMA}|{previous}{incremental}"
     if incremental:
         version_input += f"|incremental:{INCREMENTAL_SCHEMA}|" + json.dumps(selection, sort_keys=True)
+    # Re-importing a report with formula-like text creates a safe human-readable
+    # export without changing a historical snapshot or versions for ordinary data.
+    if any(csv_export.formula_like(row.get(field)) for row in records for field in CATALOG_CSV_FIELDS):
+        version_input += "|csv-text:2"
     identity = hashlib.sha256(version_input.encode()).hexdigest()[:16]
     directory = workspace / "catalogs" / identity
     directory.mkdir(parents=True, exist_ok=True)
@@ -586,9 +619,7 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
         durable_json(directory / "issues.json", issues)
         durable_json(directory / "mapping-conflicts.json", report_conflicts([*records, *conflict_claims], index['products']))
         with (directory / "sku-asin.csv").open("w", encoding="utf-8-sig", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=["seller_sku", "asin", "spu", "color", "source_row", "usable"], extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(records)
+            csv_export.write_rows(stream, CATALOG_CSV_FIELDS, records)
         durable_json(snapshot, data)
     with verified_snapshot(snapshot, data) as saved:
         durable_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(snapshot), "activated_at": now()})
@@ -637,11 +668,11 @@ def product_for_catalog_switch(previous, current, product):
 
 
 def _verify_legacy_asins(source, digest, selection, records, *, first_sheet=False, allow_partial=False, verify_sku=False):
-    require(source and digest and sha256(source) == digest, "找不到可核对的原商品报告或内容已变化")
+    require(source and digest and report_digest(source) == digest, "找不到可核对的原商品报告或内容已变化")
     with open_report_rows(Path(source), selection.get("sheet") if selection else None) as (rows, worksheets):
         require(first_sheet or selection is not None or len(worksheets) <= 1, "旧报告没有记录具体工作表")
         verified = _verify_legacy_rows(rows, digest, selection, records, first_sheet, allow_partial, verify_sku)
-    require(sha256(source) == digest, "旧报告的子 ASIN 行无法核对")
+    require(report_digest(source) == digest, "旧报告的子 ASIN 行无法核对")
     return verified
 
 
@@ -693,8 +724,8 @@ def _verify_legacy_rows(rows, digest, selection, records, first_sheet, allow_par
 
 def _legacy_xlsx_records_outside_dimensions(source, digest, selection, *, first_sheet):
     source_error = "找不到可核对的原商品报告或内容已变化"
-    require(source and digest and sha256(source) == digest, source_error)
-    with xlsx_workbook(source, reset_dimensions=False) as workbook:
+    require(source and digest and report_digest(source) == digest, source_error)
+    with xlsx_workbook(local_input_path(source), reset_dimensions=False) as workbook:
         sheets = workbook.worksheets
         sheet_name = selection.get("sheet") if selection else None
         require(sheets and (sheet_name is not None or first_sheet or len(sheets) == 1),
@@ -702,14 +733,14 @@ def _legacy_xlsx_records_outside_dimensions(source, digest, selection, *, first_
         sheet = workbook[sheet_name] if sheet_name else sheets[0]
         last_row, last_column = sheet.max_row, sheet.max_column
         if last_row is None or last_column is None:
-            require(sha256(source) == digest, source_error)
+            require(report_digest(source) == digest, source_error)
             return ()  # Earlier readers also had no declared bound in this case.
         sheet.reset_dimensions()
         rows = sheet_rows(sheet)
         report_header(rows)
         outside = {number for number, cells in rows if any(cells) and (number > last_row or any(cells[last_column:]))}
         if not outside:
-            require(sha256(source) == digest, source_error)
+            require(report_digest(source) == digest, source_error)
             return ()
         # Only a producer that understated its worksheet dimensions needs a second streaming pass.
         data = sheet_rows(sheet)
@@ -718,7 +749,7 @@ def _legacy_xlsx_records_outside_dimensions(source, digest, selection, *, first_
             records, _ = clean_selected_rows(headers, data, selection.get("sku_column"), selection.get("asin_column"))
         else:
             records, _ = clean_full_rows(headers, data)
-    require(sha256(source) == digest, source_error)
+    require(report_digest(source) == digest, source_error)
     return [row for row in records if row["source_row"] in outside
             and (row["usable"] or row.get("sku_conflict_asin_claim"))]
 
@@ -761,7 +792,10 @@ def require_output_catalog(catalog, product, *, colors=None):
         # reports can carry rows from an earlier import of the very same file.
         verify_sku = schema < IMPLICIT_SKU_COLUMNS_SCHEMA and (
             selection is None or not first_sheet and "source_selection" not in row)
-        verify_asin = schema < CHILD_ASIN_SCHEMA or (
+        # CPython uppercases some non-ASCII letters or ligatures to I, S, FF, FI,
+        # FL, FFI, FFL, SS or ST. Other stored ASINs need no extra source read.
+        possible_unicode_asin = schema < ASCII_ASIN_SCHEMA and any(part in row["asin"] for part in ("I", "S", "FF", "FL"))
+        verify_asin = possible_unicode_asin or schema < CHILD_ASIN_SCHEMA or (
             schema < IMPLICIT_ASIN_COLUMNS_SCHEMA and (selection is None or not first_sheet))
         if id(row) in selected_rows and (verify_sku or verify_asin):
             old_sources[(*source_key, verify_sku)].append(row)
@@ -866,7 +900,7 @@ def publish_page(template, output, catalog, *, workspace):
         require(resolved != Path(template).resolve(), "不能将生成的页面写回应用模板")
         reports = {row.get("source_path") for row in catalog.get("records", ())}
         reports.add(catalog["source"].get("path"))
-        require(all(resolved != Path(report).resolve() for report in reports if report),
+        require(all(resolved != local_input_path(report) for report in reports if report),
                 f"生成页面不能覆盖已有商品报告：{target}")
         with atomic_text_writer(resolved, prefix='.page-', publish=publish) as stream:
             stream.write(html)

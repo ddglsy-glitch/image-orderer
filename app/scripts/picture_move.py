@@ -8,6 +8,7 @@ from tempfile import mkdtemp
 from pathlib import Path
 
 from image_zip import require
+from path_identity import local_input_path
 
 
 if os.name == 'nt':
@@ -128,9 +129,15 @@ def _mutable_windows_file(source):
 
 
 def _move_windows(source, destination, entry):
-    with _mutable_windows_file(source) as (handle, stream):
+    parent = local_input_path(destination.parent, strict=True)
+    directory = parent.stat()
+    changed = '目标目录已变化，已停止移动'
+    with (hold_directory(parent, [directory.st_dev, directory.st_ino], changed),
+          _mutable_windows_file(source) as (handle, stream)):
         _require_verified(stream, source, entry)
-        encoded = _extended_path(destination).encode('utf-16-le')
+        require(local_input_path(destination.parent, strict=True) == parent, changed + '：' + str(destination.parent))
+        # Rename through the held physical directory, even for an admitted in-scope alias.
+        encoded = _extended_path(parent / destination.name).encode('utf-16-le')
         offset = FileRenameInfo.FileName.offset
         buffer = ctypes.create_string_buffer(max(ctypes.sizeof(FileRenameInfo), offset + len(encoded) + 2))
         FileRenameInfo.from_buffer(buffer).FileNameLength = len(encoded)

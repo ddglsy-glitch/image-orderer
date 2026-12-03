@@ -35,6 +35,88 @@ def legacy_hash(path):
 
 @unittest.skipUnless(os.name == 'nt', 'Win32 namespace alias')
 class WindowsPathIdentityTests(unittest.TestCase):
+    def test_source_root_lock_admits_local_paths_before_touching_the_registry(self):
+        import path_identity
+        for root, mapped in ((r'\\example.invalid\images', False), (r'\\?\UNC\example.invalid\images', False),
+                             (r'Q:\photos', True), (r'\\?\Q:\photos', True)):
+            with (self.subTest(root=root), patch.object(path_identity, '_drive_type', return_value=4) as drive,
+                  patch.object(root_journal, 'active_directory', side_effect=AssertionError('unexpected registry access')),
+                  patch.object(root_journal, '_lock_keys', side_effect=AssertionError('unexpected identity probe')),
+                  patch.object(Path, 'resolve', side_effect=AssertionError('unexpected resolve')),
+                  patch.object(Path, 'lstat', side_effect=AssertionError('unexpected filesystem probe'))):
+                with self.assertRaisesRegex(InputError, '本地'):
+                    with self.sessions.lock_root(root):
+                        self.fail('unexpected lock')
+                self.assertEqual(drive.call_count, int(mapped))
+        with self.sessions.lock_root(self.source) as ordinary, self.sessions.lock_root(extended(self.source)) as alias:
+            self.assertTrue(ordinary and alias)
+
+    def test_network_delivery_is_rejected_before_any_filesystem_probe(self):
+        import path_identity
+        from output_mapping import output_directory_id
+        from pipeline_v31 import Pipeline as V31
+
+        drive_type, resolve, stat = path_identity._drive_type, Path.resolve, Path.stat
+        remote = [Path(r'\\example.invalid\delivery'), Path(r'\\?\UNC\example.invalid\delivery'),
+                  Path(r'Z:\delivery'), Path(r'\\?\Z:\delivery')]
+
+        def checked(method):
+            def call(path, *args, **kwargs):
+                if any(path.is_relative_to(blocked) for blocked in remote):
+                    self.fail('Attempted to inspect a network destination: ' + str(path))
+                return method(path, *args, **kwargs)
+            return call
+
+        prep = Preparation(self.sessions, self.pipeline)
+        original = self.photo.read_bytes()
+        with (patch.object(path_identity, '_drive_type', side_effect=lambda root: 4 if root[:2].upper() == 'Z:' else drive_type(root)),
+              patch.object(Path, 'resolve', checked(resolve)), patch.object(Path, 'stat', checked(stat))):
+            for destination in remote:
+                operations = [self.sessions.set_output,
+                    lambda dst: self.pipeline.prepare(self.sid, 'images', output_root=dst),
+                    lambda dst: V31(self.sessions).prepare(self.sid, 'package', output_root=dst),
+                    lambda dst: self.pipeline.exports.prepare(self.sid, 'images', output_root=dst),
+                    lambda dst: prep.prepare('merge', sources=[self.source, self.other], output_root=dst),
+                    lambda dst: output_directory_id({'output_root': str(dst)}, allow_legacy=True)]
+                for operation in operations:
+                    with self.subTest(destination=destination, operation=operation), self.assertRaisesRegex(InputError, '本地'):
+                        operation(destination)
+        self.assertEqual(self.photo.read_bytes(), original)
+        self.assertFalse(list(self.output.iterdir()))
+
+    def test_folder_scan_checks_a_leaf_link_target_before_following_it(self):
+        from source_scan import recursive_files
+
+        link = self.source / 'linked.png'
+        link.symlink_to(self.photo)
+        self.assertIn(link, list(recursive_files(self.source, {'.png'})))
+        readlink, original_stat = Path.readlink, Path.stat
+
+        def reported_target(path):
+            return Path(r'\\example.invalid\photos\Red.png') if path == link else readlink(path)
+
+        def forbid_follow(path, *args, **kwargs):
+            if path == link and kwargs.get('follow_symlinks', True):
+                raise AssertionError('followed a link before checking the reported drive')
+            return original_stat(path, *args, **kwargs)
+
+        with patch.object(Path, 'readlink', reported_target), patch.object(Path, 'stat', forbid_follow):
+            with self.assertRaisesRegex(InputError, '本地'):
+                list(recursive_files(self.source, {'.png'}))
+
+    def test_drop_rejects_unc_and_mapped_inputs_before_resolving_them(self):
+        from drops_v34 import _inputs
+
+        for text in (r'\\example.invalid\photos\Red.png', r'\\?\UNC\example.invalid\photos\Red.png',
+                     r'\\.\UNC\example.invalid\photos\Red.png', r'Z:\photos\Red.png'):
+            with self.subTest(text=text), patch('path_identity._drive_type', return_value=4, create=True), \
+                    patch.object(Path, 'resolve', side_effect=AssertionError('unexpected filesystem resolution')):
+                with self.assertRaisesRegex(InputError, '本地'):
+                    _inputs([text], self.sessions.workspace)
+                with self.assertRaisesRegex(InputError, '本地'):
+                    self.sessions.source_directory(text)
+        self.assertEqual(_inputs([str(extended(self.source))], self.sessions.workspace), [extended(self.source)])
+
     def setUp(self):
         temp = self.enterContext(TemporaryDirectory())
         self.base = Path(temp).resolve()

@@ -77,6 +77,196 @@ class ReportMappingTests(unittest.TestCase):
                 active, _ = catalog_data.current_catalog(self.workspace)
                 self.assertEqual(active['products']['ME123']['colors'], {'Red':['B000000091']})
 
+    def test_broken_quoted_report_cannot_replace_or_extend_the_active_catalog(self):
+        reports = Reports(Sessions(self.workspace))
+        good = self.base / 'good.tsv'
+        good.write_text('SKU\tChild ASIN\nME123-Red-M\tB000000001\n', encoding='utf8')
+        reports.apply(reports.preview(good)['preview_id'])
+        pointer = self.workspace / 'catalog-current.json'
+        original = pointer.read_bytes()
+        frozen = {f: f.read_bytes() for f in (self.workspace / 'catalogs').glob('*/catalog.json')}
+        for suffix, delimiter in (('csv', ','), ('tsv', '\t'), ('txt', '\t')):
+            source = self.base / ('broken.' + suffix)
+            with source.open('w', encoding='utf8', newline='') as stream:
+                w = csv.writer(stream, delimiter=delimiter)
+                w.writerow(('SKU', 'Child ASIN', 'title'))
+                w.writerow(('ME123-Blue-M', 'B000000002', 'length 8"\nsecond line'))
+                stream.write(delimiter.join(('ME123-Green-M', 'B000000003', '"unfinished title')) + '\n')
+                w.writerow(('ME123-Red-M', 'B000000004', 'later product'))
+            with self.subTest(suffix=suffix):
+                for run in (lambda: reports.preview(source),
+                            lambda: catalog_data.update_catalog(source, self.workspace),
+                            lambda: catalog_data.update_catalog(source, self.workspace, incremental=True)):
+                    with self.assertRaisesRegex(catalog_data.ReportReadError, '第 4 行的文本字段'):
+                        run()
+                self.assertEqual(pointer.read_bytes(), original)
+                self.assertEqual({f: f.read_bytes() for f in (self.workspace / 'catalogs').glob('*/catalog.json')}, frozen)
+
+    def test_selected_report_fields_keep_title_only_rows_and_skip_wholly_blank_rows(self):
+        rows = [('Title', 'Child ASIN', 'SKU'),
+                ('regular "quoted" title\nsecond line', 'B000000001', 'ME123-Red-M'),
+                ('  ', '', ' '),
+                ('note with missing fields\nsecond line', '', ''),
+                ('title only',),
+                ('last', 'B000000002', 'ME123-Blue-M')]
+        for suffix, delimiter in (('csv', ','), ('tsv', '\t'), ('txt', ','), ('xlsx', None)):
+            with self.subTest(suffix=suffix):
+                source = self.base / ('notes.' + suffix)
+                if suffix == 'xlsx':
+                    workbook = Workbook()
+                    for row in rows:
+                        workbook.active.append(row)
+                    workbook.save(source)
+                    workbook.close()
+                    expected = [4, 5]
+                else:
+                    with source.open('w', encoding='utf8', newline='') as stream:
+                        csv.writer(stream, delimiter=delimiter).writerows(rows)
+                    expected = [5, 7]
+                workspace = self.base / ('workspace-' + suffix)
+                reports = Reports(Sessions(workspace))
+                preview = reports.preview(source, sku_column=2, asin_column=1)
+                self.assertEqual((preview['records'], preview['issues'], preview['usable_mappings']), (4, 2, 2))
+                self.assertEqual([i['source_row'] for i in preview['issue_details']], expected)
+                reports.apply(preview['preview_id'])
+                full, _ = catalog_data.update_catalog(source, workspace)
+                baseline, _ = catalog_data.update_catalog(source, workspace, incremental=True)
+                for stage in (full, baseline):
+                    self.assertEqual([i['source_row'] for i in stage['issues']], expected)
+                    for issue in stage['issues']:
+                        self.assertIn('missing_or_invalid_sku_asin', issue['reasons'])
+                        self.assertEqual((issue['seller_sku'], issue['asin']), ('', ''))
+                    self.assertEqual(stage['products']['ME123']['colors'], {'Red': ['B000000001'], 'Blue': ['B000000002']})
+
+    def test_report_apply_binds_the_confirmed_worksheet_and_restored_preview_parts(self):
+        from copy import deepcopy
+
+        reports = Reports(Sessions(self.workspace))
+        first = self.base / 'previous.tsv'
+        first.write_text('SKU\tChild ASIN\nME10-Green-S\tB000000010\n', encoding='utf8')
+        baseline = reports.apply(reports.preview(first)['preview_id'])
+        source = self.base / 'two-sheets.xlsx'
+        book = Workbook()
+        book.active.title = 'Red sheet'
+        blue = book.create_sheet('Blue sheet')
+        for sheet, asin in ((book.active, 'B000000021'), (blue, 'B000000022')):
+            sheet.append(('SKU', 'Child ASIN', 'Note'))
+            sheet.append(('ME20-Red-S', asin, 'a normal title'))
+        book.save(source)
+        book.close()
+        a = reports.preview(source, sheet='Red sheet')
+        b = reports.preview(source, sheet='Blue sheet')
+        self.assertNotEqual(a['version'], b['version'])
+        staged = reports.staging / (a['preview_id'] + '.json')
+        approved = json.loads(staged.read_bytes())
+        other = json.loads((reports.staging / (b['preview_id'] + '.json')).read_bytes())
+        pointer = self.workspace / 'catalog-current.json'
+        prior = pointer.read_bytes()
+        old_snapshot = self.workspace / 'catalogs' / baseline['version'] / 'catalog.json'
+        original = old_snapshot.read_bytes()
+        cases = {}
+        mixed = deepcopy(approved)
+        mixed['data'] = other['data']
+        cases['entire data block'] = mixed
+        mixed = deepcopy(approved)
+        mixed['data']['version'] = mixed['public']['version'] = b['version']
+        cases['incorrect derived version'] = mixed
+        mixed = deepcopy(approved)
+        mixed['public']['source'] = str(first)
+        cases['incorrect displayed source'] = mixed
+        mixed = deepcopy(approved)
+        mixed['public']['sku_column'] = 2
+        cases['incorrect displayed column'] = mixed
+        mixed = deepcopy(approved)
+        mixed['public']['headers'] = ['ASIN', 'SKU', 'Note']
+        cases['incorrect displayed headers'] = mixed
+        mixed = deepcopy(approved)
+        mixed['public']['sheets'] = ['Red sheet']
+        cases['incomplete worksheet list'] = mixed
+        mixed = deepcopy(approved)
+        for key in ('records', 'issues', 'products', 'sku_lookup', 'all_colors'):
+            mixed['data'][key] = other['data'][key]
+        cases['rows and consistent indexes from another worksheet'] = mixed
+        mixed = deepcopy(approved)
+        mixed['changes'] = {'added': [], 'removed': [], 'changed': []}
+        cases['unrelated change list'] = mixed
+        for name, saved in cases.items():
+            with self.subTest(name=name):
+                staged.write_text(json.dumps(saved), encoding='utf8')
+                with self.assertRaisesRegex(image_zip.InputError, '重新预览'):
+                    reports.apply(a['preview_id'])
+                self.assertEqual(pointer.read_bytes(), prior)
+                self.assertEqual(old_snapshot.read_bytes(), original)
+                self.assertEqual(set(p.name for p in old_snapshot.parent.parent.iterdir()), {baseline['version']})
+
+        staged.write_text(json.dumps(approved), encoding='utf8')
+        for _ in range(2):
+            result = reports.apply(a['preview_id'])
+            self.assertEqual((result['sheet'], result['version']), ('Red sheet', a['version']))
+            active, _ = catalog_data.current_catalog(self.workspace)
+            self.assertEqual(active['products']['ME20']['colors']['Red'], ['B000000021'])
+            self.assertEqual(active['version'], a['version'])
+        already_active = pointer.read_bytes()
+        staged.write_text(json.dumps(cases['rows and consistent indexes from another worksheet']), encoding='utf8')
+        with self.assertRaisesRegex(image_zip.InputError, '重新预览'):
+            reports.apply(a['preview_id'])
+        self.assertEqual(pointer.read_bytes(), already_active)
+
+    def test_native_legacy_report_with_separate_conflict_details_can_apply_and_replay(self):
+        reports = Reports(Sessions(self.workspace))
+        source = self.base / 'native.csv'
+        source.write_text('seller-sku,asin1\nME21-Red-S,B000000022\nME21-Blue-S,B000000022\nME22-Green-S,B000000033\n',
+                          encoding='utf8')
+        with patch.object(catalog_data, 'CLEANER_SCHEMA', 3):
+            preview = reports.preview(source)
+        path = reports.staging / (preview['preview_id'] + '.json')
+        legacy = json.loads(path.read_bytes())
+        # Native 3.4.0 previews showed conflicts on their own, and recorded only SKU changes.
+        for field in ('changes', 'change_details'):
+            legacy['public'][field].pop('mapping_conflicts_added', None)
+        legacy['changes'].pop('mapping_conflicts_added', None)
+        legacy['public'].pop('usable_mappings')
+        for row in legacy['data']['records']:
+            row.pop('source_cleaner_schema')
+        path.write_text(json.dumps(legacy), encoding='utf8')
+        for _ in range(2):
+            result = reports.apply(preview['preview_id'])
+            self.assertEqual((result['version'], result['usable_mappings'], result['conflicts']), (preview['version'], 1, 1))
+            self.assertEqual(catalog_data.current_catalog(self.workspace)[0]['products']['ME22']['colors'], {'Green': ['B000000033']})
+
+    def test_strict_streaming_schema_rechecks_old_previews_and_preserves_old_snapshots(self):
+        source = self.base / 'notes.csv'
+        source.write_text('SKU,Child ASIN,Title\nME123-Red-S,B000000001,valid\n,,notes only\n', encoding='utf8')
+        reports = Reports(Sessions(self.workspace))
+
+        def old_columns(headers, rows, sku_column, asin_column):
+            selected = ((n, [r[i] if i < len(r) else '' for i in (sku_column, asin_column)]) for n, r in rows)
+            return catalog_data.clean_rows(['SKU', 'Child ASIN'], selected)
+
+        read = csv.reader
+        def old_reader(*args, **kwargs):
+            return read(*args, **{**kwargs, 'strict': False})
+
+        with (patch.object(catalog_data, 'CLEANER_SCHEMA', 13),
+              patch.object(catalog_data, 'clean_selected_rows', old_columns), patch.object(csv, 'reader', old_reader)):
+            old = reports.preview(source)
+            reports.apply(old['preview_id'])
+            broken = self.base / 'old-broken.csv'
+            broken.write_text('SKU,Child ASIN,Title\nME123-Red-S,B000000001,"open\nnext row', encoding='utf8')
+            old_broken = reports.preview(broken)
+        _, immutable = catalog_data.current_catalog(self.workspace)
+        saved = immutable.read_bytes()
+        self.assertEqual(old['issues'], 0)
+        for legacy in (old, old_broken):
+            with self.assertRaisesRegex(image_zip.InputError, '重新预览'):
+                reports.apply(legacy['preview_id'])
+        new = reports.preview(source)
+        self.assertNotEqual(old['version'], new['version'])
+        self.assertEqual((new['issues'], new['issue_details'][0]['source_row']), (1, 3))
+        reports.apply(new['preview_id'])
+        self.assertEqual(immutable.read_bytes(), saved)
+        self.assertEqual(catalog_data.mapping_for(json.loads(saved), 'ME123'), {'Red': ['B000000001']})
+
     def test_unresolved_columns_still_report_unreadable_tail_records(self):
         baseline = self.report_preview('good', [('ME123-Red-M', 'B000000091')])
         self.command('report-apply', '--preview-id', baseline['preview_id'])
@@ -104,6 +294,49 @@ class ReportMappingTests(unittest.TestCase):
                 result_zip.writestr(item, raw)
         self.assertIn('无法读取 XLSX', self.command('report-preview', '--source', damaged, expect=2)['error'])
         self.assertEqual(pointer.read_bytes(), original)
+
+    def test_catalog_reads_reject_disagreement_between_snapshot_indexes_and_rows(self):
+        from workflow import pinned_catalog
+
+        first = self.report_preview('full', [('ME123-Red-S', 'B000000091'), ('ME456-Blue-S', 'B000000095')])
+        self.command('report-apply', '--preview-id', first['preview_id'])
+        session = self.open_session('Red')
+        delta = self.base / 'delta.tsv'
+        delta.write_text('SKU\tASIN\nME123-Red-M\tB000000092\n', encoding='utf8')
+        second = self.command('catalog', '--incremental', '--source', delta)
+        for version in (first['version'], second['version']):
+            directory = self.workspace / 'catalogs' / version
+            path = directory / 'catalog.json'
+            original = path.read_bytes()
+            if version == second['version']:
+                switch = self.command('switch-preview', '--session', session)
+                self.command('switch-apply', '--session', session, '--version', version, '--revision', switch['revision'])
+            draft = self.command('confirm-product', '--session', session, '--sku', 'ME123-Red-S')
+            source = self.root / 'Red.jpg'
+            source_bytes = source.read_bytes()
+            opts = ('--session', session, '--output-root', self.output)
+            for key in ('products', 'sku_lookup', 'all_colors'):
+                with self.subTest(version=version, key=key):
+                    data = json.loads(original)
+                    if key == 'products':
+                        data[key]['ME123']['colors']['Red'][0] = 'B000000099'
+                    elif key == 'sku_lookup':
+                        data[key]['ME123-Red-S']['spu'] = 'ME456'
+                    else:
+                        data[key].remove('Red')
+                    damaged = json.dumps(data).encode()
+                    path.write_bytes(damaged)
+                    for command, args in [('run', ()), ('run', ('--color', 'Red')),
+                                          ('slot-run', ('--color', 'Red'))]:
+                        self.assertIn('索引', self.command(command, *opts, *args, expect=2)['error'])
+                    with self.assertRaisesRegex(ValueError, '索引'):
+                        pinned_catalog(self.workspace, {'catalog_version':version})
+                    self.assertEqual(source.read_bytes(), source_bytes)
+                    self.assertEqual(path.read_bytes(), damaged)
+                    self.assertFalse(any(self.output.iterdir()))
+                    path.write_bytes(original)
+            self.assertEqual(self.command('preview', *opts)['output_count'], 1 if version == first['version'] else 2)
+            self.assertEqual(Sessions(self.workspace).load(session)['product_proof'], draft['product_proof'])
 
     def test_global_color_aliases_keep_both_products_across_hash_seeds_and_old_snapshots(self):
         source = self.base / 'two-spellings.tsv'
@@ -1259,7 +1492,7 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         book.save(source)
 
         for args, chosen, reason in (((), 'Wrong Data', '未识别到款号与颜色'),
-                                     (('--sheet', 'Notes Only'), 'Notes Only', '报告没有数据行')):
+                                     (('--sheet', 'Notes Only'), 'Notes Only', '所选 SKU 与子 ASIN 列均为空')):
             with self.subTest(sheet=chosen):
                 result = self.command('report-preview', '--source', source, *args)
                 self.assertEqual(result['sheets'], ['Wrong Data', 'Notes Only', 'Report'])
@@ -1269,6 +1502,9 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
                 self.assertTrue(result['needs_columns'])
                 self.assertIn(reason, result['message'])
                 self.assertNotIn('preview_id', result)
+                self.assertEqual((result['records'], result['issues']), (1, 1))
+                self.assertEqual(result['issue_details'][0]['source_row'], 2)
+                self.assertIn('missing_or_invalid_sku_asin', result['issue_details'][0]['reasons'])
         valid = self.command('report-preview', '--source', source, '--sheet', 'Report')
         self.assertEqual(valid['usable_mappings'], 1)
         self.assertEqual(self.command('report-apply', '--preview-id', valid['preview_id'])['sheet'], 'Report')
@@ -1980,6 +2216,108 @@ const pick = async (...files) => {
         with ZipFile(Path(task['zip_output']) / task['packages'][0]['name']) as archive:
             self.assertEqual(archive.namelist(), ['B000000091.MAIN.png'])
             self.assertEqual(archive.read('B000000091.MAIN.png'), (root / 'Red.png').read_bytes())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows directory-link locality')
+    def test_report_apply_rechecks_source_directory_before_reading_report(self):
+        reports = Reports(Sessions(self.workspace))
+        pending_dir = self.base / 'incoming'
+        pending_dir.mkdir()
+        source = pending_dir / 'report.tsv'
+        source.write_text('SKU\tASIN\nME123-Red-S\tB000000001\n', encoding='utf8')
+        plan = reports.preview(source)
+        elsewhere = self.base / 'moved'
+        pending_dir.rename(elsewhere)
+        pending_dir.symlink_to(elsewhere, target_is_directory=True)
+        actual_readlink, actual_open = Path.readlink, Path.open
+        def reported_target(path):
+            return Path(r'\\example.invalid\archive') if path == pending_dir else actual_readlink(path)
+        def guard_read(path, *args, **kwargs):
+            if path.name == source.name or path.drive.startswith('\\\\'):
+                self.fail('attempted to open the report before rejecting its new location')
+            return actual_open(path, *args, **kwargs)
+        with patch.object(Path, 'readlink', reported_target), patch.object(Path, 'open', guard_read):
+            with self.assertRaisesRegex(image_zip.InputError, '本地'):
+                reports.apply(plan['preview_id'])
+            with self.assertRaisesRegex(image_zip.InputError, '本地'):
+                catalog_data._verify_legacy_asins(str(source), 'digest', None, [])
+        self.assertFalse((self.workspace / 'catalog-current.json').exists())
+
+    def test_asin_validation_before_unicode_uppercase_and_legacy_recheck(self):
+        source = self.base / 'report.tsv'
+        malformed, genuine = 'B0000000ß', 'B0000000SS'
+        source.write_text(f'SKU\tASIN\nME123-Red-S\t{malformed}\nME456-Blue-M\t b0000000ss \n', encoding='utf8')
+        old_upper = lambda row, cols: {str(row[i]).strip().upper() for i in cols}
+        reports = Reports(Sessions(self.workspace))
+        with patch.object(catalog_data, 'CLEANER_SCHEMA', 12), patch.object(catalog_data, 'asin_column_values', old_upper):
+            old = reports.preview(source)
+            # The false alias blocks a cross-color mapping, so use the old reader on a single product.
+            self.assertEqual(old['usable_mappings'], 0)
+            source.write_text(f'SKU\tASIN\nME123-Red-S\t{malformed}\nME456-Blue-M\t b000000001 \n', encoding='utf8')
+            old = reports.preview(source)
+            reports.apply(old['preview_id'])
+        old_catalog, snapshot = catalog_data.current_catalog(self.workspace)
+        old_bytes = snapshot.read_bytes()
+        self.assertEqual(old_catalog['products']['ME123']['colors']['Red'], [genuine])
+        with self.assertRaisesRegex(image_zip.InputError, '旧商品报告的子 ASIN 无法核验'):
+            catalog_data.mapping_for(old_catalog, 'ME123')
+        with self.assertRaisesRegex(image_zip.InputError, '重新预览'):
+            reports.apply(old['preview_id'])
+        self.assertEqual(snapshot.read_bytes(), old_bytes)
+        delta = self.base / 'delta.tsv'
+        delta.write_text('SKU\tASIN\nME456-Blue-M\tB000000002\n', encoding='utf8')
+        updated, _ = catalog_data.update_catalog(delta, self.workspace, incremental=True)
+        with self.assertRaisesRegex(image_zip.InputError, '旧商品报告的子 ASIN 无法核验'):
+            catalog_data.mapping_for(updated, 'ME123')
+
+        fresh = reports.preview(source)
+        self.assertEqual(fresh['usable_mappings'], 1)
+        self.assertEqual(fresh['issue_details'][0]['asin'], malformed)
+        reports.apply(fresh['preview_id'])
+        self.assertEqual(catalog_data.mapping_for(catalog_data.current_catalog(self.workspace)[0], 'ME456'),
+                         {'Blue': ['B000000001']})
+        groups = [{'label': 'Red', 'order': ['sample.png']}]
+        book = Workbook()
+        book.active.append(('SKU', 'ASIN'))
+        book.active.append(('ME123-Red-S', malformed))
+        mapping = self.base / 'mapping.xlsx'
+        book.save(mapping)
+        book.close()
+        with self.assertRaisesRegex(image_zip.InputError, '无效或空 ASIN'):
+            image_zip.read_mapping(mapping, 'ME123')
+        mapping = self.base / 'mapping.json'
+        for value in (malformed, 'B00000000ſ', 'B00000000ı'):
+            mapping.write_text(json.dumps({'Red': [value]}), encoding='utf8')
+            with self.assertRaisesRegex(image_zip.InputError, '无效或空 ASIN'):
+                image_zip.normalize_mapping(image_zip.read_mapping(mapping), groups)
+        self.assertEqual(image_zip.normalize_mapping({'Red': [' b0000000ss '], 'Blue': [malformed]}, groups),
+                         {'red': [genuine]})
+
+    def test_catalog_csv_uses_literal_business_text_and_preserves_historical_exports(self):
+        source = self.base / 'business-text.csv'
+        source.write_text("SKU,ASIN\nME123-Red-S,B000000001\n=1+1,+2\n@reference,-3\n", encoding='utf8')
+        with patch.object(catalog_data.csv_export, 'formula_like', return_value=False):
+            old_data, old_dir = catalog_data.update_catalog(source, self.workspace)
+        old_files = {path.name: path.read_bytes() for path in old_dir.iterdir()}
+
+        current = self.command('catalog', '--source', source)
+        self.assertNotEqual(current['version'], old_data['version'])
+        directory = Path(current['output'])
+        with (directory / 'sku-asin.csv').open(encoding='utf-8-sig', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([(r['seller_sku'], r['asin']) for r in rows],
+                         [('ME123-Red-S', 'B000000001'), ("'=1+1", "'+2"), ("'@reference", "'-3")])
+        data = json.loads((directory / 'catalog.json').read_bytes())
+        self.assertEqual(data['records'], old_data['records'])
+        self.assertEqual(data['issues'], old_data['issues'])
+        self.assertEqual(self.command('catalog', '--source', source)['version'], current['version'])
+        self.assertEqual({path.name: path.read_bytes() for path in old_dir.iterdir()}, old_files)
+
+        delta = self.base / 'delta.tsv'
+        delta.write_text('SKU\tASIN\nME456-Blue-S\tB000000002\n', encoding='utf8')
+        updated = self.command('catalog', '--incremental', '--source', delta)
+        with (Path(updated['output']) / 'sku-asin.csv').open(encoding='utf-8-sig', newline='') as stream:
+            skus = [row['seller_sku'] for row in csv.DictReader(stream)]
+        self.assertCountEqual(skus, ['ME123-Red-S', "'=1+1", "'@reference", 'ME456-Blue-S'])
 
     def test_full_catalog_reactivation_reports_diff_against_the_active_version(self):
         first, second = self.base / 'original.tsv', self.base / 'updated.tsv'

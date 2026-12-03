@@ -16,6 +16,38 @@ from rename_files import apply_plan, finish_applied_order, undo
 
 
 class LegacyRenameUiTests(unittest.TestCase):
+    def test_rename_only_checks_recorded_ids_for_untouched_files(self):
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=temporary):
+            base = Path(temporary)
+            root = base / 'photos'
+            root.mkdir()
+            source, untouched = root / 'Red.png', root / 'Blue.png'
+            for photo, color in ((source, 'red'), (untouched, 'blue')):
+                Image.new('RGB', (3, 3), color).save(photo)
+            files = []
+            for photo in (source, untouched):
+                info = photo.stat()
+                files.append({'path': photo.name, 'size': info.st_size, 'sha256': sha256(photo),
+                              'file_id': [info.st_dev, info.st_ino]})
+            manifest = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                        'folder_name': root.name, 'operation': 'rename-only', 'files': files,
+                        'renames': [{'source': source.name, 'target': 'Renamed.png'}]}
+            original = untouched.rename(base / 'Blue-original.png')
+            untouched.write_bytes(original.read_bytes())
+            with self.assertRaisesRegex(InputError, '原图身份已变化.*Blue'):
+                apply_plan(root, manifest, base / 'rejected')
+            self.assertFalse((base / 'rejected').exists())
+            self.assertTrue(source.is_file())
+            untouched.unlink()
+            original.rename(untouched)
+            record, result = apply_plan(root, manifest, base / 'accepted')
+            self.assertEqual(result['files'][1]['file_id'], files[1]['file_id'])
+            self.assertEqual(undo(record)['status'], 'undone')
+            files[1].pop('file_id')
+            legacy_record, legacy = apply_plan(root, manifest, base / 'legacy')
+            self.assertNotIn('file_id', legacy['files'][1])
+            self.assertEqual(undo(legacy_record)['status'], 'undone')
+
     def test_selection_and_mark_methods_follow_the_originals_through_rename_and_undo(self):
         for swap in (True, False):
             with self.subTest(swap=swap), TemporaryDirectory() as temporary:

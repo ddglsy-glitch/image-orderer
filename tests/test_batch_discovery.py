@@ -35,6 +35,7 @@ class BatchDiscoveryTests(unittest.TestCase):
         temporary = TemporaryDirectory(prefix='image-orderer-344-discovery-')
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(base / 'coordination')))
         self.workspace = base / 'workspace'
         self.folder = base / 'ME62 Photos'
         self.folder.mkdir()
@@ -950,6 +951,92 @@ raise AssertionError('the worker did not reach the rename boundary')
         with patch('pipeline_v33.legacy_worker_active', side_effect=worker_after_retry):
             self.assertEqual(pipeline.task(job_id)['status'], 'packaged')
         self.assertEqual(load_json(journal)['status'], 'packaged')
+
+    def test_repeated_autosaves_notice_changed_journals_without_rereading_unrelated_snapshots(self):
+        journals = {}
+        for i in range(12):
+            job_id = 'v3-' + f'{i:024x}'
+            journal = self.initial.pipeline.tasks / job_id / 'task.json'
+            journal.parent.mkdir()
+            job = {'task_id': job_id, 'session_id': 'b' * 32, 'status': 'packaged',
+                   'export_snapshot': {'files': ['synthetic-photo'] * 1000}}
+            durable_json(journal, job)
+            journals[journal] = job
+
+        reads = []
+        read = Path.read_text
+
+        def count_reads(path, *args, **kwargs):
+            if path in journals:
+                reads.append(path)
+            return read(path, *args, **kwargs)
+
+        with self.restarted() as server, patch.object(Path, 'read_text', count_reads):
+            state = server.sessions.load(self.sid)
+
+            def save(position, status=200):
+                return self.request(server, '/api/save', {
+                    'session_id': self.sid, 'revision': state['revision'], 'include_retry_job': True,
+                    'layout': [{**row, 'position': position} for row in state['files']],
+                }, status=status)
+
+            state = save(2)
+            self.assertCountEqual(reads, journals.keys())
+            reads.clear()
+            state = save(3)
+            self.assertEqual(reads, [])
+            changed = next(iter(journals))
+            durable_json(changed, {**journals[changed], 'session_id': self.sid, 'undo_recovery_pending': True})
+            self.assertIn('撤销', save(4, status=400)['error'])
+            self.assertEqual(reads, [changed])
+            self.assertEqual(server.sessions.load(self.sid)['revision'], state['revision'])
+            durable_json(changed, journals[changed])
+            reads.clear()
+            self.assertGreater(save(4)['revision'], state['revision'])
+            self.assertEqual(reads, [changed])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows read sharing')
+    def test_autosave_still_blocks_an_unreadable_owned_journal_after_caching(self):
+        from session_v34 import Sessions
+
+        plan = self.initial.pipeline.prepare(self.sid, 'organize')
+        task = self.initial.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(task['status'], 'organized')
+        journal = self.initial.pipeline.task_path(task['task_id']) / 'task.json'
+        other_root = self.folder.with_name('other photos')
+        other_root.mkdir()
+        self.image(other_root / 'Red-1.png')
+        other = self.initial.sessions.open_root(other_root)
+        locker = """
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+import picture_move as move
+handle = move._open_file(move._extended_path(Path(sys.argv[2])), move.GENERIC_READ, 0, None, move.OPEN_EXISTING, 0, None)
+if handle == move.INVALID_HANDLE_VALUE:
+    raise move.ctypes.WinError(move.ctypes.get_last_error())
+print('ready', flush=True)
+sys.stdin.readline()
+move._close(handle)
+"""
+        with self.restarted() as server:
+            def save(state, position, expected=200):
+                return self.request(server, '/api/save', {'session_id': state['session_id'], 'revision': state['revision'],
+                    'layout': [dict(state['files'][0], position=position)], 'include_retry_job': True}, status=expected)
+
+            cached = save(server.sessions.load(self.sid), 2)
+            with subprocess.Popen([sys.executable, '-B', '-c', locker, str(SCRIPTS), str(journal)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as reader:
+                try:
+                    self.assertEqual(reader.stdout.readline().strip(), 'ready')
+                    self.assertTrue(Sessions(self.workspace).has_unfinished_batch(self.sid, undo_only=True))
+                    self.assertTrue(server.sessions.has_unfinished_batch(self.sid, undo_only=True))
+                    self.assertIn('撤销', save(cached, 3, expected=400)['error'])
+                    self.assertEqual(server.sessions.load(self.sid)['revision'], cached['revision'])
+                    self.assertEqual(save(other, 4)['files'][0]['position'], 4)
+                finally:
+                    reader.communicate('\n', timeout=10)
+            self.assertEqual(save(cached, 3)['files'][0]['position'], 3)
 
     def test_saving_layout_succeeds_if_batch_links_are_unreadable(self):
         with self.restarted() as server:

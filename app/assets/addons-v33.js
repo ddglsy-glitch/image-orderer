@@ -59,6 +59,9 @@ function renderPrepTask(){
  el.className='result'+(failed||error?' error':'');
  const message=error?'暂时无法核对准备批次':!t?'正在读取准备批次':running?`正在${t.mode==='merge'?'合并副本':'改名'} ${t.progress||0} / ${t.total}`:t.status==='merge-ready'?`合并完成，共 ${t.image_count} 张`:t.status==='renamed'?`改名完成，共 ${t.image_count} 张`:t.status==='undone'?'本批名称已撤销':'准备失败：'+(t.error||t.status);
  el.innerHTML=`<b>${esc(message)}</b>${running&&!error?'<div class="progress-bar"><i></i></div>':''}${error?`<p>${esc(pending.id)} · ${esc(error)}</p><p>可以关闭此窗口，再从「文件夹准备」继续核对本批。</p>`:''}<p class="path">${esc(t?.destination)}</p><div class="actions">${pending?(error?'<button data-prep-action="resume">继续核对本批</button>':''):'<button data-prep-action="open">打开目录</button>'}${!pending&&t?.mode==='suffix'&&(t.status==='renamed'||t.recovery_status==='needs-recovery')?'<button data-prep-action="undo">'+(t.recovery_status==='needs-recovery'?'恢复中断改名':'撤销本批后缀改名')+'</button>':''}</div>`;
+ if(t?.status==='renamed'&&t.suffix_draft_warnings?.length){
+  for(const warning of t.suffix_draft_warnings){const item=document.createElement('p');item.textContent=warning;el.append(item);}
+ }
 }
 async function refreshPaths(owner){
  if(!owner||S.session!==owner)return;
@@ -109,7 +112,8 @@ async function followPreparation(pending){
     $('prep-dialog').close();notice('合并副本已打开，原文件夹保持原样。');
    }else if(task.mode==='suffix'){
     const active=S.session;
-    const affected=pending.affectedSessions?affectsPreparationDraft(pending,active):active===pending.owner;
+    const affected=task.affected_session_ids?task.affected_session_ids.includes(active?.session_id):
+     pending.affectedSessions?affectsPreparationDraft(pending,active):active===pending.owner;
     if(affected)await refreshPaths(active);
    }
    if(task.status.endsWith('failed'))notice(task.error||'准备失败',true);
@@ -153,7 +157,9 @@ $('prep-preview').onclick=guarded(async()=>{
   $('prep-summary').textContent=`${mode==='merge'?'复制合并':'原文件加后缀'}：${p.rows.length} 张图片；跳过 ${p.skipped_non_images} 个非图片文件。\n源目录：${p.sources.join('\n')}\n结果：${p.destination}\n${mode==='merge'?'同名自动避让，内容相同也全部保留。':'本次将修改文件名；颜色、槽位和图片字节保持。'}`;
   if (p.merge_product_warning || p.catalog_warning) $('prep-summary').textContent += '\n' + (p.merge_product_warning || p.catalog_warning);
   $('prep-rows').innerHTML=p.rows.map(r=>`<tr><td>${esc(r.source)}</td><td>${esc(r.destination)}</td></tr>`).join('');
-  }$('prep-table').hidden=false;$('prep-execute').disabled=false;$('prep-execute').textContent=mode==='merge'?'确认合并副本':'确认加后缀';
+  }
+  if(p.suffix_draft_warnings?.length)$('prep-summary').textContent+='\n'+p.suffix_draft_warnings.join('\n');
+  $('prep-table').hidden=false;$('prep-execute').disabled=false;$('prep-execute').textContent=mode==='merge'?'确认合并副本':'确认加后缀';
  }finally{busy(false);}
 });
 $('prep-execute').onclick=guarded(async()=>{
@@ -285,7 +291,7 @@ $('slot-execute').onclick=guarded(async()=>{
   T33.slotPreview=null;
   $('slot-preview-dialog').close();
   if($('slot-dialog').open)$('slot-dialog').close();
- }, () => visibleSlotPreview(p));
+ }, () => visibleSlotPreview(p), $('slot-preview-dialog'));
 });
 $('slot-export-order').onclick=guarded(async()=>{
  const plan=T33.slotPreview;

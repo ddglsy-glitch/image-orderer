@@ -11,8 +11,8 @@ from time import sleep
 import uuid
 
 from archive_stage import partial_file_identity
-from image_zip import InputError, PHOTO_EXT, load_json, require, sha256
-from path_identity import in_named_tree, inside_any, location_key, named_path, same_named_location
+from image_zip import InputError, PHOTO_EXT, confirmed_preview, load_json, require, sha256
+from path_identity import in_named_tree, inside_any, local_input_path, location_key, named_path, same_named_location
 from picture_move import open_stable_reader, remove_empty_directory_verified, remove_file_verified
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
@@ -34,11 +34,11 @@ def _inputs(values, workspace):
     for value in values:
         require(isinstance(value, str) and Path(value).is_absolute(), '请提供本地完整路径')
         supplied = Path(value)
-        path = supplied.resolve(strict=True)
+        path = local_input_path(supplied, strict=True)
         if path.is_file():
             # Keep the Explorer entry as the working file, including its link name.
             # Following a leaf link here can register its target for a later rename.
-            selected = supplied.parent.resolve(strict=True) / supplied.name
+            selected = local_input_path(supplied.parent, strict=True) / supplied.name
             require(in_named_tree(path, selected.parent), '图片链接指向所选图片目录之外：' + str(selected))
             path = selected
         require(not path.is_dir() or not inside_any(workspace, [path]), '请选择商品图片目录，不能包含工作流自身')
@@ -52,7 +52,7 @@ def _photos(inputs):
     for item in inputs:
         if item.is_dir():
             for path in recursive_files(item, PHOTO_EXT):
-                require(path.resolve().is_relative_to(item), '图片链接指向所拖目录之外：' + str(path))
+                require(local_input_path(path).is_relative_to(item), '图片链接指向所拖目录之外：' + str(path))
                 _add_path(found, path)
         else:
             _add_path(found, item)
@@ -231,6 +231,10 @@ def _plan_file(sessions, preview_id):
     return sessions.workspace / 'drop-previews-v34' / (preview_id + '.json')
 
 
+def _read_plan(sessions, preview_id):
+    return confirmed_preview(load_json(_plan_file(sessions, preview_id)), preview_id)
+
+
 def _paths_for_copy(sessions, plan, *, legacy=False):
     root, token = Path(plan['root']), plan['preview_id']
     final = Path(plan['copy_to'])
@@ -257,10 +261,14 @@ def _clear_empty_stage(stage):
     return True
 
 
-def _verify_partial_source(path, receipt, row, handles):
+def _verify_partial_source(path, receipt, row, inputs, handles):
     source = Path(row['source_path'])
     error = f'补图半成品与登记原图无法核对，已保留：{path}（原图：{source}）'
-    stream = handles.enter_context(open_stable_reader(source))
+    # External additions are admitted by scan_photo within the leaf's source folder.
+    require(any(in_named_tree(source, item) for item in inputs), error)
+    target = local_input_path(source, strict=True)
+    require(in_named_tree(target, source.parent), error)
+    stream = handles.enter_context(open_stable_reader(target))
     info = fstat(stream.fileno())
     remaining = receipt['size']
     require(S_ISREG(info.st_mode) and [info.st_dev, info.st_ino] == row['file_id']
@@ -272,8 +280,9 @@ def _verify_partial_source(path, receipt, row, handles):
             length = min(remaining, len(chunk))
             prefix.update(memoryview(chunk)[:length])
             remaining -= length
-    current = source.lstat()
-    require([current.st_dev, current.st_ino] == row['file_id'] and current.st_mtime_ns == info.st_mtime_ns
+    require(local_input_path(source, strict=True) == target, error)
+    current = target.lstat()
+    require(S_ISREG(current.st_mode) and [current.st_dev, current.st_ino] == row['file_id'] and current.st_mtime_ns == info.st_mtime_ns
             and current.st_size == info.st_size and remaining == 0 and whole.hexdigest() == row['sha256']
             and prefix.hexdigest() == receipt['sha256'], error)
 
@@ -345,7 +354,7 @@ def _clean_copy(directory, plan, *, keep=False, stage_file_id=None, copy_file_id
         with ExitStack() as sources:
             for path, receipt in receipts.items():
                 if 'partial_source' in receipt:
-                    _verify_partial_source(path, receipt, receipt['partial_source'], sources)
+                    _verify_partial_source(path, receipt, receipt['partial_source'], plan['paths'], sources)
             for path, receipt in receipts.items():
                 require(directory.resolve() == directory and identity(directory) == directory_id, error)
                 remove_file_verified(path, receipt)
@@ -379,7 +388,7 @@ def recover_pending(sessions, state, *, reopen_draft=False):
 def _pending_records(sessions, pending):
     journal = load_json(pending)
     require(isinstance(journal, dict), '补图恢复记录不完整：' + str(pending))
-    plan = load_json(_plan_file(sessions, journal['preview_id']))
+    plan = _read_plan(sessions, journal['preview_id'])
     return journal, plan
 
 
@@ -531,7 +540,8 @@ class Drops:
 
     def apply(self, preview_id, choice=None):
         s = self.sessions
-        plan = load_json(_plan_file(s, preview_id))
+        plan = _read_plan(s, preview_id)
+        local_input_path(plan['root'])
         with s.lock, s.lock_root(plan['root']):
             require(not s.busy, '请等待当前任务完成')
             kind, sid = plan['kind'], plan['session_id']

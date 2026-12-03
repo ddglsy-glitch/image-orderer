@@ -18,6 +18,16 @@ COMPLETED_RENAME_STATES = {'applied', 'rolled-back', 'undone', 'names-undone'}
 ORIGINAL_FILE_JOURNALS = {'organize-record.json', 'name-undo-v31.json', 'rename-record.json'}
 
 
+def require_task_identity(path, task):
+    require(isinstance(task, dict) and task.get('task_id') == path.parent.name
+            and isinstance(task.get('status'), str), '任务日志与本批不符')
+    return task
+
+
+def read_task(path):
+    return require_task_identity(path, load_json(path))
+
+
 def is_batch_task(path):
     path = Path(path)
     prefix = {'tasks': 'v3', 'prep-tasks-v33': 'prep'}.get(path.parent.parent.name)
@@ -118,15 +128,10 @@ class WorkerStartup:
         self._failures = {}
         self._lock = threading.Lock()
 
-    @staticmethod
-    def _check(path, task):
-        require(isinstance(task, dict) and task.get('task_id') == path.parent.name
-                and isinstance(task.get('status'), str), '任务日志与本批不符')
-
     def begin(self, path, queued, running, failed_status, next_step, save):
         try:
             changed, current = compare_and_write(path, queued, running, save)
-            self._check(path, current)
+            require_task_identity(path, current)
             return changed
         except Exception as exc:
             failed = dict(queued, status=failed_status, error=f'启动时无法读取或更新本批日志：{exc}。{next_step}')
@@ -150,7 +155,7 @@ class WorkerStartup:
         queued, failed = failure
         try:
             _, task = compare_and_write(path, queued, failed, save)
-            self._check(path, task)
+            require_task_identity(path, task)
         except Exception as exc:
             raise InputError(f"{failed['error']} 批次 {queued['task_id']} 的日志仍无法核对；恢复访问后请再查看本批。{exc}") from exc
         with self._lock:

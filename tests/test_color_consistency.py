@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import uuid
 from zipfile import ZipFile
 
@@ -57,6 +58,7 @@ class ColorTests(unittest.TestCase):
         self.temp = TemporaryDirectory(prefix='图序 合成颜色 ')
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+        self.enterContext(patch.dict(os.environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.base / 'coordination')))
         self.root = self.base / 'ME42 purple'
         self.root.mkdir()
         self.output = self.base / 'out'
@@ -329,6 +331,40 @@ class ColorTests(unittest.TestCase):
         self.sessions.persist(state)
         self.assertEqual({row['color'] for row in self.sessions.load(sid)['files']}, {PURPLE, VARIANT})
         durable_json(record, {'session_id': sid, 'status': 'undone', 'recovery_status': 'undone'})
+        self.assertEqual({row['color'] for row in self.sessions.load(sid)['files']}, {PURPLE})
+
+    def test_unbound_receipt_can_block_edits_without_authorizing_batch_recovery(self):
+        state = self.mix_legacy(self.full())
+        sid = state['session_id']
+        draft = self.sessions.file(sid)
+        before = draft.read_bytes()
+        batch = self.pipeline.tasks / ('v3-' + '2' * 24)
+        batch.mkdir()
+        journal = batch / 'task.json'
+        for fields in ({'status': 'running'}, {'status': 'undone', 'task_id': 'v3-' + '3' * 24}, {}):
+            with self.subTest(fields=fields):
+                durable_json(journal, {'session_id': sid, **fields})
+                original = journal.read_bytes()
+                self.assertEqual(self.sessions.load(sid), state)
+                self.assertEqual(draft.read_bytes(), before)
+                with self.assertRaisesRegex(InputError, '本批'):
+                    self.pipeline.task(batch.name)
+                self.assertEqual(journal.read_bytes(), original)
+
+        # The plan still identifies this draft if the task receipt names another draft.
+        other = 'c' * 32
+        durable_json(journal, {'session_id': other, 'status': 'running'})
+        plan = batch / 'plan-v3.json'
+        durable_json(plan, {'job_id': batch.name, 'session_id': sid})
+        self.assertEqual(self.sessions.load(sid), state)
+        self.assertEqual(draft.read_bytes(), before)
+        durable_json(journal, {'session_id': sid, 'status': 'undone'})
+        durable_json(plan, {'job_id': batch.name, 'session_id': other})
+        self.assertEqual(self.sessions.load(sid), state)
+        self.assertEqual(draft.read_bytes(), before)
+
+        # A partial receipt and matching plan for another draft do not block this draft.
+        durable_json(journal, {'session_id': other, 'status': 'running'})
         self.assertEqual({row['color'] for row in self.sessions.load(sid)['files']}, {PURPLE})
 
     def test_preference_only_correction_preserves_confirmed_layout(self):

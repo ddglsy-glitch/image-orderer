@@ -342,6 +342,122 @@ class LegacyPackageStatusTests(unittest.TestCase):
         with ZipFile(Path(packed['zip_output']) / packed['packages'][0]['name']) as archive:
             self.assertEqual(archive.namelist(), ['SYNTH00001.MAIN.png'])
 
+    def test_v2_confirmed_membership_must_agree_across_restore_rename_and_package(self):
+        from copy import deepcopy
+        import image_zip
+        import rename_files
+        from session_v34 import Sessions
+
+        first, manifest, mapping = self.inputs(2)
+        order = load_json(manifest)
+        group = order['groups'][0]
+        second, loose = first.with_name('two.png'), first.with_name('loose.png')
+        for path in (second, loose):
+            path.write_bytes(first.read_bytes())
+            order['files'].append({'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)})
+        group['order'].append(second.name)
+        group['slots'] = {first.name: 'MAIN', second.name: 'PT01'}
+        order.update(operation='order-and-rename', untouched=[loose.name],
+                     renames=[{'source': p.name, 'target': f'Red-{i}.png'} for i, p in enumerate((first, second), 1)],
+                     ui={'marks': [[p.name, {'color': 'Red', 'position': i}] for i, p in enumerate((first, second), 1)]})
+        self.activate_product_report()
+        sessions = Sessions(self.workspace)
+        sid = sessions.open_root(first.parent)['session_id']
+        state = sessions.load(sid)
+        draft = sessions.file(sid)
+        before = draft.read_bytes()
+        external = {'Red': {first.name: 'PT02', second.name: 'PT03'}}
+
+        def drop_mark(data):
+            data['groups'][0]['order'].remove(second.name)
+            del data['groups'][0]['slots'][second.name]
+            data['untouched'].append(second.name)
+
+        def duplicate_slot(data):
+            data['groups'][0]['slots'][second.name] = 'MAIN'
+            data['renames'][1]['target'] = 'Red-1.png'
+            data['ui']['marks'][1][1]['position'] = 1
+
+        def duplicate_group(data):
+            data['groups'].append(dict(data['groups'][0], id='other', order=[], excluded=[loose.name], slots={}))
+            data['untouched'] = []
+
+        changes = {
+            'dropped confirmed photo': drop_mark,
+            'missing rename': lambda data: data['renames'].pop(),
+            'duplicate rename': lambda data: data['renames'].append(data['renames'][0]),
+            'missing UI mark': lambda data: data['ui']['marks'].pop(),
+            'extra UI mark': lambda data: data['ui']['marks'].append([loose.name, {'color': 'Red', 'position': 3}]),
+            'unclassified photo': lambda data: data['untouched'].clear(),
+            'selected and untouched': lambda data: data['untouched'].append(first.name),
+            'selected and excluded': lambda data: data['groups'][0]['excluded'].append(second.name),
+            'slot for unselected photo': lambda data: data['groups'][0]['slots'].update({loose.name: 'PT08'}),
+            'duplicate color group': duplicate_group,
+            'duplicate slot': duplicate_slot,
+        }
+        for label, change in changes.items():
+            bad = deepcopy(order)
+            change(bad)
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    sessions.restore_order(sid, bad, state['revision'])
+                with self.assertRaises(ValueError):
+                    image_zip.make_plan(first.parent, bad, load_json(mapping))
+                with self.assertRaises(ValueError):
+                    rename_files.check_plan(first.parent, bad)
+                if change is not duplicate_slot:
+                    with self.assertRaises(ValueError):
+                        image_zip.make_plan(first.parent, bad, load_json(mapping), slots=external)
+                self.assertEqual(draft.read_bytes(), before)
+        del order['ui']
+        restored = sessions.restore_order(sid, order, state['revision'])
+        rows = {Path(row['source_path']).name: row['position'] for row in restored['files']}
+        self.assertEqual(rows, {first.name: 1, second.name: 2, loose.name: None})
+        override = image_zip.make_plan(first.parent, order, load_json(mapping), slots=external)
+        self.assertEqual({row['slot'] for row in override['entries']}, {'PT02', 'PT03'})
+
+    def test_explicit_v2_slots_must_match_marks_and_renames_before_legacy_packaging(self):
+        from copy import deepcopy
+        from session_v34 import Sessions
+
+        red, manifest, mapping = self.inputs(2)
+        order = load_json(manifest)
+        blue = red.with_name('Blue.png')
+        Image.new('RGB', (3, 2), 'blue').save(blue)
+        order['files'].append({'path': blue.name, 'size': blue.stat().st_size, 'sha256': sha256(blue)})
+        order['groups'][0]['slots'] = {red.name: 'PT01'}
+        order['groups'].append({**order['groups'][0], 'id': 'blue', 'label': 'Blue', 'order': [blue.name]})
+        del order['groups'][1]['slots']
+        order.update(operation='order-and-rename', renames=[
+            {'source': red.name, 'target': 'Red-2.png', 'slot': 'PT01', 'color': 'Red'},
+            {'source': blue.name, 'target': 'Blue-1.png', 'slot': 'MAIN', 'color': 'Blue'}],
+            ui={'marks': [[red.name, {'color': 'Red', 'position': 2}], [blue.name, {'color': 'Blue', 'position': 1}]]})
+        sessions = Sessions(self.workspace)
+        state = sessions.open_root(red.parent)
+        self.activate_product_report()
+        durable_json(mapping, {'Red': ['SYNTH00001'], 'Blue': ['SYNTH00002']})
+        flags = ('--workspace', self.workspace, '--root', red.parent, '--order', manifest, '--mapping', mapping)
+        override = self.base / 'override.json'
+        durable_json(override, {'Red': {red.name: 'MAIN'}, 'Blue': {blue.name: 'PT03'}})
+        for field, value in (('slot', 'MAIN'), ('target', 'Red-1.png'), ('color', 'Blue'), ('ui', 1)):
+            with self.subTest(field=field):
+                wrong = deepcopy(order)
+                if field == 'ui':
+                    wrong['ui']['marks'][0][1]['position'] = value
+                else:
+                    wrong['renames'][0][field] = value
+                durable_json(manifest, wrong)
+                self.assertIn('--slots', self.run_command('workflow_v34.py', 'package', *flags, expect=2)['error'])
+                with self.assertRaisesRegex(ValueError, '槽位'):
+                    sessions.restore_order(state['session_id'], wrong, state['revision'])
+        for options, names in ((('--slots', override), {'SYNTH00001.MAIN.png', 'SYNTH00002.PT03.png'}),
+                               ((), {'SYNTH00001.PT01.png', 'SYNTH00002.MAIN.png'})):
+            if not options:
+                durable_json(manifest, order)
+            packed = self.run_command('workflow_v34.py', 'package', *flags, *options)
+            with ZipFile(Path(packed['zip_output']) / packed['packages'][0]['name']) as archive:
+                self.assertEqual(set(archive.namelist()), names)
+
     def test_compound_color_after_underscore_cannot_disappear_from_slot_output(self):
         report = self.base / 'products.tsv'
         report.write_text('seller-sku\tasin1\nME25-Dark-Blue-S\tSYNTH00001\n', encoding='utf8')

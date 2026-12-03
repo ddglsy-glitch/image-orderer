@@ -14,6 +14,7 @@ from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v33 import Pipeline
 from preparation_v33 import Preparation
+from output_mapping import confirmed_output_id
 from rename_files import export_draft
 from session_v3 import path_key
 from session_v33 import Sessions
@@ -52,7 +53,6 @@ def context(sessions, args, order=None):
                 require(state.get("input_mode") != "selected-files"
                         and path_key(state["root"]) == path_key(order["source_root"]), "补用草稿与清单原图目录或选图范围不一致")
                 sessions.require_replacement_product(state, order.get("product"))
-            require_draft_sku(sessions, state, args)
             scope = manifest_scope(order)
             unchanged = existing and all(order.get(key) == state.get(key) for key in ("files", "product", "catalog_version"))
             if unchanged:
@@ -66,27 +66,26 @@ def context(sessions, args, order=None):
         require(args.session, "需要 --session 或 --order")
         state = sessions.load(args.session)
         legacy.check_draft_root(requested_root, state["root"])
-        require_draft_sku(sessions, state, args)
     return state, action, operation, targets, (order or {}).get("output_root"), scope if order else None, imported
 
 
-def require_draft_sku(sessions, state, args):
+def require_draft_sku(sessions, state, args, selected_ids):
     requested = getattr(args, "sku", None)
     if requested is None or getattr(args, "mapping", None):
         return
     require(state["catalog_version"], catalog_data.CATALOG_REQUIRED)
-    sessions.check_product(state)
+    sessions.check_product(state, selected_ids=selected_ids)
     sessions.draft_mapping_product(state, sessions.catalog(state["catalog_version"]), requested)
 
 
-def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=None):
+def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=None, selected_ids=None):
     if not path:
         return None, None
-    mapping_hash = image_zip.sha256(path)
+    mapping_hash = image_zip.local_input_digest(path)
     workbook = Path(path).suffix.lower() == ".xlsx"
     if workbook or requested is not None:
         require(state["catalog_version"], catalog_data.CATALOG_REQUIRED)
-        sessions.check_product(state)
+        sessions.check_product(state, selected_ids=selected_ids)
         catalog = sessions.catalog(state["catalog_version"])
         mapping_label = "临时 Excel 映射" if workbook else "临时 JSON 映射"
         canonical, exact = sessions.draft_mapping_product(
@@ -171,13 +170,14 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                 with sessions.lock, sessions.lock_session(args.session):
                     state = sessions.load(args.session)
                     legacy.check_draft_root(args.root, state["root"])
-                    require_draft_sku(sessions, state, args)
-                    colors = None
-                    if args.mapping and Path(args.mapping).suffix.lower() == '.xlsx':
+                    colors = selected_ids = None
+                    if args.sku is not None or args.mapping:
                         _, _, selected, _ = pipeline.exports.selection(state, args.color, args.slot)
                         colors = {row['color'] for row in selected}
+                        selected_ids = {row['id'] for row in selected}
+                    require_draft_sku(sessions, state, args, selected_ids)
                     mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku,
-                                                               sheet=args.sheet, colors=colors)
+                                                               sheet=args.sheet, colors=colors, selected_ids=selected_ids)
                     plan = pipeline.exports.prepare(args.session, args.action or "package", colors=args.color, slots=args.slot,
                         output_root=args.output_root, mapping_override=mapping, mapping_path=args.mapping,
                         expected_mapping_sha256=mapping_hash, mapping_sheet=args.sheet)
@@ -220,23 +220,30 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                         scope = {"mode": "colors", "colors": args.color}
                     elif args.all_colors:
                         scope = {"mode": "all", "colors": []}
-                    colors = None
-                    if action != 'organize' and args.mapping and Path(args.mapping).suffix.lower() == '.xlsx':
+                    colors = selected_ids = None
+                    if action != 'organize' and (args.sku is not None or args.mapping):
                         selected_scope = normalize_scope(state['scope'] if scope is None else scope, state, nonempty=True)
-                        colors = {row['color'] for row in state['files']
-                                  if row['position'] is not None and includes(selected_scope, row['color'])}
+                        selected = [row for row in state['files']
+                                    if row['position'] is not None and includes(selected_scope, row['color'])]
+                        colors = {row['color'] for row in selected}
+                        selected_ids = {row['id'] for row in selected}
+                    if args.sku is not None and not args.mapping:
+                        # A confirmation may pin a different report. Check the SKU against the original draft.
+                        draft = sessions.load(state['session_id']) if imported else state
+                        require_draft_sku(sessions, draft, args, selected_ids)
                     mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku,
-                                                               sheet=args.sheet, colors=colors)
+                                                               sheet=args.sheet, colors=colors, selected_ids=selected_ids)
                     plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
                         operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
                         expected_mapping_sha256=mapping_hash, mapping_sheet=args.sheet, scope=scope,
-                        approved_state=state if imported else None)
+                        approved_state=state if imported else None,
+                        expected_output_id=confirmed_output_id(order, args.output_root) if action != "organize" else None)
             result = pipeline.start(plan["preview_id"], background=False) if args.command == "run" else plan
         elif args.command == "retry":
             result = pipeline.retry_package(args.task, background=False)
         elif args.command == "undo":
             job_id, record = legacy.undo_target(sessions.workspace, args.task, args.record)
-            result = pipeline.undo(job_id) if job_id else legacy.undo_rename_record(record)
+            result = pipeline.undo(job_id) if job_id else legacy.undo_rename_record(record, sessions.workspace)
         elif args.command == "export":
             require(args.output, "需要 --output")
             result = export_draft(sessions, args.session, args.output)
