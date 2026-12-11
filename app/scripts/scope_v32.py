@@ -92,12 +92,14 @@ def mapping_for(catalog, product, scope, colors):
     product = catalog_data.resolve_product(catalog, product)
     catalog_data.require_output_catalog(catalog, product, colors=colors)
     rows = [r for r in catalog['records'] if r['spu'] == product]
-    mapping = mapping_for_colors(rows, product, colors)
+    conflicting_columns = catalog_data.conflicting_column_rows(rows, catalog.get('issues', ()),
+                                                              catalog.get('source', {}).get('sha256'))
+    mapping = mapping_for_colors(rows, product, colors, conflicting_columns=conflicting_columns)
     catalog_data.check_output_asins(catalog, mapping, colors)
     return mapping
 
 
-def mapping_for_colors(rows, product, colors):
+def mapping_for_colors(rows, product, colors, *, conflicting_columns=()):
     spelling = catalog_data.color_spelling
     wanted = {spelling(color) for color in colors}
     selected = [row for row in rows if spelling(row['color']) in wanted]
@@ -110,7 +112,9 @@ def mapping_for_colors(rows, product, colors):
     require(product in index['products'], '所选颜色缺少 ASIN 映射')
     mapping = catalog_data.mapping_for(index, product)
     asins = {a for values in mapping.values() for a in values}
-    require(not any(row['asin'] in asins and spelling(row['color']) not in wanted for row in rows),
+    # A failed column comparison stores one arbitrarily chosen value for diagnostics.
+    require(not any(id(row) not in conflicting_columns and row['asin'] in asins
+                    and spelling(row['color']) not in wanted for row in rows),
             '所选 ASIN 同时对应范围外颜色，须先核对冲突')
     return mapping
 

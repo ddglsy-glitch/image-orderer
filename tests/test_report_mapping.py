@@ -1912,6 +1912,35 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         with ZipFile(successful['zip_files'][0]) as archive:
             self.assertEqual(archive.namelist(), ['B000000091.MAIN.jpg'])
 
+    def test_scoped_report_does_not_treat_one_disagreeing_column_as_an_asin_claim(self):
+        source = self.base / 'legacy-columns.csv'
+        source.write_text('SKU,ASIN,ASIN1\nME123-Red-S,B000000001,B000000001\n'
+                          'ME123-Blue-S,B000000002,B000000002\nME123-Gold-S,B000000001,B000000002\n',
+                          encoding='utf8')
+        self.command('catalog', '--source', source)
+        sid = self.open_session('Red', 'Blue', 'Gold')
+        sessions = Sessions(self.workspace)
+        state = sessions.load(sid)
+        sessions.update(sid, {'revision': state['revision'], 'layout': [
+            {**row, 'color': 'Gold', 'position': 1} if row['origin_relative'] == 'Gold.jpg' else row
+            for row in state['files']]})
+        options = ('--session', sid, '--output-root', self.output)
+        for route in ('preview', 'slot-preview'):
+            refused = self.command(route, *options, '--color', 'Gold', expect=2)
+            self.assertIn('无效数据或冲突', refused['error'])
+        for color, asin in [('Red', 'B000000001'), ('Blue', 'B000000002')]:
+            task = self.command('slot-run', *options, '--color', color)
+            with ZipFile(task['zip_files'][0]) as package:
+                self.assertEqual(package.namelist(), [asin + '.MAIN.jpg'])
+                self.assertEqual(package.read(package.namelist()[0]), (self.root / (color + '.jpg')).read_bytes())
+        source.write_text('SKU,ASIN,ASIN1\nME123-Red-S,B000000001,B000000001\n'
+                          'ME123-Gold-S,B000000001,B000000002\n', encoding='utf8')
+        self.command('catalog', '--source', source)
+        change = self.command('switch-preview', '--session', sid)
+        self.command('switch-apply', '--session', sid, '--version', change['version'], '--revision', change['revision'])
+        selected = self.command('preview', *options, '--color', 'Red')
+        self.assertEqual(selected['asin_by_color'], {'Red': ['B000000001']})
+
     def test_incremental_keeps_original_mapping_and_valid_conflict_evidence_until_corrected(self):
         initial = self.report_preview('original-mappings', [
             ('ME123-Red-S', 'B000000001'), ('ME456-Blue-S', 'B000000002'),

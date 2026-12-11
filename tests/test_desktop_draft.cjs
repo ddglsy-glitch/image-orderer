@@ -368,6 +368,33 @@ test('ending a conflicting draft retains changes when canceled and accurately re
   assert.equal(h.$('draft-save-conflict').hidden, true);
 });
 
+test('ending a saved draft releases navigation even while the recent list is unavailable', async () => {
+  let rejectList, warning;
+  const ended = [];
+  const h = fixture(async route => {
+    assert.equal(route, '/api/recent?details=1');
+    return new Promise((resolve, reject) => { rejectList = reject; });
+  });
+  h.context.window.desktopDraft = {ended: async id => ended.push(id)};
+  const list = h.$('recent');
+  list.innerHTML = 'existing drafts';
+  list.querySelector = () => warning;
+  list.append = item => { warning = item; };
+  h.context.setSession(draft());
+  const leaving = h.$('end-session').onclick();
+  await tick();
+  assert.deepEqual(ended, ['draft']);
+  assert.equal(h.S.session, null);
+  assert.equal(h.context.mayReceiveDrop(), true);
+  assert.match(h.notes.at(-1), /本次已保存/);
+  rejectList(Error('temporary list failure'));
+  await leaving;
+  await tick();
+  assert.equal(list.innerHTML, 'existing drafts');
+  assert.match(warning.textContent, /最近任务暂未刷新.*temporary list failure/);
+  assert.match(h.notes.at(-1), /本次已保存/);
+});
+
 function nativeClose(h) {
   const messages = [];
   h.context.closeBridge = {
@@ -748,6 +775,47 @@ test('desktop Exit identifies only its own window and can close that window afte
   await close.request('this-window');
   assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result', request_id:'this-window', approved:true});
   assert.deepEqual(requests, ['/api/exit']);
+});
+
+test('preview and export wait for the requested color selection, including either save failure', async () => {
+  for (const failedAttempt of [1, 2]) {
+    let saves = 0, revision = 1;
+    const plans = [];
+    const h = fixture(async (route, body) => {
+      if (route === '/api/save') {
+        if (++saves === failedAttempt) throw Error('草稿暂时无法写入');
+        return {revision:++revision, content_revision:revision};
+      }
+      if (route === '/api/preview') {
+        plans.push(body.scope);
+        throw Error('已收到合成预览');
+      }
+      assert.fail('Unexpected request ' + route);
+    });
+    h.context.setSession(draft());
+    h.S.files.push({...h.S.files[0], id:'blue', color:'Blue'});
+    h.S.dirty = 1;
+    h.context.palette = () => ['Red','Blue'];
+    h.context.colorRows = color => h.S.files.filter(f => f.color === color);
+    h.context.M.sameColor = (a,b) => a === b;
+    h.context.changed = () => { h.S.dirty++; };
+    let downloads = 0;
+    h.context.fetch = () => { downloads++; throw Error('Unexpected export'); };
+    vm.runInContext(section('let scopeQueue=', "$('scope-mode').onchange"), h.context);
+    vm.runInContext(section('async function saveOrderDownload(', 'function library('), h.context);
+    const selection = {mode:'colors', colors:['Red']};
+    await Promise.all([
+      assert.rejects(h.context.setScope(selection), /草稿暂时无法写入/),
+      assert.rejects(h.context.preview('organize'), /草稿暂时无法写入/),
+      assert.rejects(h.context.downloadOrder(false), /草稿暂时无法写入/),
+    ]);
+    assert.equal(plans.length, 0);
+    assert.equal(downloads, 0);
+    assert.equal(h.S.scope.mode, failedAttempt === 1 ? 'all' : 'colors');
+    await h.context.setScope(selection);
+    await assert.rejects(h.context.preview('organize'), /已收到合成预览/);
+    assert.deepEqual(plans, [selection]);
+  }
 });
 
 test('ordinary output preview uses the CLI shared default set after the page loaded', async () => {

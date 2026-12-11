@@ -17,6 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 import picture_move
 from image_zip import InputError, load_json, sha256
 from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
 from rename_files import apply_plan, undo
 from session_v3 import identity
 from session_v34 import Sessions
@@ -46,6 +47,54 @@ class OriginalMoveIdentityTests(unittest.TestCase):
                    'source, target = map(Path, sys.argv[1:])', statement]
         return subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', '\n'.join(command), *map(str, paths)],
                               capture_output=True, text=True, encoding='utf-8', timeout=15)
+
+    def test_suffix_undo_respects_later_batches_that_reuse_the_same_names(self):
+        root, photos = self.photos('suffix-history')
+        sources = [path.rename(root / (color + '-1.png')) for path, color in zip(photos, ('Red', 'Blue'))]
+        original_ids = {path: identity(path) for path in sources}
+        sid = self.sessions.open_root(root)['session_id']
+        prep = Preparation(self.sessions, self.pipeline)
+
+        def add_suffix():
+            plan = prep.prepare('suffix', root=root, suffix='-')
+            return prep.start(plan['preview_id'], background=False)['task_id']
+
+        first = add_suffix()
+        plan = self.pipeline.prepare(sid, 'organize')
+        middle = self.pipeline.start(plan['preview_id'], background=False)['task_id']
+        for newer in (None, 'suffix'):
+            last = add_suffix() if newer else None
+            before = self.sessions.load(sid)
+            with self.assertRaisesRegex(InputError, '先撤销较新'):
+                prep.undo(first)
+            self.assertEqual(prep.task(first)['status'], 'renamed')
+            self.assertEqual(before, self.sessions.load(sid))
+            if last:
+                prep.undo(last)
+        self.pipeline.undo(middle)
+        self.assertEqual(prep.undo(first)['status'], 'undone')
+        self.assertEqual({path: identity(path) for path in sources}, original_ids)
+
+    def test_old_page_undo_cannot_consume_a_later_rename_back_to_the_initial_name(self):
+        root, photos = self.photos('legacy-history')
+
+        def rename_batch(name, pairs):
+            manifest = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                        'operation': 'rename-only', 'folder_name': root.name,
+                        'files': [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                                  for path in root.iterdir()],
+                        'renames': [{'source': old, 'target': new} for old, new in pairs]}
+            return apply_plan(root, manifest, self.home / name)[0]
+
+        pairs = [(path.name, 'renamed-' + path.name) for path in photos]
+        first = rename_batch('first', pairs)
+        second = rename_batch('second', [(new, old) for old, new in pairs])
+        with self.assertRaisesRegex(InputError, '先撤销较新'):
+            undo(first)
+        self.assertEqual(load_json(first)['status'], 'applied')
+        self.assertEqual(undo(second)['status'], 'undone')
+        self.assertEqual(undo(first)['status'], 'undone')
+        self.assertEqual(set(root.iterdir()), set(photos))
 
     def displace(self, source, held):
         expected = identity(source)

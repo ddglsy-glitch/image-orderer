@@ -512,7 +512,7 @@ async function preview(action, advanced = false) {
   requireOutputProduct(action);
   busy(true, '正在预检文件名、位置和 ASIN…');
   try {
-    await scopeQueue.catch(() => {});
+    await scopeQueue;
     if (S.scope.mode === 'colors' && !S.scope.colors.length) throw Error('请至少选择一个处理颜色');
     if (!advanced && S.files.some(f => M.allows(S.scope, f.color) && f.position !== null && S.failed.has(f.id)))
       throw Error('有入槽图片无法预览，请移到额外区或检查原文件');
@@ -614,7 +614,7 @@ async function saveOrderDownload(response, fallbackName) {
 async function downloadOrder(confirmed) {
   const session = S.session, preview = confirmed ? S.preview : null;
   if (!session) throw Error('请先选择图片目录');
-  await scopeQueue.catch(()=>{});
+  await scopeQueue;
   await flush();
   if (S.session !== session || S.saved !== S.dirty) throw Error('页面数据已过期，请重新载入任务');
   if (confirmed) {
@@ -1081,6 +1081,32 @@ function renderScope(){
  $('scope-summary').textContent=S.scope.mode==='all'?'本次处理全部颜色；额外图按原规则归档。':S.scope.colors.length?'本次仅处理：'+S.scope.colors.join('、')+'。其他颜色只读，原图与额外图保持原处。':'请勾选本次处理的颜色。';
 }
 let scopeQueue=Promise.resolve();
-function setScope(next){scopeQueue=scopeQueue.catch(()=>{}).then(async()=>{if(S.working)throw Error('请等待文件操作完成');await flush();if(next.mode==='colors'){const known=palette();for(const color of next.colors)if(known.some(c=>M.sameColor(c,color))&&!colorRows(color).length&&!S.extra.some(c=>M.sameColor(c,color)))S.extra.push(color);}S.scope=next;S.history=[];S.checked.clear();changed();render();await flush();});return scopeQueue;}
+function setScope(next) {
+  const pending = scopeQueue.catch(() => {}).then(async () => {
+    if (S.working) throw Error('请等待文件操作完成');
+    await flush();
+    if (next.mode === 'colors') {
+      const known = palette();
+      for (const color of next.colors) {
+        if (known.some(c => M.sameColor(c,color)) && !colorRows(color).length && !S.extra.some(c => M.sameColor(c,color)))
+          S.extra.push(color);
+      }
+    }
+    S.scope = next;
+    S.history = [];
+    S.checked.clear();
+    changed();
+    render();
+    await flush();
+  });
+  scopeQueue = pending;
+  pending.catch(() => {
+    if (scopeQueue === pending) {
+      scopeQueue = Promise.resolve();
+      render(); // Reset the controls if the preceding layout could not be saved.
+    }
+  });
+  return pending;
+}
 $('scope-mode').onchange=guarded(e=>setScope({mode:e.target.value,colors:[]}));
 $('scope-colors').onchange=guarded(()=>setScope({mode:'colors',colors:[...$('scope-colors').querySelectorAll('input:checked')].map(el=>el.dataset.scopeColor)}));

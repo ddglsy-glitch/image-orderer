@@ -365,6 +365,18 @@ def _claim_key(row, source):
     return row.get('source_sha256', source), row['source_row'], row['seller_sku'], row['asin']
 
 
+def conflicting_column_rows(records, issues, source):
+    """Identify rows where the displayed SKU or ASIN came from disagreeing columns."""
+    def key(row):
+        return _claim_key(row, source) + (row.get('source_sheet'),)
+
+    conflicts = {key(issue) for issue in issues if 'conflicting_columns' in issue['reasons']}
+    if not conflicts:
+        return set()
+    return {id(row) for row in records if not row['usable'] and not row.get('sku_conflict_asin_claim')
+            and key(row) in conflicts}
+
+
 def _recorded_sku_conflict_claims(catalog):
     report = catalog.get('source', {})
     digest = report.get('sha256')
@@ -411,7 +423,8 @@ def report_conflicts(records, products, *, historical_claims=(), source=None):
     return conflicts
 
 
-def usable_mapping_count(records, products, *, selected_colors=None, conflict_claims=(), omitted_variants=()):
+def usable_mapping_count(records, products, *, selected_colors=None, conflict_claims=(), omitted_variants=(),
+                         conflicting_columns=()):
     from scope_v32 import mapping_for_colors
 
     rows_by_product = defaultdict(list)
@@ -434,7 +447,7 @@ def usable_mapping_count(records, products, *, selected_colors=None, conflict_cl
                 continue
             if info['blocked']:
                 try:
-                    mapping_for_colors(rows_by_product[product], product, [color])
+                    mapping_for_colors(rows_by_product[product], product, [color], conflicting_columns=conflicting_columns)
                 except InputError:
                     continue
             count += 1
@@ -648,6 +661,7 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
     index = build_index(records)
     require(usable_mapping_count(records, index["products"], selected_colors=incoming_colors,
                                  conflict_claims=conflict_claims,
+                                 conflicting_columns=conflicting_column_rows(records, issues, source_hash),
                                  omitted_variants=omitted_variant_issues(records, issues) if incremental else ()),
             NO_USABLE_INCREMENTAL_MAPPINGS if incremental else NO_USABLE_MAPPINGS)
     # Cleaner schema participates in the version: upgrading normalization never mutates an old snapshot.

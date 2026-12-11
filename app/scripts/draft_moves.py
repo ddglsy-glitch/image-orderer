@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 from stat import S_ISREG
 
-from image_zip import PHOTO_EXT, _relative_source_path, load_json, require
+from image_zip import PHOTO_EXT, InputError, _relative_source_path, load_json, require
 from path_identity import in_named_tree, in_namespace_of
 from session_v3 import archive_directory, check_file, recorded_archive_root
 
@@ -94,7 +94,7 @@ def _committed_records(workspace, root):
             recorded = [(entry['old'], entry['new'], _fingerprint(entry)) for entry in record['entries']]
             expected = [(row['source'], row['destination'], _fingerprint(row)) for row in plan['rows']]
             if recorded == expected:
-                yield owner, record
+                yield owner, {**record, 'created_at': record.get('created_at') or task.get('created_at')}
         except (OSError, ValueError, KeyError, TypeError):
             continue
 
@@ -214,6 +214,28 @@ def _parent_archive_path(root, path, *, include_container=False):
             if parts and re.fullmatch(r'v3-[0-9a-f]{24}', parts[0]):
                 return True
     return False
+
+
+def require_latest_rename(workspace, root, job_id, started, entries):
+    """A later batch may have brought the same original back to an earlier spelling."""
+    if workspace is None or not started:
+        return
+    affected = {_fingerprint(row) for row in entries if Path(row['old']).name != Path(row['new']).name}
+    if not affected:
+        return
+    for _, record in _committed_records(workspace, root):
+        other = record.get('job_id') or record.get('task_id')
+        later = record.get('created_at')
+        if (other == job_id or record['status'] != 'applied' or not isinstance(later, str) or later <= started
+                or not isinstance(record.get('entries'), list)):
+            continue
+        for row in record['entries']:
+            try:
+                tracked = _fingerprint(row) in affected and Path(row['old']).name != Path(row['new']).name
+            except (KeyError, TypeError, ValueError):
+                continue
+            if tracked:
+                raise InputError(f"图片已有后续改名，请先撤销较新批次：{other or row['new']}")
 
 
 def _move_index(sessions, root, fingerprints):

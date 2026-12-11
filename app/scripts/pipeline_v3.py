@@ -245,6 +245,8 @@ def transition(record, record_path, destination, *, fault_after=None):
         moving = {path_key(current) for _, current in locations}
         for entry, current in locations:
             desired = Path(entry[destination])
+            if destination == 'old' and record['status'] == 'applied':
+                require(str(current) == entry['new'], f'图片已有后续改名，请先撤销较新批次：{current}')
             check_scope(entry, current, desired)
             require(not (desired.exists() or desired.is_symlink()) or path_key(desired) in moving,
                     f"目标名称已被其他文件占用：{desired}")

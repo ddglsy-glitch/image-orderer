@@ -743,7 +743,8 @@ $('end-session').onclick = guarded(async () => {
     $('more-actions').open = false;
     renderResult(); render();
     window.scrollTo({top:0});
-    await recent(); notice(conflict ? '本次已结束，可以拖入下一款。' : '本次已保存，可以拖入下一款。');
+    void recent(true);
+    notice(conflict ? '本次已结束，可以拖入下一款。' : '本次已保存，可以拖入下一款。');
   } finally { nativeDrop.busy = false; busy(false); render(); }
 });
 

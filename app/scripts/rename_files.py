@@ -444,6 +444,8 @@ def _transition(root, record, record_path, destination, *, fault_after=None):
         moving = {current.casefold() for _, current in locations}
         for entry, current in locations:
             desired = entry[destination]
+            if destination == 'old' and record['status'] == 'applied':
+                require(current == entry['new'], f'图片已有后续改名，请先撤销较新批次：{current}')
             if current != desired:
                 require_movable_picture(root / current)
             require(not ((root / desired).exists() or (root / desired).is_symlink()) or desired.casefold() in moving,
@@ -664,8 +666,10 @@ def _undo(root, record_path):
     previous = rebind_order(original, {})
     restored = bind_renamed_files(previous, record["entries"], "old")
     if record['status'] == 'applied':
+        from draft_moves import require_latest_rename
         workspace = record_path.parents[2] if record_path.parent.parent.name == 'tasks' else None
         require_recovered_sources(workspace, [root], excluding=record_path.parent.name)
+        require_latest_rename(workspace, root, record_path.parent.name, record.get('created_at'), record['entries'])
     for row in record["entries"]:
         for value in (row["old"], row["new"], row.get("temporary")):
             if value:

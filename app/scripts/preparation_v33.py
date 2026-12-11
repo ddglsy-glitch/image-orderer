@@ -13,6 +13,7 @@ from pathlib import Path
 
 import image_zip
 import task_journal
+from draft_moves import require_latest_rename
 from image_zip import InputError, confirmed_preview, load_json, require, sha256
 from path_identity import in_namespace_of, inside_any, local_input_path, location_key
 from picture_move import hold_directory, remove_empty_directory_verified, remove_file_verified
@@ -779,7 +780,7 @@ class Preparation:
         record = {'format': 'glassbox-suffix-record', 'format_version': 3, 'status': 'prepared', 'task_id': plan['task_id'],
                   'allowed_roots': plan['sources'], 'entries': [dict(id=r['id'], old=r['source'], new=r['destination'],
                   temporary=None, **{k: r[k] for k in ('size', 'sha256', 'file_id')}) for r in plan['rows']],
-                  'states_before': states_before, 'suffix_root_id': plan['suffix_root_id']}
+                  'states_before': states_before, 'suffix_root_id': plan['suffix_root_id'], 'created_at': now()}
         record_file = job / 'rename-record.json'
         durable_json(record_file, record)
         transitioned = False
@@ -843,6 +844,8 @@ class Preparation:
             require(record['status'] in {'applied', 'moving', 'needs-recovery'}, '本批未改名或已经撤销')
             if record['status'] == 'applied':
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
+                require_latest_rename(self.sessions.workspace, Path(plan['destination']), job_id,
+                                      record.get('created_at') or task.get('created_at'), record['entries'])
             # Older failed preflights attempted a rollback even before the first staging move.
             # Every actual move recorded its temporary path before touching an original.
             never_staged = (record['status'] == 'needs-recovery' and record.get('error') and record.get('recovery_error')
