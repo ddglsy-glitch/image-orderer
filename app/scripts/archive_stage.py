@@ -14,6 +14,7 @@ import zipfile
 
 import image_zip
 from image_zip import load_json, require, sha256
+from path_identity import local_input_path
 from picture_move import open_stable_reader, remove_empty_directory_verified, remove_file_verified
 from rename_files import durable_json
 from task_journal import file_claim as cleanup_claim
@@ -24,11 +25,18 @@ PAYLOAD = 'payload'
 DESCRIPTOR_BYTES = 16  # ZIP32 signature, CRC and compressed/uncompressed sizes.
 
 
+def output_entry(path):
+    """Admit a generated entry before probing or opening its filesystem target."""
+    path = Path(path).absolute()
+    require(local_input_path(path) == path, '成品路径指向其他位置：' + str(path))
+    return path
+
+
 def cleanup_candidates(output_root, token, *, prefix='.building-zip-'):
-    stage = Path(output_root) / (prefix + token)
+    stage = output_entry(Path(output_root) / (prefix + token))
     candidates = [stage] if stage.exists() or stage.is_symlink() else []
     return candidates + [path for suffix in ('-retired-*', '-init-*')
-                         for path in stage.parent.glob(stage.name + suffix) if (path / OWNER).is_file()]
+                         for path in stage.parent.glob(stage.name + suffix) if output_entry(path / OWNER).is_file()]
 
 
 def archive_names(product, count):
@@ -43,7 +51,7 @@ def split_entries(entries):
 
 
 def verify_zip(path, entries):
-    require(path.resolve() == path and path.is_file() and path.stat().st_size < image_zip.MAX_BYTES,
+    require(output_entry(path).is_file() and path.stat().st_size < image_zip.MAX_BYTES,
             'ZIP 不存在、已越界或超过大小限制：' + str(path))
     try:
         with zipfile.ZipFile(path) as archive:
@@ -141,20 +149,22 @@ def partial_file_identity(stat):
 
 
 def require_partial_identity(path, expected):
-    require(path.is_file() and not path.is_symlink() and path.resolve() == path
+    require(output_entry(path).is_file() and not path.is_symlink()
             and partial_file_identity(path.lstat()) == expected,
             '临时输出文件身份已变化，已保留：' + str(path))
 
 
 @contextmanager
 def create_partial(path, *, preparation_root=None, record_temporary=None, init_prefix='.slot-partial-init-'):
+    output_entry(path)
     if record_temporary is None:
         with path.open('xb') as stream:
             yield stream, None
         return
 
     # The canonical path is populated only after its owner is durably recorded.
-    folder = Path(mkdtemp(prefix=init_prefix, dir=preparation_root))
+    parent = output_entry(preparation_root) if preparation_root is not None else None
+    folder = Path(mkdtemp(prefix=init_prefix, dir=parent))
     folder_id = partial_file_identity(folder.lstat())
     private = folder / 'unpublished'
     owned = None
@@ -173,7 +183,7 @@ def create_partial(path, *, preparation_root=None, record_temporary=None, init_p
         # Nothing here is required for recovery. Never recursively remove a
         # scratch directory, since it may now contain other files.
         try:
-            if folder.resolve() == folder and partial_file_identity(folder.lstat()) == folder_id:
+            if local_input_path(folder) == folder and partial_file_identity(folder.lstat()) == folder_id:
                 if owned is not None and private.exists():
                     require_partial_identity(private, owned)
                     private.unlink()
@@ -187,6 +197,7 @@ def create_partial(path, *, preparation_root=None, record_temporary=None, init_p
 
 
 def write_zip(path, entries, resolve_source, *, preparation_root=None, record_temporary=None):
+    output_entry(path)
     partial = path.with_suffix('.zip.partial')
     with create_partial(partial, preparation_root=preparation_root, record_temporary=record_temporary) as (output, owned):
         try:
@@ -201,11 +212,12 @@ def write_zip(path, entries, resolve_source, *, preparation_root=None, record_te
     verify_zip(partial, entries)
     if owned is not None:
         require_partial_identity(partial, owned)
-    require(not path.exists() and not path.is_symlink(), 'ZIP 输出名已存在：' + str(path))
+    require(not output_entry(path).exists() and not path.is_symlink(), 'ZIP 输出名已存在：' + str(path))
     partial.rename(path)
 
 
 def verify_image(path, row):
+    path = local_input_path(path)
     require(path.stat().st_size == row['size'] and sha256(path) == row['sha256'],
             '已有 ASIN 图片与本批不同，已保留：' + str(path))
 
@@ -249,22 +261,22 @@ def write_image(path, row, resolve_source, *, preparation_root, record_temporary
             fsync(output.fileno())
     verify_image(partial, row)
     require_partial_identity(partial, owned)
-    require(not path.exists() and not path.is_symlink(), 'ASIN 图片输出名已存在：' + str(path))
+    require(not output_entry(path).exists() and not path.is_symlink(), 'ASIN 图片输出名已存在：' + str(path))
     partial.rename(path)
 
 
 def file_fingerprint(path):
-    stat = path.stat()
+    stat = local_input_path(path).stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def verified_file_receipt(path, verify):
     """Bind a cleanup verifier's approval to the opened file and its exact bytes."""
-    with open_stable_reader(path) as stream:
+    with open_stable_reader(output_entry(path)) as stream:
         info = fstat(stream.fileno())
         fingerprint = file_fingerprint(path)
         error = '核验期间临时文件已变化，已保留：' + str(path)
-        require(S_ISREG(info.st_mode) and path.resolve() == path
+        require(S_ISREG(info.st_mode) and local_input_path(path) == path
                 and fingerprint[:4] == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), error)
         verify(path)
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -274,9 +286,9 @@ def verified_file_receipt(path, verify):
 
 
 def direct_children(folder):
-    require(folder.is_dir() and folder.resolve() == folder, '目录不是本批的实际目录：' + str(folder))
+    require(local_input_path(folder) == folder and folder.is_dir(), '目录不是本批的实际目录：' + str(folder))
     children = list(folder.iterdir())
-    require(all(path.resolve() == path for path in children), '目录包含外部链接：' + str(folder))
+    require(all(local_input_path(path) == path for path in children), '目录包含外部链接：' + str(folder))
     return children
 
 
@@ -300,8 +312,11 @@ def verified_delivery(folder, expected):
 
 
 def archive_report(folder, expected):
-    return [{'name': name, 'images': len(entries), 'bytes': (folder / name).stat().st_size,
-             'sha256': sha256(folder / name)} for name, entries in expected.items()]
+    report = []
+    for name, entries in expected.items():
+        path = output_entry(folder / name)
+        report.append({'name': name, 'images': len(entries), 'bytes': path.stat().st_size, 'sha256': sha256(path)})
+    return report
 
 
 class VerifiedStage:
@@ -398,13 +413,13 @@ class VerifiedStage:
 
     def _retire(self, contents):
         retired = self.stage.with_name(self.stage.name + '-retired-' + uuid.uuid4().hex)
-        require(retired.resolve() == retired and not retired.exists(), '清理目录已被占用：' + str(retired))
+        require(not output_entry(retired).exists(), '清理目录已被占用：' + str(retired))
         self.stage.rename(retired)
         self._remove_retired(retired, contents)
 
     def discard(self):
         self.reclaim_retired()
-        if self.stage.exists() or self.stage.is_symlink():
+        if output_entry(self.stage).exists() or self.stage.is_symlink():
             self._retire(self._inspect(self.stage))
 
     def _create(self):
@@ -412,12 +427,12 @@ class VerifiedStage:
             prepared = Path(directory)
             durable_json(prepared / OWNER, self.owner)
             self._content_path(prepared).mkdir(parents=True)
-            require(not self.stage.exists() and not self.stage.is_symlink(), '临时输出目录已被占用：' + str(self.stage))
+            require(not output_entry(self.stage).exists() and not self.stage.is_symlink(), '临时输出目录已被占用：' + str(self.stage))
             prepared.rename(self.stage)
 
     def _reclaim_or_create(self):
         self.reclaim_retired()
-        if self.stage.exists() or self.stage.is_symlink():
+        if output_entry(self.stage).exists() or self.stage.is_symlink():
             contents = self._inspect(self.stage)
             if contents.keys() == self.expected.keys():
                 return True
@@ -429,7 +444,7 @@ class VerifiedStage:
         # Hash large files before taking the workspace-wide draft evidence lock.
         approved = delivery_fingerprint(self.payload, self.payload_directory)
         require(self._inspect(self.stage).keys() == self.expected.keys(), '临时输出清单与本批不同，已保留')
-        require(folder.resolve() == folder and not folder.is_symlink() and not folder.exists(),
+        require(local_input_path(folder) == folder and not folder.is_symlink() and not folder.exists(),
                 '本批输出目录已存在，不能覆盖')
         if packages is not None:
             require(archive_report(self.payload, self.expected) == packages, '暂存 ZIP 与本次交付回执不同，已保留')

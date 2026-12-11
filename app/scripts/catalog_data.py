@@ -29,7 +29,7 @@ IMPLICIT_SKU_COLUMNS_SCHEMA = 11
 CHILD_ASIN_SCHEMA = 5
 IMPLICIT_ASIN_COLUMNS_SCHEMA = 9
 XLSX_DIMENSIONS_SCHEMA = 10
-INCREMENTAL_SCHEMA = 3
+INCREMENTAL_SCHEMA = 4
 NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
 NO_USABLE_INCREMENTAL_MAPPINGS = "增量报告没有可用的款号颜色映射，请核对问题行或冲突。原有效报告保留"
 SKU_HEADERS = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
@@ -187,12 +187,12 @@ def require_child_asin_header(headers, asin_column):
             "报告已有明确的子 ASIN 列，请选择子 ASIN 列")
 
 
-def clean_selected_rows(headers, rows, sku_column, asin_column):
+def clean_selected_rows(headers, rows, sku_column, asin_column, *, defer_variants=False):
     require(type(sku_column) is int and type(asin_column) is int and sku_column != asin_column
             and all(0 <= i < len(headers) for i in (sku_column, asin_column)),
             "SKU 与子 ASIN 必须选择两个不同的有效列")
     require_child_asin_header(headers, asin_column)
-    return _clean_column_rows(rows, [sku_column], [asin_column])
+    return _clean_column_rows(rows, [sku_column], [asin_column], defer_variants=defer_variants)
 
 
 def clean_report(source):
@@ -223,7 +223,7 @@ def clean_rows(headers, rows):
     return _clean_column_rows(rows, sku_columns, asin_columns)
 
 
-def _clean_column_rows(rows, sku_columns, asin_columns):
+def _clean_column_rows(rows, sku_columns, asin_columns, *, defer_variants=False):
     records, issues = [], []
     sku_asins = defaultdict(set)
     for number, cells in rows:
@@ -258,7 +258,8 @@ def _clean_column_rows(rows, sku_columns, asin_columns):
             if entry["usable"] and entry["spu"]:
                 entry["sku_conflict_asin_claim"] = True
             flag_catalog_row(entry, issues, "sku_multiple_asins")
-    flag_ambiguous_variants(records, issues)
+    if not defer_variants:
+        flag_ambiguous_variants(records, issues)
     return records, issues
 
 
@@ -273,6 +274,46 @@ def flag_ambiguous_variants(records, issues):
     for row in records:
         if row["usable"] and row["seller_sku"] in ambiguous:
             flag_catalog_row(row, issues, "ambiguous_color_variant")
+
+
+def reconsider_variant_rows(records, issues, source, sheet=None):
+    """Reopen only rows whose sole failure depends on other colors in the same report."""
+    if not any("ambiguous_color_variant" in issue["reasons"] for issue in issues):
+        return issues
+
+    def key(row):
+        same_source = row.get("source_sha256", source) == source
+        return _claim_key(row, source) + (row.get("source_sheet", sheet if same_source else None),)
+
+    reasons = defaultdict(set)
+    for issue in issues:
+        reasons[key(issue)].update(issue["reasons"])
+    reopened = set()
+    for row in records:
+        identity = key(row)
+        if (not row["usable"] and reasons.get(identity) == {"ambiguous_color_variant"}
+                and row.get("source_cleaner_schema", 0) >= ASCII_ASIN_SCHEMA
+                and row["spu"] == standard_sku_product(row["seller_sku"])
+                and row["color"] == sku_color(row["seller_sku"], row["spu"])):
+            row["usable"] = True
+            reopened.add(identity)
+    return [issue for issue in issues if key(issue) not in reopened]
+
+
+def omitted_variant_issues(records, issues):
+    # Earlier increments could retain the diagnosis without keeping an ASIN in the index.
+    variants = [issue for issue in issues if issue["reasons"] == ["ambiguous_color_variant"]]
+    if not variants:
+        return []
+    recorded = {(row["seller_sku"], row["asin"]) for row in records}
+    return [issue for issue in variants if (issue["seller_sku"], issue["asin"]) not in recorded]
+
+
+def variant_product_color(issue):
+    sku = issue["seller_sku"]
+    product = standard_sku_product(sku)
+    spelling = color_spelling(sku_color(sku, product) or "") if product else ""
+    return product, spelling
 
 
 def catalog_color_order(label):
@@ -370,13 +411,15 @@ def report_conflicts(records, products, *, historical_claims=(), source=None):
     return conflicts
 
 
-def usable_mapping_count(records, products, *, selected_colors=None, conflict_claims=()):
+def usable_mapping_count(records, products, *, selected_colors=None, conflict_claims=(), omitted_variants=()):
     from scope_v32 import mapping_for_colors
 
     rows_by_product = defaultdict(list)
     for row in records:
         rows_by_product[row["spu"]].append(row)
     conflicted_asins = catalog_asin_conflicts([*records, *conflict_claims])
+    missing_colors = {variant_product_color(issue) for issue in omitted_variants}
+    missing_asins = {issue["asin"] for issue in omitted_variants}
     count = 0
     for product, info in products.items():
         colors = info["colors"]
@@ -386,7 +429,8 @@ def usable_mapping_count(records, products, *, selected_colors=None, conflict_cl
                 continue
             colors = [color for color in colors if color_spelling(color) in wanted]
         for color in colors:
-            if any(asin in conflicted_asins for asin in info['colors'][color]):
+            if (product, color_spelling(color)) in missing_colors or any(
+                    asin in conflicted_asins or asin in missing_asins for asin in info['colors'][color]):
                 continue
             if info['blocked']:
                 try:
@@ -497,7 +541,7 @@ def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_colu
             sku_column, asin_column = report_columns(headers, sku_column, asin_column)
             require(sku_column is not None, "无法唯一识别增量报告的 SKU 列，请用 --sku-column 指定列索引（从 0 开始）")
             require(asin_column is not None, "无法唯一识别增量报告的子 ASIN 列，请用 --asin-column 指定列索引（从 0 开始）")
-            records, issues = clean_selected_rows(headers, rows, sku_column, asin_column)
+            records, issues = clean_selected_rows(headers, rows, sku_column, asin_column, defer_variants=True)
         selection = {"sheet": sheet or (sheets[0] if sheets else None), "sku_column": sku_column, "asin_column": asin_column}
     else:
         require(all(value is None for value in (sheet, sku_column, asin_column)), "请选择 report-preview 预览报告字段，或使用 catalog --incremental")
@@ -549,19 +593,14 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
             origin["source_sheet"] = selection["sheet"]
         for item in [*records, *issues]:
             item.update(origin)
-        incoming_colors = defaultdict(set)
         replacements = defaultdict(list)
         for row in records:
             if row["usable"] and row["spu"]:
                 replacements[row["seller_sku"]].append(row)
-                incoming_colors[row["spu"]].add(color_spelling(row["color"]))
         require(replacements, NO_USABLE_INCREMENTAL_MAPPINGS)
         # Invalid changes never replace a mapping. Their verified duplicate-SKU
         # claims can still change whether the ASIN is safe for another color.
         incoming_claims = {(row["seller_sku"], row["asin"]): row for row in records if row.get("sku_conflict_asin_claim")}
-        retained_claims = [row for row in old.get("sku_conflict_asin_claims", ())
-                           if row["seller_sku"] not in replacements and (row["seller_sku"], row["asin"]) not in incoming_claims]
-        conflict_claims = [*retained_claims, *incoming_claims.values()]
         combined = defaultdict(list)
         previous_source = old["source"]
         previous_claims = _recorded_sku_conflict_claims(old)
@@ -580,8 +619,27 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
                 if _claim_key(inherited, previous_source.get("sha256")) in previous_claims:
                     inherited["sku_conflict_asin_claim"] = True
             combined[row["seller_sku"]].append(inherited)
+        previous_issues = reconsider_variant_rows(
+            chain.from_iterable(combined.values()), old["issues"], previous_source["sha256"],
+            (previous_source.get("selection") or {}).get("sheet"))
+        tentative = {**combined, **replacements}
+        ambiguous = ambiguous_color_variants((row["seller_sku"], row["spu"])
+                    for group in tentative.values() for row in group if row["usable"] and row["spu"])
+        # An ambiguous incoming change cannot overwrite the earlier ASIN for the same SKU.
+        for sku in [sku for sku in replacements if sku in ambiguous and sku in combined]:
+            for row in replacements.pop(sku):
+                flag_catalog_row(row, issues, "ambiguous_variant_update_kept_previous")
+        retained_claims = [row for row in old.get("sku_conflict_asin_claims", ())
+                           if row["seller_sku"] not in replacements and (row["seller_sku"], row["asin"]) not in incoming_claims]
+        conflict_claims = [*retained_claims, *incoming_claims.values()]
         retained = (row for sku, group in combined.items() if sku not in replacements for row in group)
-        issues = retained_row_issues(old, chain(retained, retained_claims)) + issues
+        issues = retained_row_issues({**old, "issues": previous_issues}, chain(retained, retained_claims)) + issues
+        issues.extend(issue for issue in omitted_variant_issues(old["records"], old["issues"])
+                      if issue["seller_sku"] not in replacements)
+        incoming_colors = defaultdict(set)
+        for group in replacements.values():
+            for row in group:
+                incoming_colors[row["spu"]].add(color_spelling(row["color"]))
         combined.update(replacements)
         records = [row for group in combined.values() for row in group]
         flag_ambiguous_variants(records, issues)
@@ -589,7 +647,8 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
                        for item in issues}.values())
     index = build_index(records)
     require(usable_mapping_count(records, index["products"], selected_colors=incoming_colors,
-                                 conflict_claims=conflict_claims),
+                                 conflict_claims=conflict_claims,
+                                 omitted_variants=omitted_variant_issues(records, issues) if incremental else ()),
             NO_USABLE_INCREMENTAL_MAPPINGS if incremental else NO_USABLE_MAPPINGS)
     # Cleaner schema participates in the version: upgrading normalization never mutates an old snapshot.
     previous = old.get("version", "") if incremental else ""
@@ -775,6 +834,11 @@ def require_output_catalog(catalog, product, *, colors=None):
     selected = [(product, row["color"], row["asin"]) for row in rows
                 if wanted is None or color_spelling(row["color"]) in wanted]
     selected_asins = {asin for _, _, asin in selected}
+    for issue in omitted_variant_issues(catalog["records"], catalog.get("issues", ())):
+        other, spelling = variant_product_color(issue)
+        if (other == product and (wanted is None or spelling in wanted)
+                or issue["asin"] in selected_asins):
+            raise InputError(f"增量报告有待核对的短前缀 SKU：{issue['seller_sku']}。请重新导入含该 SKU 的报告，再选择新版本")
     for row in catalog["records"]:
         origin = row.get("source_sha256", active_source.get("sha256"))
         own_source = origin == active_source.get("sha256")
@@ -893,8 +957,9 @@ def publish_page(template, output, catalog, *, workspace):
     require(html.count(marker) == 1, "网页目录注入标记缺失或重复")
     payload = json.dumps(compact, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     html = html.replace(marker, f'<script type="application/json" id="catalog-data">{payload}</script>')
-    output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
+    output = Path(output).absolute()
+    local_input_path(output)
+    local_input_path(output.parent).mkdir(parents=True, exist_ok=True)
     with protect_output(output, "生成页面", workspace=workspace, approved_digest=_generated_page_digest) as (target, publish):
         resolved = target
         require(resolved != Path(template).resolve(), "不能将生成的页面写回应用模板")

@@ -93,6 +93,8 @@ def install_with_shadowed_python(project):
     alias = alias_env / "WindowsApps"
     (alias_env / "Scripts").rename(alias)
     rejected = rejected_env / "Scripts/python.exe"
+    # CPython reports an unsupported -0p on stderr, just as an unusable launcher can.
+    shutil.copy2(rejected, rejected.with_name("py.exe"))
     powershell = Path(os.environ["WINDIR"]) / "System32/WindowsPowerShell/v1.0"
     path = os.pathsep.join(map(str, (alias, rejected.parent, Path(sys.executable).parent, powershell)))
     with patch.dict(os.environ, PATH=path):

@@ -67,6 +67,55 @@ drops_v34.Drops(session).apply(preview_id)
                                  str(self.workspace), self.token], capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 72, result.stderr.decode(errors='replace'))
 
+    def test_append_uses_preview_directory_identity_for_a_legacy_draft(self):
+        draft = self.sessions.file(self.sid)
+        old = load_json(draft)
+        old.pop('root_file_id')
+        durable_json(draft, old)
+        preview = self.drops.preview([str(self.external)], self.sid)
+        receipt = self.workspace / 'drop-previews-v34' / (preview['preview_id'] + '.json')
+        self.assertEqual(load_json(receipt)['folder_file_id'], identity(self.root))
+        result = self.drops.apply(preview['preview_id'])
+        self.assertEqual(result['session']['root_file_id'], identity(self.root))
+        self.assertEqual(self.sessions.load(self.sid)['revision'], old['revision'] + 1)
+
+    def test_append_fails_before_writing_when_its_draft_is_missing(self):
+        draft = self.sessions.file(self.sid)
+        draft.rename(draft.with_suffix('.saved'))
+        with self.assertRaisesRegex(InputError, '无法读取草稿'):
+            self.drops.apply(self.token)
+        self.assertFalse(draft.exists())
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.stage.exists())
+        self.assertFalse(self.final.exists())
+
+    def test_append_checks_the_previewed_root_before_writing(self):
+        receipt = self.workspace / 'drop-previews-v34' / (self.token + '.json')
+        data = load_json(receipt)
+        data['folder_file_id'] = identity(self.external)
+        durable_json(receipt, data)
+        with self.assertRaisesRegex(InputError, '原图目录已被替换'):
+            self.drops.apply(self.token)
+        self.assertEqual(self.sessions.load(self.sid)['revision'], self.state['revision'])
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.final.exists())
+
+    def test_legacy_unpinned_append_can_recover_and_accept_a_fresh_preview(self):
+        receipt = self.workspace / 'drop-previews-v34' / (self.token + '.json')
+        for path, key in ((receipt, 'folder_file_id'), (self.sessions.file(self.sid), 'root_file_id')):
+            data = load_json(path)
+            data.pop(key)
+            durable_json(path, data)
+        self.stage.mkdir()
+        durable_json(self.journal, {'preview_id': self.token, 'stage': str(self.stage), 'stage_file_id': None})
+        self.assertNotIn('drop_recovery_warning', self.sessions.load(self.sid))
+        self.assertFalse(self.journal.exists())
+        self.assertFalse(self.stage.exists())
+        with self.assertRaisesRegex(InputError, '请重新拖入'):
+            self.drops.apply(self.token)
+        fresh = self.drops.preview([str(self.external)], self.sid)
+        self.assertEqual(self.drops.apply(fresh['preview_id'])['added_count'], 1)
+
     def test_product_only_write_access_keeps_active_copies_out_of_other_scans(self):
         # Even a matching directory name is ordinary source material without its own registration.
         other = self.root / ('.glassbox-drop-' + 'd' * 32)

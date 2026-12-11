@@ -9,7 +9,7 @@
 1. 在 GitHub 私有仓库发布后，用有访问权限的账号克隆 `image-orderer`，或下载源码 ZIP 并完整解压到可写目录。已有完整项目文件夹时，直接从第 2 步开始。
 2. 准备 Windows x64、标准 CPython 3.13 x64（安装时包含 Tcl/Tk）、WebView2 Evergreen Runtime，以及 Windows .NET Framework x64 C# 编译器。缺项时，安装入口会给出具体提示。 [Python Windows 下载](https://www.python.org/downloads/windows/) · [WebView2 下载](https://developer.microsoft.com/microsoft-edge/webview2/) · [.NET Framework 说明](https://learn.microsoft.com/dotnet/framework/install/on-windows-11)
 3. 联网运行 [安装图序.cmd](安装图序.cmd)。安装程序会在项目内创建 `.venv`、安装固定的 Python 依赖，下载并校验固定版本的 WebView2 SDK，再编译桌面窗口。安装可重跑。
-4. 双击 [启动图序.cmd](启动图序.cmd)。日常启动使用本地环境和缓存，图序界面通过本机服务运行。项目换目录或环境失效时，在新位置重新运行安装。
+4. 双击 [启动图序.cmd](启动图序.cmd)。日常启动使用本地环境和缓存，图序界面通过本机服务运行。搬动项目之前，先保存草稿并在图序窗口内点击「退出」。项目换目录或环境失效时，在新位置重新运行安装。若复制后的项目提示后台登记属于另一工作区，请按提示核对原后台，并移开新项目中的登记文件。
 
 已安装多套 Python 时，可在 PowerShell 用 `-PythonPath` 指定 CPython 3.13 x64。
 

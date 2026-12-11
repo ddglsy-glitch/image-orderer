@@ -40,7 +40,7 @@ def require(condition, message):
 
 @contextmanager
 def open_source(path, row):
-    with Path(path).open("rb") as stream:
+    with local_input_path(path).open("rb") as stream:
         if "file_id" in row:
             stat = os.fstat(stream.fileno())
             require([stat.st_dev, stat.st_ino] == row["file_id"], f"入包图片的身份已变化，请重新核对：{path}")
@@ -525,7 +525,16 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
                 matches.append((n, skus, asins, members))
         exact_product = exact_product or len(spellings) > 1
         matches = [row for row in matches if not exact_product or any(value[:len(spu)] == spu for value in row[-1])]
-        ambiguous = ambiguous_color_variants((sku, spu) for _, _, _, members in matches for sku in members)
+        # Only a SKU with one verified child ASIN can establish that a short prefix
+        # spans several colors. Out-of-scope rows may contain empty or conflicting columns.
+        variant_asins = {}
+        for _, skus, asins, members in matches:
+            value = next(iter(asins)) if len(skus) == len(asins) == 1 else ""
+            for sku in members:
+                if variant_asins.setdefault(sku, value) != value:
+                    variant_asins[sku] = ""
+        ambiguous = ambiguous_color_variants((sku, spu) for sku, value in variant_asins.items()
+                                             if re.fullmatch(r"[A-Z0-9]{10}", value))
         output, asin_by_sku, color_labels = {}, {}, {}
         selected_asins = set()
 
@@ -767,7 +776,7 @@ def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, m
     """Write verified flat ZIPs into a caller-owned directory from resolved sources."""
     from picture_move import move_picture_verified, remove_file_verified
 
-    directory = Path(directory).resolve()
+    directory = local_input_path(directory)
     batches = split_entries(entries, max_files, max_bytes)
     created = {} if created_files is None else created_files
     packages = []
@@ -775,7 +784,8 @@ def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, m
         for index, batch in enumerate(batches, 1):
             archive = directory / f"images-{index:03d}.zip"
             temporary = directory / f"images-{index:03d}.zip.partial"
-            require(not archive.exists() and not archive.is_symlink() and not temporary.exists(), "ZIP 输出名已存在")
+            require(local_input_path(archive) == archive and local_input_path(temporary) == temporary
+                    and not archive.exists() and not archive.is_symlink() and not temporary.exists(), "ZIP 输出名已存在")
             with _tracked_archive_writer(temporary, created) as output:
                 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as target:
                     for entry in batch:

@@ -27,7 +27,7 @@ from PIL import Image
 
 from image_validation import FORMAT_SUFFIXES
 from image_zip import InputError, load_json, require
-from launch_support import remove_registration, runtime_process_fields
+from launch_support import default_directory_ids, remove_registration, runtime_process_fields
 from pipeline_v3 import Pipeline
 from path_identity import local_input_path
 from rename_files import create_owned_json, durable_json
@@ -296,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
         return matched
 
     def send_file(self, path, *, download=False, expected=None, on_started=None):
-        path = Path(path)
+        path = local_input_path(path)
         require(path.is_file(), "文件找不到")
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         filename = path.name if download else None
@@ -464,8 +464,8 @@ class Handler(BaseHTTPRequestHandler):
                     require(task["status"] == "packaged", "这个批次没有可用的当前 ZIP")
                     index = int(parts[4])
                     require(0 <= index < len(task["zip_files"]), "ZIP 不存在")
-                    path = Path(task["zip_files"][index])
-                    require(path.resolve().is_relative_to(self.server.pipeline.task_path(task["task_id"]).resolve()), "ZIP 超出任务输出目录")
+                    path = local_input_path(task["zip_files"][index])
+                    require(path.is_relative_to(local_input_path(self.server.pipeline.task_path(task["task_id"]))), "ZIP 超出任务输出目录")
                     self.send_file(path, download=True, expected=self.zip_receipt(task, path, index))
             else:
                 self.send_data({"error": "找不到此入口"}, 404)
@@ -522,8 +522,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/open-output":
                 task = self.server.pipeline.task(data["job_id"])
                 job_root = self.server.pipeline.task_path(task["task_id"])
-                directory = Path(task.get("zip_output") or job_root)
-                require(directory.resolve().is_relative_to(job_root.resolve()), "输出目录超出该批次范围")
+                directory = local_input_path(task.get("zip_output") or job_root)
+                require(directory.is_relative_to(local_input_path(job_root)), "输出目录超出该批次范围")
                 require(directory.is_dir(), "输出目录不存在")
                 if os.name == "nt":
                     os.startfile(str(directory))
@@ -563,6 +563,8 @@ def service_registration(path, value):
     local_input_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     require(not os.path.lexists(path), '图序后台登记位置已存在，请使用空闲路径：' + str(path))
+    if ids := default_directory_ids(path, value['workspace']):
+        value = {**value, 'default_directory_ids': ids}
     try:
         receipt = create_owned_json(path, value)
     except FileExistsError as exc:

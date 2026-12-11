@@ -1355,6 +1355,83 @@ test('desktop export uses the server download filename rather than the full sour
   assert.equal(h.downloads[0].download, filename);
 });
 
+test('a confirmed supplement keeps undo when recent refresh fails and the receipt is replayed', async () => {
+  let dropped = 0, releaseCopy, rejectList;
+  const plan = {kind:'append', base_revision:1, added_count:1, preview_id:'synthetic-copy'};
+  const saved = {...draft('draft', 2), drop_receipts:[plan.preview_id]};
+  saved.files.push({...saved.files[0], id:'added', position:null});
+  const h = fixture(async route => {
+    if (route === '/api/drop/apply') {
+      dropped++;
+      if (dropped === 1) await new Promise(resolve => { releaseCopy = resolve; });
+      return {session:saved, added_count:1};
+    }
+    if (route === '/api/recent?details=1') return new Promise((resolve, reject) => { rejectList = reject; });
+    assert.fail('Unexpected request ' + route);
+  });
+  h.context.setSession(draft());
+  h.S.history.push({files:[{...h.S.files[0], position:2}]});
+  h.context.plan = plan;
+  vm.runInContext('nativeDrop.plan = plan', h.context);
+  const dialog = h.$('drop-dialog'), list = h.$('recent');
+  let warning;
+  list.innerHTML = 'earlier drafts';
+  list.querySelector = () => warning;
+  list.append = item => { warning = item; };
+  dialog.showModal();
+  const first = h.$('drop-apply').onclick();
+  await h.$('drop-apply').onclick();
+  assert.equal(dropped, 1);
+  releaseCopy();
+  await tick();
+  assert.equal(dialog.open, false, 'the recent list must not keep the accepted confirmation open');
+  await first;
+  assert.match(h.notes.at(-1), /已补入 1 张/);
+  assert.deepEqual([...h.S.history[0].files].map(f => f.id), ['one','added']);
+  rejectList(Error('temporary list failure'));
+  await tick();
+  assert.equal(list.innerHTML, 'earlier drafts');
+  assert.match(warning.textContent, /最近任务暂未刷新.*temporary list failure/);
+  await h.$('drop-apply').onclick();
+  assert.equal(dropped, 1);
+  await h.context.applyDrop(plan); // The backend can return the same durable receipt.
+  assert.equal(h.S.files.length, 2);
+  assert.equal(h.S.history.length, 1);
+  assert.equal(h.S.history[0].files[0].position, 2);
+  rejectList(Error('another list failure'));
+  await tick();
+});
+
+test('a rejected supplement stays open and a committed resume reports a later draft read failure', async () => {
+  let accept = false, refreshes = 0;
+  const h = fixture(async route => {
+    if (route === '/api/drop/apply') {
+      if (accept) return {session:draft(), added_count:0};
+      throw Error('copy was refused');
+    }
+    if (route === '/api/session/draft') throw Error('draft read failed');
+    if (route === '/api/recent?details=1') {
+      refreshes++;
+      return {drafts:[{session_id:'draft', root:'C:/synthetic/recovered', files:[]}], warnings:[]};
+    }
+    assert.fail('Unexpected request ' + route);
+  });
+  h.context.setSession(draft());
+  h.S.history.push({files:[...h.S.files]});
+  const plan = {kind:'resume', preview_id:'synthetic'};
+  h.$('drop-dialog').showModal();
+  await assert.rejects(h.context.applyDrop(plan, 'resume'), /copy was refused/);
+  assert.equal(h.$('drop-dialog').open, true);
+  assert.equal(h.notes.length, 0);
+  assert.equal(refreshes, 0);
+  accept = true;
+  await assert.rejects(h.context.applyDrop(plan, 'resume'), /已登记本次操作.*draft read failed/);
+  assert.equal(h.$('drop-dialog').open, false);
+  assert.equal(h.S.history.length, 1);
+  assert.equal(refreshes, 1);
+  assert.match(h.$('recent').innerHTML, /data-session="draft"/);
+});
+
 test('supplementing the same draft revision keeps undo while a newer layout retires it', async () => {
   for (const baseRevision of [1, 2]) {
     const h = fixture(async route => {

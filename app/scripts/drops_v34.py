@@ -1,7 +1,7 @@
 """Explorer drop previews. Only confirmed external additions create working copies."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import hashlib
 from os import fstat, name as os_name
 from pathlib import Path
@@ -17,8 +17,8 @@ from picture_move import open_stable_reader, remove_empty_directory_verified, re
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
 from root_journal import track_drop
-from session_v3 import (BASIC_COLORS, available_copy_name, check_file, generated_component, identity, natural, path_key,
-                        read_draft_record, scan_photo)
+from session_v3 import (BASIC_COLORS, available_copy_name, check_file, draft_root_id, generated_component,
+                        hold_draft_root, identity, natural, path_key, read_draft_record, scan_photo)
 from source_scan import recursive_files
 from task_journal import rename_roots_overlap
 
@@ -439,6 +439,17 @@ def _recover_pending(sessions, state, pending):
         track_drop(pending, plan['root'], plan['preview_id'], finished=True)
         pending.unlink()
         return
+    lease = hold_draft_root(state, plan.get('folder_file_id')) if plan['kind'] == 'append' else nullcontext()
+    with lease:
+        _recover_copy(sessions, state, journal, plan)
+    # Once another workspace can use this directory, never inspect it again
+    # as pending output, even if the process stops before removing this file.
+    durable_json(pending, dict(journal, cleanup_complete=True))
+    track_drop(pending, plan['root'], plan['preview_id'], finished=True)
+    pending.unlink()
+
+
+def _recover_copy(sessions, state, journal, plan):
     stage, final = _paths_for_copy(sessions, plan, legacy='stage' not in journal)
     require(journal.get('stage', str(stage)) == str(stage), '补图暂存路径与本批不一致')
     committed = plan['preview_id'] in state.get('drop_receipts', [])
@@ -456,11 +467,6 @@ def _recover_pending(sessions, state, pending):
         copy_file_ids = journal.get('copy_file_ids')
         _clean_copy(stage, plan, stage_file_id=stage_file_id, copy_file_ids=copy_file_ids)
         _clean_copy(final, plan, keep=committed, stage_file_id=stage_file_id, copy_file_ids=copy_file_ids)
-    # Once another workspace can use this directory, never inspect it again
-    # as pending output, even if the process stops before removing this file.
-    durable_json(pending, dict(journal, cleanup_complete=True))
-    track_drop(pending, plan['root'], plan['preview_id'], finished=True)
-    pending.unlink()
 
 
 class Drops:
@@ -470,7 +476,7 @@ class Drops:
 
     def preview(self, paths, session_id=None):
         s = self.sessions
-        with s.lock:
+        with s.lock, ExitStack() as leases:
             require(not s.busy, '请等待当前任务完成')
             inputs = _inputs(paths, s.workspace)
             token = uuid.uuid4().hex
@@ -500,9 +506,11 @@ class Drops:
                     require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
                     require(not self.pending_job(session_id), '请先恢复或完成旧批次，再补入图片')
                     root = Path(state['root'])
+                    root_id = draft_root_id(state)
+                    leases.enter_context(hold_draft_root(state, root_id))
                     _check_recorded(state, s)
                     copy_to = root / ('补图-' + token[:10])
-                    plan.update(kind='append', revision=state['revision'])
+                    plan.update(kind='append', revision=state['revision'], folder_file_id=root_id)
                     # The generated batch directory must not be included recursively in the dragged source.
                     require(not any(p.is_dir() and location_key(root) != location_key(p) and inside_any(root, [p]) for p in inputs),
                             '拖入范围包含当前原图目录，请只拖需要补充的文件夹')
@@ -542,11 +550,18 @@ class Drops:
         s = self.sessions
         plan = _read_plan(s, preview_id)
         local_input_path(plan['root'])
-        with s.lock, s.lock_root(plan['root']):
+        with s.lock, s.lock_root(plan['root']), ExitStack() as leases:
             require(not s.busy, '请等待当前任务完成')
             kind, sid = plan['kind'], plan['session_id']
             root = Path(plan['root'])
             folder_file_id = plan.get('folder_file_id')
+            if kind == 'append':
+                saved = read_draft_record(s.file(sid))
+                require(named_path(saved['root']) == named_path(root), '补图预览与原草稿目录不一致，请重新拖入')
+                if preview_id not in saved.get('drop_receipts', []):
+                    require(folder_file_id is not None or saved.get('root_file_id') is not None,
+                            '旧补图预览缺少原图目录身份，请重新拖入')
+                    leases.enter_context(hold_draft_root(saved, folder_file_id))
             if kind in {'open', 'resume'}:
                 try:
                     folders = _inputs(plan['paths'], s.workspace)
@@ -577,7 +592,7 @@ class Drops:
                     # Resume may be the first visit since new photos were placed in this folder.
                     increment = self.preview(plan['paths'], state['session_id'])
                     return self.apply(increment['preview_id'])
-            state = s.load(sid) if s.file(sid).exists() else None
+            state = s.load(sid) if kind == 'append' or s.file(sid).exists() else None
             if state and (kind != 'append' or preview_id in state.get('drop_receipts', [])):
                 return dict(session=s.present_product(state), added_count=plan['added_count'], duplicates=plan['duplicates'])
             if plan.get('new_copies') and not state:
@@ -685,6 +700,8 @@ class Drops:
                     pending_conflicts = state.setdefault('drop_product_conflicts', [])
                     pending_conflicts.extend(row for row in expected_conflicts if row not in pending_conflicts)
                 state['files'].extend(added)
+                if plan.get('folder_file_id') is not None:
+                    state['root_file_id'] = plan['folder_file_id']
                 state['revision'] += 1
                 state.setdefault('drop_receipts', []).append(plan['preview_id'])
                 s.persist(state)

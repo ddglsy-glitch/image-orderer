@@ -16,6 +16,7 @@ import local_app_v3 as legacy
 from catalog_v31 import Reports
 from image_zip import InputError, require
 from local_app_v32 import Handler as VersionedZipHandler
+from path_identity import local_input_path
 from pipeline_v31 import Pipeline
 from session_v31 import Sessions, VERSION
 
@@ -74,15 +75,15 @@ class Handler(legacy.Handler):
                         folder, receipt = VersionedZipHandler.zip_delivery(self, task, version)
                         if receipt is not None or task.get('packages'):
                             path, expected = VersionedZipHandler.zip_package(task, folder, receipt, index)
-                            require(path.resolve() == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
+                            require(local_input_path(path) == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
                     if expected is None:
                         # Old links and historical ordinary jobs can lack a ZIP receipt.
                         require(0 <= index < len(task.get("zip_files", [])), "本批没有该 ZIP")
-                        path = Path(task["zip_files"][index]).resolve()
+                        path = local_input_path(task["zip_files"][index])
                         expected = self.zip_receipt(task, path, index)
-                    roots = [self.server.pipeline.task_path(task["task_id"]).resolve()]
+                    roots = [local_input_path(self.server.pipeline.task_path(task["task_id"]))]
                     if task.get("delivery_root"):
-                        roots.append(Path(task["delivery_root"]).resolve())
+                        roots.append(local_input_path(task["delivery_root"]))
                     require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")
                     self.send_file(path, download=True, expected=expected)
         except ConnectionError:
@@ -150,14 +151,14 @@ class Handler(legacy.Handler):
                 result = self.server.accept_operation(self.server.pipeline.pack_output, data["preview_id"])
             else:
                 task = self.server.pipeline.task(data["job_id"])
-                job = self.server.pipeline.task_path(task["task_id"]).resolve()
+                job = local_input_path(self.server.pipeline.task_path(task["task_id"]))
                 if data.get("which") == "images":
-                    destination = Path(task["images_dir"]).resolve()
+                    destination = local_input_path(task["images_dir"])
                 elif data.get("version"):
                     destination, _ = VersionedZipHandler.zip_delivery(self, task, data["version"])
                 else:
-                    destination = Path(task.get("zip_output") or task.get("delivery_root") or job).resolve()
-                allowed = [job] + ([Path(task["delivery_root"]).resolve()] if task.get("delivery_root") else [])
+                    destination = local_input_path(task.get("zip_output") or task.get("delivery_root") or job)
+                allowed = [job] + ([local_input_path(task["delivery_root"])] if task.get("delivery_root") else [])
                 require(destination.is_dir() and any(destination.is_relative_to(p) for p in allowed), "输出目录不存在或超出本批范围")
                 if os.name == "nt":
                     os.startfile(str(destination))

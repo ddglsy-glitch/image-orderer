@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import subprocess
 import sys
@@ -31,6 +32,29 @@ def extended(path):
 
 def legacy_hash(path):
     return hashlib.sha256(str(path.resolve()).casefold().encode('utf8')).hexdigest()
+
+
+@contextmanager
+def simulated_remote_target(link):
+    """Only the reported target is remote; no filesystem call may follow the link."""
+    remote = Path(r'\\example.invalid\synthetic')
+    readlink = Path.readlink
+
+    def reported(path):
+        return remote if path == link else readlink(path)
+
+    def guarded(method):
+        def call(path, *args, **kwargs):
+            if (path.is_relative_to(link) or path.is_relative_to(remote)) and kwargs.get('follow_symlinks', True):
+                raise AssertionError('followed a link before checking the reported drive: ' + str(path))
+            return method(path, *args, **kwargs)
+        return call
+
+    with ExitStack() as mocks:
+        mocks.enter_context(patch.object(Path, 'readlink', reported))
+        for name in ('resolve', 'stat', 'is_dir', 'is_file', 'exists', 'iterdir', 'open', 'mkdir'):
+            mocks.enter_context(patch.object(Path, name, guarded(getattr(Path, name))))
+        yield
 
 
 @unittest.skipUnless(os.name == 'nt', 'Win32 namespace alias')
@@ -103,6 +127,104 @@ class WindowsPathIdentityTests(unittest.TestCase):
         with patch.object(Path, 'readlink', reported_target), patch.object(Path, 'stat', forbid_follow):
             with self.assertRaisesRegex(InputError, '本地'):
                 list(recursive_files(self.source, {'.png'}))
+
+    def test_legacy_page_checks_output_drive_before_creating_parent_directories(self):
+        from catalog_data import publish_page
+        from path_identity import _drive_type
+
+        template = SCRIPTS.parent / 'assets/image-orderer-v2.html'
+        catalog = self.sessions.catalog()
+        remote = [Path(r'\\example.invalid\delivery\preview.html'), Path(r'Z:\delivery\preview.html')]
+        with (patch('path_identity._drive_type', side_effect=lambda drive: 4 if drive[:2].upper() == 'Z:' else _drive_type(drive)),
+              patch.object(Path, 'mkdir', side_effect=AssertionError('output path was used before admission'))):
+            for output in remote:
+                with self.subTest(output=output), self.assertRaisesRegex(InputError, '本地'):
+                    publish_page(template, output, catalog, workspace=self.sessions.workspace)
+        output = self.output / 'new folder' / 'preview.html'
+        self.assertEqual(publish_page(template, output, catalog, workspace=self.sessions.workspace), output)
+        self.assertTrue(output.is_file())
+
+    def test_reviewed_images_and_zip_children_are_admitted_before_following_links(self):
+        plan = self.pipeline.prepare(self.sid, 'images', output_root=self.output)
+        task = self.pipeline.start(plan['preview_id'], background=False)
+        images = Path(task['images_dir'])
+        source = next(images.iterdir())
+        link = source.with_name('B000000001.PT02.png')
+        link.symlink_to(source)
+        preview = self.pipeline.preview_output(task['task_id'])
+        self.assertIn(link.name, preview['files'])
+        with simulated_remote_target(link), self.assertRaisesRegex(InputError, '本地'):
+            self.pipeline.preview_output(task['task_id'])
+        with simulated_remote_target(link), self.assertRaisesRegex(InputError, '本地'):
+            self.pipeline.pack_output(preview['preview_id'], background=False)
+        final = images.parent / ('ZIP-' + preview['preview_id'][:12])
+        final.symlink_to(self.other, target_is_directory=True)
+        with simulated_remote_target(final), self.assertRaisesRegex(InputError, '本地'):
+            self.pipeline.pack_output(preview['preview_id'], background=False)
+        self.assertEqual(list(self.other.glob('*.zip')), [])
+        original = images.rename(images.with_name('saved images'))
+        images.symlink_to(original, target_is_directory=True)
+        with simulated_remote_target(images), self.assertRaisesRegex(InputError, '本地'):
+            self.pipeline.preview_output(task['task_id'])
+
+    def test_ordinary_image_copy_checks_source_and_destination_before_creating_a_partial(self):
+        from pipeline_v32 import copy_verified
+
+        source = self.other / 'working source.png'
+        source.symlink_to(self.photo)
+        destination = self.output / 'copy.png'
+        row = self.sessions.load(self.sid)['files'][0]
+        with simulated_remote_target(source), self.assertRaisesRegex(InputError, '本地'):
+            copy_verified(source, destination, row)
+        self.assertEqual(list(self.output.iterdir()), [])
+        destination.symlink_to(self.photo)
+        with simulated_remote_target(destination), self.assertRaisesRegex(InputError, '本地'):
+            copy_verified(self.photo, destination, row)
+        self.assertEqual(list(self.output.iterdir()), [destination])
+
+    def test_ordinary_stage_cleanup_and_retained_zip_recovery_admit_each_child(self):
+        import archive_stage
+        from pipeline_v31 import Pipeline as Retained
+
+        stage = archive_stage.ArchiveStage(self.output, 'synthetic', 'ME42', [], lambda row: self.photo)
+        stage.stage.symlink_to(self.other, target_is_directory=True)
+        with simulated_remote_target(stage.stage), self.assertRaisesRegex(InputError, '本地'):
+            stage.discard()
+        stage.stage.unlink()
+        folder = self.output / 'batch'
+        folder.mkdir()
+        recovery = folder / 'ZIP-恢复'
+        recovery.symlink_to(self.other, target_is_directory=True)
+        retained = Retained(self.sessions)
+        task = {'task_id': 'v3-' + '1' * 24}
+        with simulated_remote_target(recovery), self.assertRaisesRegex(InputError, '本地'):
+            retained._ordinary_zip_delivery(task, folder, stage, publication=None)
+
+    def test_slot_retry_and_published_receipt_admit_stage_and_delivery_links(self):
+        plan = self.pipeline.exports.prepare(self.sid, 'package', output_root=self.output)
+        stage = self.output / ('.building-' + plan['job_id'])
+        stage.symlink_to(self.other, target_is_directory=True)
+        with simulated_remote_target(stage):
+            failed = self.pipeline.start(plan['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'package-failed')
+        self.assertIn('本地', failed['error'])
+        stage.unlink()
+        task = self.pipeline.retry_package(plan['job_id'], background=False)
+        self.assertEqual(task['status'], 'packaged')
+        journal = self.pipeline.task_path(plan['job_id']) / 'task.json'
+        final = Path(plan['delivery_root'])
+        archive = Path(task['zip_files'][0])
+        before = archive.read_bytes()
+        saved = final.rename(final.with_name('saved publication'))
+        final.symlink_to(saved, target_is_directory=True)
+        with simulated_remote_target(final), self.assertRaisesRegex(InputError, '本地'):
+            self.pipeline.exports.recover_published(journal, task)
+        final.unlink()
+        saved.rename(final)
+        self.photo.unlink()
+        recovered = self.pipeline.exports.recover_published(journal, task)
+        self.assertEqual(recovered['zip_files'], task['zip_files'])
+        self.assertEqual(archive.read_bytes(), before)
 
     def test_drop_rejects_unc_and_mapped_inputs_before_resolving_them(self):
         from drops_v34 import _inputs

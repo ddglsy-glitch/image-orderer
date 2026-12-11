@@ -30,6 +30,7 @@ from launch_support import (PROCESS_CREATION_FIELD, OutdatedService, WindowAdmis
                             runtime_process_fields, service_request, source_fingerprint, verify_window_admission,
                             windows_process_state)
 from launch_v34 import launch
+from local_app_v3 import service_registration
 from local_app_v34 import LocalServer, VERSION
 
 
@@ -334,6 +335,50 @@ class DesktopLaunchTests(unittest.TestCase):
             self.assertIsNone(read_runtime(self.runtime, self.workspace))
             request.assert_not_called()
         self.assertEqual(json.loads(self.runtime.read_text(encoding='utf-8'))['pid'], pid)
+
+    def test_moving_the_default_directories_recovers_only_the_exited_original(self):
+        original, moved = self.base / 'before', self.base / 'after'
+        workspace, runtime = original / '.local/workspace', original / '.local/runtime'
+        workspace.mkdir(parents=True)
+        with subprocess.Popen([sys._base_executable, '-B', '-c', 'pass']) as child:
+            self.assertEqual(child.wait(timeout=5), 0)
+            dead_pid = child.pid
+        info = dict(workspace=str(workspace), port=4567, pid=dead_pid, token='b' * 64, version=VERSION)
+        with (patch('launch_support.DEFAULT_WORKSPACE', workspace), patch('launch_support.DEFAULT_RUNTIME', runtime),
+              service_registration(runtime / 'server.json', info), patch('launch_support.service_request') as request):
+            original.rename(moved)
+            current, registry = moved / '.local/workspace', moved / '.local/runtime/server.json'
+            recorded = registry.read_bytes()
+            self.assertIn('default_directory_ids', json.loads(recorded))
+            with (patch('launch_support.DEFAULT_WORKSPACE', current), patch('launch_support.DEFAULT_RUNTIME', registry.parent)):
+                for live in (False, None):
+                    with patch('launch_support.registered_process_exited', return_value=live):
+                        with self.assertRaisesRegex(InputError, '属于另一工作区'):
+                            read_runtime(registry, current, retire_exited=True)
+                        self.assertEqual(registry.read_bytes(), recorded)
+                self.assertIsNone(read_runtime(registry, current, retire_exited=True))
+                self.assertFalse(registry.exists())
+            request.assert_not_called()
+
+    def test_copied_legacy_or_custom_registration_keeps_manual_recovery_instructions(self):
+        original, copied = self.base / 'original', self.base / 'copied'
+        workspace, runtime = original / '.local/workspace', original / '.local/runtime'
+        workspace.mkdir(parents=True)
+        info = dict(workspace=str(workspace), port=4567, pid=os.getpid(), token='d' * 64, version=VERSION)
+        with (patch('launch_support.DEFAULT_WORKSPACE', workspace), patch('launch_support.DEFAULT_RUNTIME', runtime),
+              service_registration(runtime / 'server.json', info)):
+            shutil.copytree(original, copied)
+        current, registry = copied / '.local/workspace', copied / '.local/runtime/server.json'
+        recorded = registry.read_bytes()
+        with (patch('launch_support.DEFAULT_WORKSPACE', current), patch('launch_support.DEFAULT_RUNTIME', registry.parent),
+              patch('launch_support.registered_process_exited', return_value=True), patch('launch_support.service_request') as request):
+            for data, target in [(recorded, registry), (json.dumps(info).encode(), registry), (recorded, self.runtime)]:
+                target.write_bytes(data)
+                with self.assertRaisesRegex(InputError, '若已搬动或复制项目') as problem:
+                    read_runtime(target, current, retire_exited=True)
+                self.assertIn(str(target), str(problem.exception))
+                self.assertEqual(target.read_bytes(), data)
+            request.assert_not_called()
 
     def test_unreachable_backend_registration_with_live_or_unknown_pid_is_not_replaced(self):
         _, info = self.existing_backend()

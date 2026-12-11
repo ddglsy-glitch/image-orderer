@@ -40,7 +40,13 @@ function Find-BasePython {
     $candidates = @()
     $launcher = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($launcher) {
-        $registered = & $launcher.Source -0p 2>$null
+        try {
+            $registered = & $launcher.Source -0p 2>$null
+            if ($LASTEXITCODE -ne 0) { $registered = @() }
+        } catch {
+            # Windows PowerShell can raise on stderr from an unconfigured launcher.
+            $registered = @()
+        }
         foreach ($line in $registered) {
             if ($line -match '^\s*-(?:V:)?(?:[^/\s]+/)?3\.13(?:-64)?\s+(?:\*\s+)?(?<exe>.+\.exe)\s*$') {
                 $candidates += $Matches.exe.Trim('"')

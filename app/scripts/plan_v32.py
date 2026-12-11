@@ -165,7 +165,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             plan['shared_rename_targets'] = shared_rename_targets
         if output:
             delivery=output/(state['product']+'_'+job_id);valid_name(delivery.name)
-            require(not delivery.exists(),'本批输出目录已存在，请重新预览')
+            require(not archive_stage.output_entry(delivery).exists(),'本批输出目录已存在，请重新预览')
             plan.update(output_root=str(output),output_root_id=output_id,delivery_root=str(delivery))
             if mapping_sheet is not None:
                 plan['mapping_sheet'] = mapping_sheet

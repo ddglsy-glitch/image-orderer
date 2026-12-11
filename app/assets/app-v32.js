@@ -302,8 +302,9 @@ async function flushBeforeLeaving(){
   }
   return true;
 }
-async function renderRecentDrafts(card){
+async function renderRecentDrafts(card, current = () => true){
   const response = await api('/api/recent?details=1');
+  if (!current()) return;
   const {drafts, warnings} = Array.isArray(response) ? {drafts:response, warnings:[]} : response;
   const history = drafts.map(card).join('') || '<small>没有可显示的最近任务。</small>';
   $('recent').innerHTML = history + (warnings?.length ? `<p class="muted"><small>${warnings.length} 个草稿暂时无法读取。</small></p>` : '');

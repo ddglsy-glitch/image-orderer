@@ -1259,6 +1259,49 @@ class DesktopApiRecoveryTests(unittest.TestCase):
                     server.shutdown()
                     worker.join(timeout=5)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows delivery paths')
+    def test_download_and_open_output_validate_local_delivery_before_inspecting_it(self):
+        from local_app_v3 import LocalServer as LegacyV3
+        from local_app_v31 import LocalServer as LegacyV31
+        from path_identity import _drive_type
+
+        paths = [Path(r'\\example.invalid\delivery'), Path(r'Z:\delivery')]
+        probes = []
+
+        def local_only(method):
+            def check(path, *args, **kwargs):
+                if any(path.is_relative_to(root) for root in paths):
+                    probes.append(path)
+                    raise OSError('destination inspected before locality validation')
+                return method(path, *args, **kwargs)
+            return check
+
+        task_id = 'v3-' + 'f' * 24
+        for server_type in (LegacyV3, LegacyV31, LocalServer):
+            with self.subTest(version=server_type.__module__), server_type(self.base / server_type.__module__) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+                try:
+                    with (patch.object(Path, 'resolve', local_only(Path.resolve)),
+                          patch.object(Path, 'stat', local_only(Path.stat)),
+                          patch('path_identity._drive_type',
+                                side_effect=lambda drive: 4 if drive[:2].upper() == 'Z:' else _drive_type(drive)),
+                          patch('os.startfile') as open_directory):
+                        for folder in paths:
+                            task = {'task_id': task_id, 'status': 'packaged', 'delivery_root': str(folder),
+                                    'zip_output': str(folder), 'zip_files': [str(folder / 'images.zip')]}
+                            with patch.object(server.pipeline, 'task', return_value=task):
+                                for route, data in ((f'/api/download/{task_id}/0', None),
+                                                    ('/api/open-output', {'job_id': task_id})):
+                                    status, _, body = self.response(route, data, server=server)
+                                    self.assertIn(status, (400, 403))
+                                    self.assertIn('本地', json.loads(body)['error'])
+                        open_directory.assert_not_called()
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
+        self.assertEqual(probes, [])
+
     def test_legacy_desktop_checks_a_recorded_zip_before_downloading(self):
         from catalog_data import update_catalog
         from local_app_v3 import LocalServer as LegacyV3

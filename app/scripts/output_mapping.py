@@ -11,7 +11,7 @@ from session_v3 import DraftUnavailable, identity, read_draft_record, require_ou
 from session_v33 import Sessions as ProvenanceSessions
 
 
-OUTPUT_PREVIEW_REVISION = 14
+OUTPUT_PREVIEW_REVISION = 15
 RETAINED_OUTPUT_VERSIONS = {'3.1.0', '3.2.1'}
 
 

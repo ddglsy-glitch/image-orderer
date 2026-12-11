@@ -1670,6 +1670,115 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         catalog, _ = catalog_data.current_catalog(self.workspace)
         self.assertEqual(catalog['products']['ME123']['colors'], {'Red': ['B000000009']})
 
+    def test_incremental_prefix_evidence_matches_a_full_workbook_across_sheets(self):
+        path = self.base / 'prefix-colors.xlsx'
+        blue = ('ME123-Blue-S', 'B000000002')
+        coded_blue = ('ME123-AB-Blue-M', 'B000000003')
+        red = ('ME123-AB-Red-S', 'B000000001')
+        green = ('ME123-Green-S', 'B000000004')
+        book = Workbook()
+        book.remove(book.active)
+        for name, records in [('Red', [red, green]), ('Blue', [blue, coded_blue]),
+                              ('OneColor', [blue, coded_blue, green]), ('All', [red, green, blue, coded_blue]),
+                              ('InvalidRed', [(red[0], '')]),
+                              ('NoEvidence', [blue, coded_blue, (red[0], '')]),
+                              ('ConflictingEvidence', [blue, coded_blue, red, (red[0], 'B000000009')])]:
+            sheet = book.create_sheet(name)
+            for row in [('SKU', 'Child ASIN'), *records]:
+                sheet.append(row)
+        book.save(path)
+        book.close()
+
+        expected = {'B000000002.MAIN.jpg', 'B000000003.MAIN.jpg'}
+        for branch, base_sheet, delta in [('full', 'All', None), ('split', 'Red', 'Blue'),
+                                          ('old-ambiguity', 'OneColor', 'Red')]:
+            with self.subTest(branch=branch):
+                self.workspace = self.base / branch
+                preview = self.command('report-preview', '--source', path, '--sheet', base_sheet)
+                self.command('report-apply', '--preview-id', preview['preview_id'])
+                original = self.workspace / 'catalogs' / preview['version'] / 'catalog.json'
+                before = original.read_bytes()
+                if base_sheet == 'OneColor':
+                    sid = self.open_session('Blue', 'Green')
+                    options = ('--session', sid, '--color', 'Blue', '--output-root', self.output)
+                    self.assertIn('短前缀', self.command('slot-run', *options, expect=2)['error'])
+                    for name in ('InvalidRed', 'Blue'):
+                        refused = self.command('catalog', '--incremental', '--source', path, '--sheet', name, expect=2)
+                        self.assertIn('没有可用的款号颜色映射', refused['error'])
+                if delta:
+                    self.command('catalog', '--incremental', '--source', path, '--sheet', delta)
+                current = catalog_data.current_catalog(self.workspace)[0]
+                self.assertEqual(current['issues'], [])
+                sid = self.open_session('Blue')
+                result = self.command('slot-run', '--session', sid, '--color', 'Blue', '--output-root', self.output)
+                with ZipFile(result['zip_files'][0]) as package:
+                    self.assertEqual(set(package.namelist()), expected)
+                self.assertEqual(original.read_bytes(), before)
+                if branch == 'full':
+                    common = ('--session', sid, '--color', 'Blue', '--output-root', self.output, '--mapping', path)
+                    for route in ('preview', 'slot-run'):
+                        for sheet in ('OneColor', 'NoEvidence', 'ConflictingEvidence'):
+                            refused = self.command(route, *common, '--sheet', sheet, expect=2)
+                            self.assertIn('短前缀', refused['error'])
+                    valid = self.command('slot-run', *common, '--sheet', 'All')
+                    with ZipFile(valid['zip_files'][0]) as package:
+                        self.assertEqual(set(package.namelist()), expected)
+
+    def test_previous_increment_with_a_missing_variant_requires_resubmission_for_only_that_color(self):
+        report = self.report_preview('base', [('ME123-AB-Red-S', 'B000000001'), ('ME123-Green-S', 'B000000004')])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        source = self.base / 'increment.csv'
+        source.write_text('SKU,ASIN1\nME123-Blue-S,B000000002\nME123-AB-Blue-M,B000000003\n', encoding='utf8')
+        self.command('catalog', '--incremental', '--source', source)
+        previous, snapshot = catalog_data.current_catalog(self.workspace)
+        # On disk, the older increment retained the issue but excluded the second Blue SKU.
+        missing = previous['records'].pop()
+        self.assertEqual(missing['seller_sku'], 'ME123-AB-Blue-M')
+        previous.update(catalog_data.build_index(previous['records']))
+        catalog_data.flag_catalog_row(missing, previous['issues'], 'ambiguous_color_variant')
+        snapshot.write_text(json.dumps(previous), encoding='utf8')
+        original = snapshot.read_bytes()
+        green = self.base / 'green.csv'
+        green.write_text('SKU,ASIN1\nME123-Green-L,B000000005\n', encoding='utf8')
+        for changes in ((), (green,)):
+            for change in changes:
+                self.command('catalog', '--incremental', '--source', change)
+            sid = self.open_session('Blue', 'Green')
+            for route in ('preview', 'slot-preview'):
+                options = ('--session', sid, '--output-root', self.output)
+                self.assertIn('ME123-AB-Blue-M', self.command(route, *options, '--color', 'Blue', expect=2)['error'])
+                self.command(route, *options, '--color', 'Green')
+        self.command('catalog', '--incremental', '--source', source)
+        sid = self.open_session('Blue')
+        result = self.command('slot-run', '--session', sid, '--color', 'Blue', '--output-root', self.output)
+        with ZipFile(result['zip_files'][0]) as package:
+            self.assertEqual(set(package.namelist()), {'B000000002.MAIN.jpg', 'B000000003.MAIN.jpg'})
+        self.assertEqual(snapshot.read_bytes(), original)
+
+    def test_ambiguous_replacement_keeps_previous_asin_and_does_not_claim_the_ignored_asin(self):
+        base = self.report_preview('base', [('ME123-AB-Blue-M', 'B000000001')])
+        self.command('report-apply', '--preview-id', base['preview_id'])
+        change = self.base / 'change.csv'
+        change.write_text('SKU,ASIN1\nME123-Blue-S,B000000002\nME123-AB-Blue-M,B000000003\n'
+                          'ME123-Green-S,B000000003\n', encoding='utf8')
+        self.command('catalog', '--incremental', '--source', change)
+        catalog = catalog_data.current_catalog(self.workspace)[0]
+        self.assertTrue(any(r['seller_sku'] == 'ME123-AB-Blue-M' and r['asin'] == 'B000000003'
+                            and 'ambiguous_variant_update_kept_previous' in r['reasons'] for r in catalog['issues']))
+        sid = self.open_session('Green', 'Blue')
+        options = ('--session', sid, '--output-root', self.output)
+        self.assertIn('短前缀', self.command('slot-run', *options, '--color', 'Blue', expect=2)['error'])
+        green = self.command('slot-run', *options, '--color', 'Green')
+        with ZipFile(green['zip_files'][0]) as package:
+            self.assertEqual(package.namelist(), ['B000000003.MAIN.jpg'])
+        change.write_text('SKU,ASIN1\nME123-AB-Red-L,B000000005\n', encoding='utf8')
+        self.command('catalog', '--incremental', '--source', change)
+        switch = self.command('switch-preview', '--session', sid)
+        self.command('switch-apply', '--session', sid, '--version', switch['version'], '--revision', switch['revision'])
+        blue = self.command('slot-run', *options, '--color', 'Blue')
+        with ZipFile(blue['zip_files'][0]) as package:
+            self.assertEqual(set(package.namelist()), {'B000000001.MAIN.jpg', 'B000000002.MAIN.jpg'})
+
     def test_incremental_retains_valid_old_rows_and_reports_invalid_changes(self):
         valid = self.report_preview('valid', [('ME123-Red-S', 'B000000001'), ('ME123-Blue-S', 'B000000002')])
         self.command('report-apply', '--preview-id', valid['preview_id'])

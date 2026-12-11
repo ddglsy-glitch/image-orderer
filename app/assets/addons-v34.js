@@ -33,11 +33,27 @@ function prettyTime(value) {
   return Number.isNaN(+date) ? '' : date.toLocaleString('zh-CN', {hour12:false, timeZone:'Asia/Shanghai'});
 }
 
-recent = function() {
-  return renderRecentDrafts(row => {
-    const name = fileName(row.root), sku = row.product && name !== row.product ? row.product + ' · ' : '';
-    return `<button class="recent" data-session="${esc(row.session_id)}" title="${esc(row.root)}"><b>${esc(name)}</b><br><small>${esc(sku + prettyTime(row.updated_at))}</small></button>`;
-  });
+let recentRequest = 0;
+recent = async function(showListError = false) {
+  const request = ++recentRequest;
+  const current = () => recentRequest === request;
+  try {
+    await renderRecentDrafts(row => {
+      const name = fileName(row.root), sku = row.product && name !== row.product ? row.product + ' · ' : '';
+      return `<button class="recent" data-session="${esc(row.session_id)}" title="${esc(row.root)}"><b>${esc(name)}</b><br><small>${esc(sku + prettyTime(row.updated_at))}</small></button>`;
+    }, current);
+  } catch (error) {
+    if (!showListError) throw error;
+    if (!current()) return;
+    const list = $('recent');
+    let warning = list.querySelector('.recent-refresh-warning');
+    if (!warning) {
+      warning = document.createElement('small');
+      warning.className = 'recent-refresh-warning';
+      list.append(warning);
+    }
+    warning.textContent = '最近任务暂未刷新：' + error.message;
+  }
 };
 
 const previousRender34 = render;
@@ -387,6 +403,7 @@ document.addEventListener('drop', event => {
 
 async function installDropSession(plan, state) {
   if (plan.kind === 'append' && S.session?.session_id === state.session_id) {
+    if (S.session.revision === state.revision && S.session.drop_receipts?.includes(plan.preview_id)) return;
     const base = plan.base_revision;
     const retainHistory = Number.isInteger(base) && S.session.revision === base &&
       state.revision === base + (plan.added_count > 0 ? 1 : 0);
@@ -409,14 +426,22 @@ async function installDropSession(plan, state) {
     await installSession(state);
     window.scrollTo({top:0});
   }
-  await recent();
 }
 
 async function applyDrop(plan, choice) {
   const result = await api('/api/drop/apply',{preview_id:plan.preview_id,...(choice ? {choice} : {})});
-  const state = choice === 'resume' ? await api('/api/session/' + result.session.session_id) : result.session;
-  await installDropSession(plan, state);
-  if ($('drop-dialog').open) $('drop-dialog').close();
+  nativeDrop.plan = null;
+  let state = result.session;
+  try {
+    if (choice === 'resume') state = await api('/api/session/' + state.session_id);
+    await installDropSession(plan, state);
+  } catch (error) {
+    const recovery = choice === 'resume' ? '请从最近任务继续，或重新拖入同一目录并选择继续。' : '请从最近任务继续。';
+    throw Error('已登记本次操作，但草稿暂时未能载入。' + recovery + error.message);
+  } finally {
+    if ($('drop-dialog').open) $('drop-dialog').close();
+    void recent(true);
+  }
   const count = result.added_count;
   if (result.deferred_count) {
     notice(`已继续上次排图。${result.deferred_count} 张新图片暂未补入，请先处理旧批次，再拖入原目录。`);

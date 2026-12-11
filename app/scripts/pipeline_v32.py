@@ -43,14 +43,14 @@ def copy_temporary_name(destination_name):
 
 
 def copy_verified(source, destination, expected, *, record_temporary=None):
-    destination = Path(destination)
+    destination = archive_stage.output_entry(destination)
     require(not destination.exists() and not destination.is_symlink(), "输出名称已存在：" + destination.name)
-    temporary = destination.with_name(copy_temporary_name(destination.name))
+    temporary = archive_stage.output_entry(destination.with_name(copy_temporary_name(destination.name)))
     require(not temporary.exists() and not temporary.is_symlink(), "输出临时名称已存在")
     owned = None
     try:
         digest, size = hashlib.sha256(), 0
-        source = Path(source)
+        source = local_input_path(source)
         with source.open("rb") as src:
             if "file_id" in expected:
                 source_stat = os.fstat(src.fileno())
@@ -73,7 +73,7 @@ def copy_verified(source, destination, expected, *, record_temporary=None):
         stat = temporary.lstat()
         require(archive_stage.partial_file_identity(stat) == owned and not temporary.is_symlink(),
                 "输出临时文件已被替换")
-        require(not destination.exists() and not destination.is_symlink(), "输出名称已存在：" + destination.name)
+        require(not archive_stage.output_entry(destination).exists() and not destination.is_symlink(), "输出名称已存在：" + destination.name)
         temporary.rename(destination)
         return owned[:2]
     except BaseException:
@@ -254,7 +254,7 @@ class Pipeline(LegacyPipeline):
         else:
             candidates = allowed
         for folder in candidates:
-            if folder.is_dir():
+            if archive_stage.output_entry(folder).is_dir():
                 try:
                     packages = self._verified_published_zip(folder, stage)
                     require(receipt is None or (
@@ -451,7 +451,7 @@ class Pipeline(LegacyPipeline):
                 # Older publishers created the final directory before writing
                 # any ZIP. Use a separate child without moving that directory.
                 delivery = delivery / recovery_folder
-                require(delivery.resolve() == delivery, "恢复输出目录超出登记范围")
+                require(local_input_path(delivery) == delivery, "恢复输出目录超出登记范围")
             zip_stage = self._ordinary_zip_stage(task, common)
             existing = delivery.exists()
             packages = None
@@ -530,7 +530,7 @@ class Pipeline(LegacyPipeline):
                 if stage is None:
                     stage = self._image_stage(task, load_json(job / 'asin-output-plan.json'))
                 folder = self._reviewed_images(task)
-                if any((candidate / archive_stage.PAYLOAD).is_dir()
+                if any(archive_stage.output_entry(candidate / archive_stage.PAYLOAD).is_dir()
                        for candidate in archive_stage.cleanup_candidates(task['output_root'], job_id, prefix=prefix)):
                     stage.verify_delivery(folder)
                 stage.discard()
@@ -682,7 +682,7 @@ class Pipeline(LegacyPipeline):
             else:
                 folder = Path(task['zip_output'])
             candidates = archive_stage.cleanup_candidates(task['output_root'], token)
-            if any((candidate / archive_stage.PAYLOAD).is_dir() for candidate in candidates):
+            if any(archive_stage.output_entry(candidate / archive_stage.PAYLOAD).is_dir() for candidate in candidates):
                 self._verified_published_zip(folder, stage)
             self._cleanup_published_zip(task, stage)
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -739,16 +739,17 @@ class Pipeline(LegacyPipeline):
             return self._start_retry_worker(plan, task, observed, run, background=background)
 
     def _inventory(self, folder, allowed_asins):
-        folder = Path(folder).resolve()
+        folder = local_input_path(folder)
         require(folder.is_dir(), "ASIN 图片目录不存在")
         found, occupied = {}, set()
         for path in sorted(folder.iterdir()):
-            if path.is_dir():
+            resolved = local_input_path(path)
+            if resolved.is_dir():
                 raise image_zip.InputError("ASIN 图片目录不能包含子文件夹：" + path.name)
             match = REVIEWED_IMAGE_NAME.fullmatch(path.name)
             if match is None and path.suffix.lower() not in image_zip.PHOTO_EXT:
                 continue
-            require(path.resolve().parent == folder, "图片指向成品目录之外")
+            require(resolved.parent == folder, "图片指向成品目录之外")
             require(match is not None, "图片命名无效：" + path.name)
             extension = (match[3] or '').lower()
             require('.' + extension in image_zip.SUPPORTED, '成品图片扩展名无效：' + path.name + '（支持 JPG、JPEG、PNG、BMP）')
@@ -803,14 +804,14 @@ class Pipeline(LegacyPipeline):
         folder = Path(task['images_dir'])
         delivery = batch_delivery(task)
         allowed = {delivery / IMAGE_FOLDER, delivery / LEGACY_IMAGE_RECOVERY_FOLDER / IMAGE_FOLDER}
-        require(folder in allowed and folder.resolve() == folder, '图片目录超出本批输出范围')
+        require(folder in allowed and local_input_path(folder) == folder, '图片目录超出本批输出范围')
         return folder
 
     @staticmethod
     def _reviewed_destination(task, preview_id):
         require(isinstance(preview_id, str) and re.fullmatch(r'[0-9a-f]{32}', preview_id), '成品预览标识无效')
         folder = batch_delivery(task) / ('ZIP-' + preview_id[:12])
-        require(folder.resolve() == folder, 'ZIP 输出超出本批范围')
+        require(local_input_path(folder) == folder, 'ZIP 输出超出本批范围')
         return folder
 
     def _recover_reviewed_output(self, task):
@@ -855,7 +856,7 @@ class Pipeline(LegacyPipeline):
             images = self._reviewed_images(task)
             require(str(images) == preview['images_dir'], '成品目录已变化')
             path = images / row['source']
-            require(path.resolve().parent == images, '成品图片超出目录')
+            require(local_input_path(path).parent == images, '成品图片超出目录')
             return path
 
         return preview, archive_stage.ArchiveStage(task['output_root'], 'reviewed-' + preview_id, task['product'],
@@ -966,7 +967,7 @@ class Pipeline(LegacyPipeline):
 
             def run():
                 try:
-                    require(not folder.exists(), '本次 ZIP 输出目录已存在')
+                    require(not archive_stage.output_entry(folder).exists(), '本次 ZIP 输出目录已存在')
                     packages = stage.build()
                     require(self._reviewed_images(task) == images
                             and self._inventory(images, set(task['allowed_asins'])) == current,

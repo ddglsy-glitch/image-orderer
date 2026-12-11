@@ -305,7 +305,7 @@ class Pipeline(LegacyPipeline):
         if root:
             target = root / (state["product"] + "_" + plan["job_id"])
             valid_name(target.name)
-            require(not target.exists(), "本批输出目录已存在，请重新预览")
+            require(not archive_stage.output_entry(target).exists(), "本批输出目录已存在，请重新预览")
             plan.update(output_root=str(root), output_root_id=output_id, delivery_root=str(target))
             if mapping_sheet is not None:
                 plan['mapping_sheet'] = mapping_sheet
@@ -354,7 +354,8 @@ class Pipeline(LegacyPipeline):
         common = image_zip.make_plan(state["root"], order, plan["mapping"])
         durable_json(job / "asin-output-plan.json", image_zip.delivery_plan(common))
         delivery = Path(plan["delivery_root"])
-        require(delivery.resolve() == delivery and delivery.parent == Path(plan["output_root"]), "输出目录超出登记范围")
+        require(delivery.parent == Path(plan["output_root"]), "输出目录超出登记范围")
+        archive_stage.output_entry(delivery)
         image_stage = zip_stage = None
 
         def recheck_source():
@@ -366,7 +367,7 @@ class Pipeline(LegacyPipeline):
         if task["output_mode"] == "images":
             if not delivery.exists():
                 delivery.mkdir()
-            final = delivery / "ASIN图片"
+            final = archive_stage.output_entry(delivery / "ASIN图片")
             allowed_asins = {entry['target'].split('.')[0] for entry in common['entries']}
             if final.exists():
                 inventory = self._inventory(final, allowed_asins)
@@ -382,7 +383,7 @@ class Pipeline(LegacyPipeline):
                     image_stage.verify_delivery(images)
                     inventory = self._inventory(images, allowed_asins)
                     self._output_pipeline._record_ordinary_delivery(task, final, images, inventory=inventory)
-                    require(final.resolve() == final and not final.is_symlink() and not final.exists(),
+                    require(not archive_stage.output_entry(final).exists() and not final.is_symlink(),
                             "本批图片输出目录已存在，不能覆盖")
                     with publication():
                         images.rename(final)
@@ -425,7 +426,7 @@ class Pipeline(LegacyPipeline):
             receipt = self._output_pipeline._ordinary_receipt(task, common, 'zip')
             recorded = Path(receipt['delivery'])
             require(recorded in {delivery, delivery / 'ZIP-恢复'}, 'ZIP 回执指向未登记的交付目录')
-            candidate = recorded if recorded.exists() or recorded.is_symlink() else stage.payload
+            candidate = recorded if archive_stage.output_entry(recorded).exists() or recorded.is_symlink() else stage.payload
             packages = verify(candidate, stage)
             require(receipt['directory_id'] == partial_file_identity(candidate.lstat())
                     and receipt['packages'] == packages, '现有 ZIP 与原交付回执不同，已保留')
@@ -435,7 +436,7 @@ class Pipeline(LegacyPipeline):
         packages = None
         if delivery.exists():
             require(delivery.is_dir(), '已存在的输出位置不是目录，原内容已保留：' + str(delivery))
-            recovery = delivery / 'ZIP-恢复'
+            recovery = archive_stage.output_entry(delivery / 'ZIP-恢复')
             if recovery.exists() or recovery.is_symlink():
                 delivery, packages = recovery, verify(recovery, stage)
             else:

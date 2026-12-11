@@ -15,8 +15,8 @@ from pathlib import Path
 
 from image_zip import InputError, require
 from picture_move import open_stable_reader, remove_file_verified
-from path_identity import local_input_path
-from project_paths import PROJECT_ROOT
+from path_identity import local_input_path, location_key
+from project_paths import DEFAULT_RUNTIME, DEFAULT_WORKSPACE, PROJECT_ROOT
 
 
 SAFE_EXIT_PROTOCOL = "guarded-tasks-downloads-and-windows-v3"
@@ -115,6 +115,24 @@ def registered_process_exited(info):
     except (OSError, OverflowError):
         return None
     return False
+
+
+def default_directory_ids(path, workspace):
+    """Bind relocated launch records to the same physical pair of project directories."""
+    if Path(path).absolute() != DEFAULT_RUNTIME / 'server.json' or Path(workspace).absolute() != DEFAULT_WORKSPACE:
+        return None
+    ids = {}
+    try:
+        for directory in (DEFAULT_WORKSPACE, DEFAULT_RUNTIME):
+            if directory.resolve() != directory:
+                return None
+            key = location_key(directory)
+            if len(key) != 3 or key[0] != 'file':
+                return None
+            ids[directory.name] = list(key[1:])
+    except OSError:
+        return None
+    return ids
 
 
 def read_registration_text(path):
@@ -264,8 +282,14 @@ def read_runtime(path, workspace, *, retire_exited=False):
             and (PROCESS_CREATION_FIELD not in value or type(creation_time) is int and 0 < creation_time <= 0xffffffffffffffff)
             and isinstance(token, str) and re.fullmatch(r"[0-9a-f]{64}", token),
             "图序后台登记文件内容无效。" + restore)
-    require(value["workspace"] == str(Path(workspace).resolve()),
-            "图序后台登记属于另一工作区。请使用当前工作区对应的运行目录，或在原窗口完成批次并退出。")
+    if value["workspace"] != str(Path(workspace).resolve()):
+        prior_dirs = value.get('default_directory_ids')
+        if (prior_dirs and prior_dirs == default_directory_ids(path, workspace)
+                and exited_registration(path, text, value, original)):
+            return None
+        raise InputError(f"图序后台登记属于另一工作区「{value['workspace']}」。请核对所用的运行目录。"
+                         "若已搬动或复制项目，请先确认原后台已退出，"
+                         f"再把当前项目的登记文件「{path}」移到其他位置，重新启动。")
     if exited_registration(path, text, value, original):
         return None
     try:
