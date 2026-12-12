@@ -23,6 +23,7 @@ from drops_v34 import Drops
 from image_zip import InputError, load_json, sha256
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
+from reorder_review import ReorderRequired
 from session_v3 import identity
 from session_v34 import Sessions
 
@@ -890,7 +891,17 @@ drops_v34.copy_verified = stop_copy
                         self.assertEqual(self.sessions.load(prior['session_id'])['files'][0]['sha256'], old_hash)
 
                     fresh = self.drops.preview([str(item)])
-                    self.assertEqual(self.drops.apply(fresh['preview_id'], choice)['session']['files'][0]['sha256'], sha256(photo))
+                    review_id = None
+                    if mode == 'resume':
+                        with self.assertRaises(ReorderRequired) as pending:
+                            self.drops.apply(fresh['preview_id'], choice)
+                        review = pending.exception.review
+                        self.assertEqual(review['changed_files'], [
+                            {'file': photo.name, 'content_changed': True, 'identity_changed': replace_file}])
+                        self.assertFalse(self.sessions.file(fresh['session_id']).is_file())
+                        review_id = review['review_id']
+                    opened = self.drops.apply(fresh['preview_id'], choice, review_id)
+                    self.assertEqual(opened['session']['files'][0]['sha256'], sha256(photo))
 
     def test_legacy_resume_preview_recovers_the_existing_draft_without_a_snapshot(self):
         preview = self.drops.preview([str(self.root)])
