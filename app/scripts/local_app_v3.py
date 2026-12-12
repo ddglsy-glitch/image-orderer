@@ -213,13 +213,16 @@ class Handler(BaseHTTPRequestHandler):
         path = sessions.workspace / 'desktop-resume' / (family + '.json')
 
         def read():
-            try:
-                saved = load_json(path)['session_id']
-            except FileNotFoundError:
-                return {}
-            if saved is not None:
-                sessions.file(saved)
-            return {'lastSession': saved}
+            for version in (family, *getattr(self.server, 'resume_fallbacks', ())):
+                try:
+                    saved = load_json(path.with_name(version + '.json'))['session_id']
+                except FileNotFoundError:
+                    continue
+                if saved is not None:
+                    sessions.file(saved)
+                # A saved null means the user ended the session. Never resurrect it.
+                return {'lastSession': saved}
+            return {}
 
         if change is None:
             return read()
@@ -528,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     root = self.server.picker()
                     if root:
-                        return self.send_persistent(self.server.sessions.open_root, root)
+                        return self.send_persistent(self.server.sessions.open_user_folder, root)
                     result = {"cancelled": True}
                 finally:
                     self.server.picker_lock.release()

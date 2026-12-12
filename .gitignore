@@ -20,6 +20,27 @@ sessions-v3/
 *.image-orderer.html
 *.image-orderer-draft.json
 *.image-orderer-runtime.json
+# Downloaded manifests and backups may include local paths and product data.
+# WebView2 appends " (1)" before the extension for duplicate downloads.
+*-草稿.json
+*-草稿 ([0-9]*).json
+*-确认清单.json
+*-确认清单 ([0-9]*).json
+*-按位置确认单-v5.json
+*-按位置确认单-v5 ([0-9]*).json
+*-未保存排图-查看备份.json
+*-未保存排图-查看备份 ([0-9]*).json
+*-已确认清单-*.json
+*-标记草稿-*.json
+*-已确认排序-*.json
+*-排序草稿-*.json
+order.json
+order ([0-9]*).json
+*.image-orderer.html.crdownload
+*.image-orderer ([0-9]*).html
+*.image-orderer-draft ([0-9]*).json
+*.image-orderer-runtime ([0-9]*).json
+*.json.crdownload
 # Standalone legacy image_zip.py build deliveries.
 image-zip-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/
 .task-journal.lock

@@ -179,6 +179,17 @@ def slot(position):
     return "MAIN" if position == 1 else f"PT{position - 1:02d}"
 
 
+def assign_opening_slots(files):
+    """Fill the first nine supported photos per color, in the supplied order."""
+    counters = {}
+    for row in files:
+        key = catalog_data.color_spelling(row['color']) if row['color'] else None
+        n = None
+        if key and row['supported']:
+            n = counters[key] = counters.get(key, 0) + 1
+        row['position'] = n if n and n <= 9 else None
+
+
 def position(value):
     require(isinstance(value, str) and (value == "MAIN" or re.fullmatch(r"PT0[1-8]", value)), f"超出九个位置或槽位无效：{value}")
     return 1 if value == "MAIN" else int(value[2:]) + 1
@@ -535,6 +546,10 @@ class Sessions:
         require(not inside_any(self.workspace, [root]), "请选择商品图片目录，不能选择包含工作流自身的目录")
         return root
 
+    def open_user_folder(self, root):
+        """User-facing opening, distinct from internal creation of imported drafts."""
+        return self.open_root(root)
+
     def open_root(self, root, **options):
         from task_journal import require_recovered_sources
 
@@ -546,7 +561,7 @@ class Sessions:
 
     def _open_root(self, root, *, paths=None, session_id=None, initial_rows=None, receipt=None,
                    product_override=None, catalog_version=None, product_inventory=None, product_proof=None,
-                   file_snapshot=None, finalize=None, opening_catalog=None):
+                   file_snapshot=None, finalize=None, opening_catalog=None, before_save=None):
         root_file_id = identity(root)
         catalog = self.catalog(catalog_version) if opening_catalog is None else opening_catalog
         product = product_override
@@ -555,21 +570,16 @@ class Sessions:
             product = "" if is_drop_import_root(root, self.workspace) else infer_product(catalog, root.name)
         colors = list(catalog["products"].get(product, {}).get("colors", {}))
         known = colors or list(dict.fromkeys([c[0] for c in BASIC_COLORS] + catalog["all_colors"]))
-        files, counters = [], {}
+        files = []
         candidates = recursive_files(root, image_zip.PHOTO_EXT) if paths is None else (
             root / named_path(path).relative_to(named_path(root)) for path in paths)
         for path in sorted(candidates, key=lambda p: natural(p.relative_to(root).as_posix())):
             if path.suffix.lower() not in image_zip.PHOTO_EXT or paths is not None and not path.is_file():
                 continue
             row = initial_rows[path_key(path)] if initial_rows is not None else scan_photo(path, root, known)
-            color = row["color"]
-            key = catalog_data.color_spelling(color) if color else None
-            n = counters.get(key, 0) + 1 if key and row["supported"] else None
-            if n is not None:
-                counters[key] = n
-            row["position"] = n if n and n <= 9 else None
             files.append(row)
         require(files, "这个目录没有可识别的图片文件")
+        assign_opening_slots(files)
         index_photo_paths(files)
         if file_snapshot is not None:
             require(len(files) == len(file_snapshot) and photo_inventory(files) == photo_inventory(file_snapshot),
@@ -593,6 +603,8 @@ class Sessions:
         if finalize is not None:
             finalize(state)
         require(identity(root) == root_file_id, '原图目录在读取期间已变化，请重新打开')
+        if before_save is not None:
+            before_save(state)
         self.persist(state)
         return state
 
@@ -638,6 +650,7 @@ class Sessions:
             self.require_legacy_editable_scope(state)
             require(payload.get("revision") == state["revision"], "页面数据已过期，请刷新任务后重试")
             rows = payload.get("layout")
+            scope_v32.require_assignments(rows)
             require(isinstance(rows, list) and len(rows) == len(state["files"]), "图片布局不完整")
             original = {f["id"]: f for f in state["files"]}
             used, positions = set(), set()
@@ -730,6 +743,7 @@ class Sessions:
             assignments = {}
             overflow, unassigned = [], set()
             if data["format_version"] == 3:
+                scope_v32.require_assignments(data.get('files'))
                 require(isinstance(data.get("source_root"), str) and same_named_location(data["source_root"], state["root"]),
                         "清单原图目录不一致，请选择正确目录")
                 if retain_unselected is not None:
@@ -745,10 +759,10 @@ class Sessions:
                     require(row.get("file_id") == found["file_id"],
                             f"确认清单中的原图身份已变化，请重新核对：{Path(found['source_path']).name}")
                     seen.add(found["id"])
-                    n = row.get("position")
+                    n = row["position"]
                     if n is not None:
                         slot(n)
-                    assignments[found["id"]] = {"id": found["id"], "color": row.get("color"), "position": n}
+                    assignments[found["id"]] = {"id": found["id"], "color": row["color"], "position": n}
             else:
                 require(data.get("folder_name") == Path(state["root"]).name, "清单文件夹名称不一致")
                 root = Path(state['root'])

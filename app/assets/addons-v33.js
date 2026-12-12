@@ -216,7 +216,14 @@ function resetSlotPreview(){
 function visibleSlotPreview(plan){
  return Boolean(plan&&T33.slotPreview===plan&&S.session===T33.slotOwner&&$('slot-preview-dialog').open);
 }
-function slotButtons(){const chosen=[...$('export-slots').querySelectorAll('input:checked')];const valid=chosen.length&&($('export-color-mode').value==='all'||$('export-colors').querySelector('input:checked'));$('slot-images').disabled=!valid||S.working;$('slot-zip').disabled=!valid||S.working;resetSlotPreview();}
+function slotButtons(){
+ const chosen=[...$('export-slots').querySelectorAll('input:checked')];
+ const valid=chosen.length&&($('export-color-mode').value==='all'||$('export-colors').querySelector('input:checked'));
+ $('slot-images').disabled=!valid||S.working;
+ $('slot-zip').disabled=!valid||S.working;
+ resetSlotPreview();
+ window.drawSlotScope34?.();
+}
 function showSlotSelection(){
  const colors=actualColors();
  $('export-slots').innerHTML=Array.from({length:9},(_,i)=>{const label=M.slot(i+1);return `<label><input type="checkbox" value="${label}" ${i===0?'checked':''}> ${label}${i===0?'（主图）':''}</label>`;}).join('');
@@ -282,7 +289,9 @@ async function previewSlotOutput(action){
  finally{if(T33.slotEpoch===epoch)button.textContent=caption;}
 }
 $('slot-preview-dialog').addEventListener('close',()=>{
- if(!$('slot-preview-dialog').open)resetSlotPreview();
+ // The native close event is queued. A new selection or a new request may
+ // already have retired that preview and started a different epoch.
+ if(!$('slot-preview-dialog').open && T33.slotPreview)resetSlotPreview();
 });
 $('slot-images').onclick=guarded(()=>previewSlotOutput('images'));$('slot-zip').onclick=guarded(()=>previewSlotOutput('package'));
 $('slot-execute').onclick=guarded(async()=>{

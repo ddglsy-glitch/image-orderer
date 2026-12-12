@@ -56,6 +56,7 @@ class Sessions(BaseSessions):
             require(session_id not in self.busy, '该任务正在执行，请稍候')
             state = self.load(session_id)
             require(payload.get('revision') == state['revision'], '页面数据已过期，请重新载入任务')
+            scope_rules.require_assignments(payload.get('layout'))
             payload = self.layout_payload(state, payload)
             rows = payload.get('layout')
             require(isinstance(rows,list) and len(rows) == len(state['files']), '图片布局不完整')

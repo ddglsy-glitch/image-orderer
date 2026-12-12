@@ -9,12 +9,13 @@ from draft_moves import rebind_shared_paths, shared_archive_files
 from image_zip import InputError, load_json, require
 from pipeline_v3 import batch_blocks_edits, undo_blocks_edits
 from root_journal import require_no_registered_drops
+from reorder_review import require_review
 from path_identity import same_named_location
 from session_v3 import CatalogUnavailable, DraftUnavailable, path_key, read_draft_record, slot
 from session_v33 import Sessions as PreviousSessions
 from task_journal import PENDING_RENAME_STATES, planned_session, require_task_identity
 
-VERSION = '3.4.9'
+VERSION = '3.5.0'
 IMAGE_DRAFT_CACHE_SIZE = 4
 
 
@@ -211,6 +212,23 @@ class Sessions(PreviousSessions):
     def allowed(self, state):
         allowed = super().allowed(state)
         return allowed + shared_archive_files(self, state, allowed)
+
+    def open_user_folder(self, root, *, confirmation=None, previous_id=None, **options):
+        """Compare under the same root lock that protects the eventual save."""
+        root = self.source_directory(root)
+        with self.lock, self.lock_root(root):
+            recent = self.find_folder(root)
+            if previous_id is not None:
+                require(recent and recent['session_id'] == previous_id, '该目录的最新草稿已变化，请重新打开目录')
+            if not recent:
+                require(confirmation is None, '找不到原草稿，请重新打开目录核对')
+                return self.open_root(root, **options)
+            saved = read_draft_record(self.file(recent['session_id']))
+
+            def check(proposed):
+                require_review(saved, proposed, confirmation)
+
+            return self.open_root(root, before_save=check, **options)
 
     def open_root(self, root, **options):
         root = self.source_directory(root)

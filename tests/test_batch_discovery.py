@@ -411,13 +411,13 @@ class BatchDiscoveryTests(unittest.TestCase):
             self.assertEqual(read()['files'][0]['source_path'], str(restored))
 
     def test_archive_draft_tracks_an_exact_rename_committed_by_a_child_draft(self):
-        def cli(*args):
+        def cli(*args, expect=0):
             result = subprocess.run(
                 [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'),
                  '--workspace', str(self.workspace), *map(str, args)],
                 capture_output=True, text=True, encoding='utf-8', timeout=30,
             )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.returncode, expect, result.stdout + result.stderr)
             return json.loads(result.stdout)
 
         child = self.folder / 'angles'
@@ -428,7 +428,11 @@ class BatchDiscoveryTests(unittest.TestCase):
         self.image(blue)
         child_open = cli('open', '--root', child)
         child_id = child_open['session_id']
-        parent = cli('open', '--root', self.folder)
+        # The new nested source sorts ahead of the parent's existing MAIN.
+        review = cli('open', '--root', self.folder, expect=2)['reorder_review']
+        red = next(row for row in review['changes'] if row['slot'] == 'MAIN' and row['color'] == 'Red')
+        self.assertEqual(red['after'], ['angles/Red (2).png'])
+        parent = cli('open', '--root', self.folder, '--confirm-reorder', review['review_id'])
         parent_id = parent['session_id']
         self.initial.sessions.update(parent_id, {'revision': parent['revision'], 'layout': [
             {**row, 'color': 'Blue', 'position': 1} if row['source_path'] == str(blue)

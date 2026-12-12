@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -14,11 +15,12 @@ from catalog_v31 import Reports
 from image_zip import InputError, load_json, require
 from pipeline_v33 import Pipeline
 from preparation_v33 import Preparation
+from reorder_review import ReorderRequired
 from output_mapping import confirmed_output_id
 from rename_files import export_draft
 from session_v3 import path_key
 from session_v33 import Sessions
-from task_journal import planned_session
+from task_journal import planned_session, read_task, require_task_identity
 
 
 def context(sessions, args, order=None):
@@ -98,6 +100,40 @@ def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=No
     return image_zip.read_mapping(path), mapping_hash
 
 
+def task_status(pipeline, prep, task_id, session_id=None):
+    """Look up one receipt directly, including batches beyond the recent list."""
+    def require_session(receipt):
+        if session_id is None:
+            return
+        # Suffix operations update every draft that shares a renamed file.
+        # Only the affected drafts, not all drafts in the folder, belong here.
+        if task_id.startswith('prep-') and receipt.get('mode') == 'suffix':
+            affected = receipt.get('affected_session_ids')
+            matches = isinstance(affected, list) and session_id in affected
+        else:
+            matches = receipt.get('session_id') == session_id
+        require(session_id and matches, '批次不属于指定草稿')
+
+    if task_id.startswith('v3-'):
+        path = pipeline.task_path(task_id) / 'task.json'
+        refresh = pipeline.task
+    elif task_id.startswith('prep-'):
+        path = prep.task_dir(task_id) / 'task.json'
+        refresh = prep.task
+    else:
+        require(re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{8}', task_id), '无效批次标识')
+        path = pipeline.tasks / task_id / 'task.json'
+        refresh = None
+
+    require(path.is_file(), '找不到执行批次：' + task_id)
+    record = read_task(path)
+    require_session(record)
+    result = refresh(task_id) if refresh else legacy.refresh_legacy_task(path, record)
+    require_task_identity(path, result)
+    require_session(result)
+    return result
+
+
 def session_status(sessions, pipeline, session_id):
     state = sessions.load(session_id)
     recent_tasks = []
@@ -114,7 +150,8 @@ def session_status(sessions, pipeline, session_id):
             'recent_tasks': recent_tasks}
 
 
-def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, allow_direct_catalog=True):
+def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, allow_direct_catalog=True,
+         folder_opener=None):
     commands = {"open", "confirm-product", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve", "merge-preview", "merge-run", "suffix-preview", "suffix-run", "prep-status", "prep-undo", "slot-preview", "slot-run"}
     argv = sys.argv[1:]
@@ -137,9 +174,15 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
     parser.add_argument("--folder", action="append", help="合并源目录，可重复")
     parser.add_argument("--suffix")
     parser.add_argument("--slot", action="append", help="只读输出槽位，例如 MAIN 或 PT03，可重复")
+    if folder_opener is not None:
+        opening = parser.add_mutually_exclusive_group()
+        opening.add_argument("--resume", action="store_true", help="open 继续同一目录上次的排图，保留空位")
+        opening.add_argument("--confirm-reorder", help="open 核对重排差异后，用本次 review_id 确认新建")
     args = parser.parse_args(argv)
     try:
-        legacy.check_command_arguments(parser, args)
+        legacy.check_command_arguments(parser, args, status_filters={'task', 'session'})
+        if folder_opener is not None and (args.resume or args.confirm_reorder is not None):
+            require(args.command == 'open', '--resume 和 --confirm-reorder 只用于 open')
         if args.command in {"merge-run", "suffix-run"}:
             legacy.require_frozen_preview_arguments(parser, args)
             require(args.preview_id, "需要 --preview-id 指定已确认的文件夹准备预览")
@@ -205,7 +248,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
             serve_function(args.workspace, port=args.port or 0, runtime=args.runtime)
             return 0
         elif args.command == "open":
-            result = sessions.open_root(args.root)
+            result = folder_opener(sessions, pipeline, args) if folder_opener else sessions.open_user_folder(args.root)
         elif args.command == "confirm-product":
             require(args.session and args.sku, "需要 --session 和 --sku")
             confirm = getattr(sessions, "confirm_product", None)
@@ -268,6 +311,8 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
             result = pipeline.preview_output(args.task)
         elif args.command == "output-package":
             result = pipeline.pack_output(args.preview_id, background=False)
+        elif args.command == "status" and args.task is not None:
+            result = task_status(pipeline, prep, args.task, args.session)
         elif args.command == "status" and args.session is not None:
             result = session_status(sessions, pipeline, args.session)
         else:
@@ -285,6 +330,10 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
             if draft_warnings:
                 result['recent_session_warnings'] = draft_warnings
         return legacy.print_execution_result(result, args.command)
+    except ReorderRequired as exc:
+        print(json.dumps({'status': 'needs-confirmation', 'error': str(exc),
+                          'reorder_review': exc.review}, ensure_ascii=False, indent=2))
+        return 2
     except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
         return 2

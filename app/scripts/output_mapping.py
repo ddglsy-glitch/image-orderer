@@ -12,7 +12,7 @@ from session_v3 import DraftUnavailable, identity, read_draft_record, require_ou
 from session_v33 import Sessions as ProvenanceSessions
 
 
-OUTPUT_PREVIEW_REVISION = 17
+OUTPUT_PREVIEW_REVISION = 18
 RETAINED_OUTPUT_VERSIONS = {'3.1.0', '3.2.1'}
 
 
@@ -138,11 +138,24 @@ def reviewed_product_state(pipeline, task, plan, slot_export, frozen):
     return state, selected_ids
 
 
-def check_temporary_json_asins(sessions, state, path, mapping):
-    if Path(path).suffix.lower() == '.json' and state['product']:
-        catalog_data.require_json_asin_ownership(
-            sessions.catalog(state['catalog_version']), state['product'],
-            (asin for values in mapping.values() for asin in values))
+def selected_asins(sessions, state, mapping, rows, scope, *, temporary, previous_plan=None):
+    """Use the same scoped mapping for previews, delivery targets and legacy rechecks."""
+    by_color = {}
+    for row in rows:
+        by_color.setdefault(row['color'], []).append(row['id'])
+    groups = [{'label': label, 'order': ids} for label, ids in by_color.items()]
+    if hasattr(sessions, 'check_mapping_colors'):
+        sessions.check_mapping_colors(state, mapping, list(by_color), '临时映射' if temporary else '商品报告')
+    normalized = scopes.normalize_mapping(mapping, groups, scope)
+    if previous_plan is not None:
+        approved = scopes.normalize_mapping(previous_plan['mapping'], groups, scope)
+        require({c: set(asins) for c, asins in approved.items()} == {c: set(asins) for c, asins in normalized.items()},
+                '原批次的 ASIN 与重新核对结果不同')
+    selected = {color: normalized[image_zip.color_key(color)] for color in by_color}
+    if not temporary:
+        return selected, []
+    catalog = sessions.catalog(state['catalog_version'])
+    return selected, catalog_data.require_temporary_asin_ownership(catalog, state['product'], selected)
 
 
 def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):
@@ -165,7 +178,6 @@ def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):
         is_pinned_report = path == local_input_path(pinned)
         if is_pinned_report:
             mapping = scopes.mapping_for(sessions.catalog(version), product, scope, colors)
-            source = '商品报告'
         elif path.suffix.lower() == '.xlsx':
             exact, known = True, ()
             if version:
@@ -178,18 +190,9 @@ def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):
             mapping = image_zip.read_mapping(path, product, sheet=plan.get('mapping_sheet'),
                                              exact_product=exact or exact_excel, colors=colors,
                                              known_products=known)
-            source = '临时映射'
         else:
             mapping = image_zip.read_mapping(path)
-            source = '临时映射'
-        provenance.check_mapping_colors({**frozen, 'product': product, 'catalog_version': version},
-                                        mapping, colors, source)
-        groups = [{'label': color, 'order': [row['id'] for row in rows if row['color'] == color]} for color in colors]
-        approved = scopes.normalize_mapping(plan['mapping'], groups, scope)
-        rechecked = scopes.normalize_mapping(mapping, groups, scope)
-        if not is_pinned_report:
-            check_temporary_json_asins(sessions, {'product': product, 'catalog_version': version}, path, rechecked)
-        require({c: set(asins) for c, asins in approved.items()} == {c: set(asins) for c, asins in rechecked.items()},
-                '原批次的 ASIN 与重新核对结果不同')
+        selected_asins(provenance, {**frozen, 'product': product, 'catalog_version': version}, mapping, rows, scope,
+                       temporary=not is_pinned_report, previous_plan=plan)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise InputError(f'旧批次的 ASIN 映射无法核验（{exc}），请用当前版本重新预览；已整理的图片可按位置生成') from exc

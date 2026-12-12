@@ -23,7 +23,7 @@ from draft_moves import require_latest_rename
 from image_validation import require_image
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
 from launch_support import registered_process_exited, windows_process_state
-from output_mapping import check_temporary_json_asins, hold_output_directory, validate_previous_mapping
+from output_mapping import hold_output_directory, selected_asins, validate_previous_mapping
 from picture_move import locate_transaction_pictures, move_picture_verified
 from rename_files import durable_json, require_movable_picture, valid_name
 from session_v3 import (Sessions, check_file, draft_root_id, hold_draft_root, identity, new_archive_root, now, path_key, require_color_confirmation,
@@ -768,6 +768,7 @@ class Pipeline:
                                 "extra": row["position"] is None and operation == "organize"})
             require_external_archive(root, archive, entries)
             mapping, catalog_file, output_count, asin_count = None, None, 0, 0
+            new_asins = []
             if action == "package":
                 for row in selected:
                     require_image(row['source_path'])
@@ -779,15 +780,12 @@ class Pipeline:
                 else:
                     require(mapping_path, "临时映射需要记录其来源文件")
                     mapping = mapping_override
-                groups = [{"label": c, "order": [r["id"] for r in selected if r["color"] == c]}
-                          for c in dict.fromkeys(f["color"] for f in selected)]
-                normalized = scope_v32.normalize_mapping(mapping, groups, scope_v32.ALL)
-                if mapping_override is not None:
-                    check_temporary_json_asins(self.sessions, state, mapping_path, normalized)
-                asin_count = len({a for values in normalized.values() for a in values})
+                asin_by_color, new_asins = selected_asins(self.sessions, state, mapping, selected, scope_v32.ALL,
+                                                          temporary=mapping_override is not None)
+                asin_count = len({a for values in asin_by_color.values() for a in values})
                 estimates = []
                 for row in selected:
-                    for asin in normalized[color_key(row["color"])]:
+                    for asin in asin_by_color[row["color"]]:
                         estimates.append({"source": row["source_path"], "target": f"{asin}.{slot(row['position'])}{Path(row['source_path']).suffix.lower()}", "size": row["size"]})
                 if zip_split is not None:
                     zip_split(estimates)
@@ -804,6 +802,8 @@ class Pipeline:
                     "mapping_sha256": mapping_sha256,
                     "asin_count": asin_count,
                     "before": {**state, "root_file_id": root_id}}
+            if new_asins:
+                plan['new_asins'] = new_asins
             if mapping_sheet is not None and catalog_file:
                 plan['mapping_sheet'] = mapping_sheet
             if draft_before is not None:

@@ -1476,7 +1476,10 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         ])
         self.assertTrue(any('ambiguous_color_variant' in item['reasons'] for item in ambiguous['issue_details']))
         self.command('report-apply', '--preview-id', ambiguous['preview_id'])
-        active = self.command('open', '--root', self.root)['session_id']
+        review = self.command('open', '--root', self.root, expect=2)['reorder_review']
+        self.assertTrue(review['catalog_changed'])
+        self.assertEqual(review['unplaced'], ['Dk-Blue-1.jpg'])
+        active = self.command('open', '--root', self.root, '--confirm-reorder', review['review_id'])['session_id']
         refused = self.command('slot-run', '--session', active, '--color', 'Blue', '--output-root', self.output, expect=2)
         self.assertIn('短前缀', refused['error'])
         book.active.append(('ME123-CD-Blue-L', 'B000000007'))
@@ -3657,7 +3660,10 @@ const pick = async (...files) => {
             book.close()
         pipeline = Pipeline(Sessions(self.workspace))
         options = dict(mapping_override={'Red': ['B000000092']}, mapping_path=mapping, output_root=self.output)
-        with patch.object(Pipeline, 'output_preview_revision', 9):
+        # Only the historical producer lacked the bound-report ownership check.
+        # All retry, review and replay commands below run against current rules.
+        with (patch.object(Pipeline, 'output_preview_revision', 9),
+              patch.object(catalog_data, 'require_temporary_asin_ownership', return_value=[])):
             images = pipeline.prepare(session, 'images', **options)
             ready = pipeline.start(images['preview_id'], background=False)
             self.assertEqual(ready['status'], 'images-ready', ready)

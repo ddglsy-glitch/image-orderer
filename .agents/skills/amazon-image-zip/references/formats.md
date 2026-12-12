@@ -10,7 +10,7 @@
 
 会话、预览、批次和清单共用 `scope: {"mode":"all","colors":[]}` 或 `{"mode":"colors","colors":["Red","Blue"]}`。颜色按当前文件分组解析，歧义或未知名称报错。新任务和旧清单缺省为all；局部草稿允许空选择，执行必须非空。改变范围增修订号并使旧预览失效。
 
-局部草稿/确认单使用 `format_version: 4`，全部模式保持3；`tool_version: 3.2.0`。保留完整files，groups和extra_files仅含范围内图片，`untouched_files`列出未选ID。新版读1–4版，旧入口拒绝4版；禁止将局部范围塞入第3版清单。`/api/save`接受scope，`/api/preview`可传本批scope，确认导出使用预览范围。CLI重复`--color`或`--all-colors`覆盖本批默认，执行后任务记住所用范围。
+局部草稿/确认单使用 `format_version: 4`，全部模式保持3；`tool_version` 记录实际程序版本。第3、4、6版清单的每张图都需要 `color` 和 `position` 字段。未定颜色或未入槽用显式 `null` 表达，不能靠省略字段清空。保留完整files，groups和extra_files仅含范围内图片，`untouched_files`列出未选ID。新版读1–4版，旧入口拒绝4版；禁止将局部范围塞入第3版清单。`/api/save`接受scope，`/api/preview`可传本批scope，确认导出使用预览范围。普通 CLI 重复 `--color` 或使用 `--all-colors` 可覆盖本批范围，批次保存实际范围，草稿仍保留原先选择。
 
 局部文件计划desired、summary、entries只含本次涉及的文件；`processed_ids`、`untouched_ids`、`handled_colors`、`untouched_colors`明确记录边界。未选颜色不改名、不移动额外图、不改布局、不输出。内部打包仍用第2版完整目录清单：所选入槽图进入groups，原目录中其余图片进入untouched，避免残缺清单失去完整性检查。
 
@@ -26,7 +26,7 @@
 - `groups`：颜色label、入槽文件ID `files`，及ID→MAIN/PT01–PT08的 `slots`。槽位来自明确position，不按数组顺序重新编号。
 - `extra_files`：额外图ID；归属颜色保留在files。`archive_roots` 登记本任务已产生的备用批次目录；`extra_policy` 固定archive-to-parent。`ui` 保存模式、显示、当前颜色、新增颜色，导入不会重填空位。
 
-会话在workspace `sessions-v3/<ID>/session.json`，包含root、完整files、archive_roots、history和last_job。文件作用范围由原目录和已登记备用目录决定，浏览器请求不能传入任意读写路径。原生选择目录才注册新原目录；所有修改请求校验Host、Origin和会话令牌，响应不允许跨域，本地服务只监听127.0.0.1。不提供命令执行、任意路径下载、账号或后台接口。
+会话在workspace `sessions-v3/<ID>/session.json`，包含root、完整files、archive_roots、history和last_job。文件作用范围由原目录和已登记备用目录决定，浏览器请求不能传入任意读写路径。通过专用窗口选择、粘贴目录或拖入图片可注册新任务；所有修改请求校验Host、Origin和会话令牌，响应不允许跨域，本地服务只监听127.0.0.1。不提供命令执行、任意路径下载、账号或后台接口。
 
 预览在 `previews-v3/<ID>.json`；执行在 `tasks/v3-<24位批次ID>/`。额外图实际目录为 `<root.parent>/<root.name>-未选用图片/<批次ID>/`，保留相对父目录及当前原名；同任务已有备用图若仍未选，留原备用批次。选回入槽后恢复到原图目录。每次整理创建独立批次，不覆盖旧输出。
 
@@ -34,7 +34,7 @@
 
 打包通过内部format_version2适配单调用既有引擎（仅入槽图片、明确slots），不影响外部format3或旧引擎兼容性。ZIP采用STORE、最多1000张、严格小于900,000,000字节，写前预估写后核验；内容逐图SHA-256与原件一致。格式JPG/JPEG/PNG/BMP，其他已识别图片显式进入额外区；文件头异常也会标为无法预览，不自动转换格式。
 
-旧清单导入核对目录名/文件清单/大小/哈希，以旧明确slots为准；没有slots的旧order按顺序映射。PT09及以上停止并列出无效槽位，用户调整后重导，不静默省略。
+旧清单导入核对目录名/文件清单/大小/哈希，以旧明确slots为准；没有slots的旧order按顺序映射。九格流程直接执行含 PT09 及以上的旧确认单时停止。恢复为草稿时保留九格内的空位，把超出九格的图片按清单顺序放到额外区并提示核对。
 
 ## 2.0 兼容格式
 

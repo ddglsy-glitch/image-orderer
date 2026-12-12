@@ -215,7 +215,7 @@ class Handler(legacy.Handler):
                 require(not self.server.sessions.busy, "请等待文件操作完成")
                 root = str(data["path"]).strip().strip('"')
                 require(root, "请输入图片文件夹的完整路径")
-                return self.send_persistent(self.server.sessions.open_root, root)
+                return self.send_persistent(self.server.sessions.open_user_folder, root)
             elif path == "/api/select":
                 kind = data.get("kind")
                 require(kind in {"images", "output", "report"}, "选择类型无效")

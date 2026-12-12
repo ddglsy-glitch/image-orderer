@@ -19,10 +19,10 @@ import archive_stage
 import image_zip
 import task_journal
 import scope_v32 as scopes
-from image_zip import color_key, load_json, require, sha256
+from image_zip import load_json, require, sha256
 from image_validation import require_image
-from output_mapping import (check_temporary_json_asins, confirmed_output_id, hold_output_directory,
-                            output_directory_id, preview_output_id)
+from output_mapping import (confirmed_output_id, hold_output_directory, output_directory_id, preview_output_id,
+                            selected_asins)
 from picture_move import remove_empty_directory_verified, remove_file_verified
 from rename_files import durable_json, valid_name
 from session_v3 import check_file, existing_directory, identity, now, path_key, position, require_output_outside_sources, slot
@@ -111,14 +111,11 @@ class SlotExport:
             else:
                 require(mapping_path, '临时映射需要记录来源文件')
                 mapping, catalog_file = mapping_override, local_input_path(mapping_path)
-            self.sessions.check_mapping_colors(state, mapping, participating, '商品报告' if mapping_override is None else '临时映射')
-            normalized = scopes.normalize_mapping(mapping, [{'label': c, 'order': [r['id'] for r in rows if r['color'] == c]}
-                                                            for c in participating], scope)
-            if mapping_override is not None:
-                check_temporary_json_asins(self.sessions, state, catalog_file, normalized)
+            asin_by_color, new_asins = selected_asins(self.sessions, state, mapping, rows, scope,
+                                                      temporary=mapping_override is not None)
             entries, targets = [], set()
             for row in rows:
-                for asin in normalized[color_key(row['color'])]:
+                for asin in asin_by_color[row['color']]:
                     value = slot(row['position'])
                     require((asin, value) not in targets, '重复目标槽位：' + asin + '.' + value)
                     targets.add((asin, value))
@@ -148,6 +145,8 @@ class SlotExport:
                     'partial_receipt_format': PARTIAL_RECEIPT_FORMAT,
                     'completion_receipt_format': COMPLETION_RECEIPT_FORMAT,
                     'signature': self.signature(state, chosen, values)}
+            if new_asins:
+                plan['new_asins'] = new_asins
             if mapping_sheet is not None:
                 plan['mapping_sheet'] = mapping_sheet
             if hasattr(self.pipeline, 'output_preview_revision'):

@@ -122,7 +122,12 @@ internal static class NativeDropProbe
                     if (args[3] == "ole")
                     {
                         composition = await core.Environment.CreateCoreWebView2CompositionControllerAsync(form.Handle);
-                        composition.Bounds = new Rectangle(0, 0, 900, 540);
+                        // Keep the synthetic content viewport independent of the
+                        // Windows desktop scale and the host window's nonclient area.
+                        composition.ShouldDetectMonitorScaleChanges = false;
+                        composition.RasterizationScale = 1.0;
+                        composition.ZoomFactor = 1.0;
+                        composition.Bounds = new Rectangle(0, 0, 1280, 680);
                         composition.IsVisible = composition.AllowExternalDrop = true;
                         var raw = typeof(CoreWebView2CompositionController).GetProperty("_nativeICoreWebView2CompositionController3", BindingFlags.NonPublic | BindingFlags.Instance);
                         target = (IOleWebView)raw.GetValue(composition, null);
@@ -133,6 +138,12 @@ internal static class NativeDropProbe
                     foreach (var c in cases)
                     {
                         await Wait(core, (string)c["before"]);
+                        if (composition != null && c.ContainsKey("viewport"))
+                        {
+                            var size = ((System.Collections.IEnumerable)c["viewport"]).Cast<int>().ToArray();
+                            composition.Bounds = new Rectangle(0, 0, size[0], size[1]);
+                            await Wait(core, "innerWidth===" + size[0] + " && innerHeight===" + size[1]);
+                        }
                         await core.ExecuteScriptAsync("window.probeEvents=[];if(!window.probeListening){window.probeListening=true;for(const type of ['dragenter','dragover','drop'])window.addEventListener(type,e=>{if(probeEvents.length<30)probeEvents.push([type,e.target.tagName])},{capture:true});chrome.webview.addEventListener('message',e=>probeEvents.push(e.data.kind));}");
                         string[] files = ((System.Collections.IEnumerable)c["paths"]).Cast<string>().ToArray();
                         if (files.Length != 0)

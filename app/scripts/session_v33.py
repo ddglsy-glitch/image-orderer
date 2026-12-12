@@ -12,7 +12,7 @@ import task_journal
 from image_zip import InputError, PHOTO_EXT, color_key, load_json, require
 from image_validation import LEGACY_ERROR, inspect_image
 from path_identity import in_named_tree, named_path, same_named_location
-from session_v3 import (CatalogUnavailable, DraftUnavailable, check_file, empty_catalog, infer_product, is_drop_import_root, now, path_key, photo_inventory,
+from session_v3 import (CatalogUnavailable, DraftUnavailable, assign_opening_slots, check_file, empty_catalog, infer_product, is_drop_import_root, now, path_key, photo_inventory,
                         read_draft_record)
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions
@@ -25,7 +25,7 @@ SKU_SUPERSEDED = '同一目录的其他草稿选择不同款号或图片证据�
 MERGE_DIRECTORY = re.compile(r'-合并-\d{8}-\d{6}-([a-f0-9]{6})$')
 LEGACY_FILE_ERROR = '原图片缺失或已改动，也可能暂时无法读取。恢复原文件后可重新打开任务。'
 RECHECK_LEGACY_ERRORS = (LEGACY_ERROR, LEGACY_FILE_ERROR)
-MERGE_PRODUCT_EVIDENCE = ContextVar('merge_product_evidence', default=None)
+PRODUCT_EVIDENCE = ContextVar('product_evidence', default=None)
 
 
 def merge_product_candidates(plan):
@@ -103,15 +103,16 @@ class Sessions(BaseSessions):
         yield from (self.workspace / 'sessions-selected-v34').glob('*/session.json')
 
     @contextmanager
-    def use_merge_product_evidence(self, drafts):
-        token = MERGE_PRODUCT_EVIDENCE.set((self, tuple(drafts)))
+    def use_product_evidence(self, drafts):
+        """Share one read within a single decision, never across preview and delivery."""
+        token = PRODUCT_EVIDENCE.set((self, tuple(drafts)))
         try:
             yield
         finally:
-            MERGE_PRODUCT_EVIDENCE.reset(token)
+            PRODUCT_EVIDENCE.reset(token)
 
     def product_evidence_records(self, *, ignore_unavailable=False):
-        selected = MERGE_PRODUCT_EVIDENCE.get()
+        selected = PRODUCT_EVIDENCE.get()
         if selected is not None and selected[0] is self:
             yield from selected[1]
             return
@@ -768,7 +769,12 @@ class Sessions(BaseSessions):
         derived = proof and proof['kind'] in {'merge', 'inherited'}
         if not product and (state['product'] or derived):
             return SKU_CONFIRMATION_REQUIRED
-        if product and (not proof or derived):
+        if not product or (proof and not derived):
+            return self._supplement_warning(state, proof, nested_ids=selected_ids)
+
+        # Both the latest whole-folder SKU and file provenance depend on the
+        # same drafts. Re-read on the next check, including the final one.
+        with self.use_product_evidence(self.product_evidence_records()):
             if proof and proof['kind'] == 'merge':
                 if self._confirmed_origin(state['root'], automatic_state=state) is not None:
                     return SKU_SUPERSEDED
@@ -777,7 +783,7 @@ class Sessions(BaseSessions):
                 if manual is not None and not self.same_product(
                         state, *self.product_evidence(manual, self._confirmed_whole_product(manual))):
                     return SKU_SUPERSEDED
-        return self._supplement_warning(state, proof, nested_ids=selected_ids)
+            return self._supplement_warning(state, proof, nested_ids=selected_ids)
 
     def excel_mapping_product(self, state, catalog):
         product = state['product']
@@ -1226,14 +1232,7 @@ class Sessions(BaseSessions):
                 restored = self.restore_source_colors(remaining, restore_evidence=restoring)
                 warnings = [Path(row['source_path']).name for row in state['files'] if not row['color'] and row.get('color_candidates')]
                 if changed or restored or warnings:
-                    counters = {}
-                    for row in state['files']:
-                        color = row['color']
-                        key = catalog_data.color_spelling(color) if color else None
-                        n = counters.get(key, 0) + 1 if key and row['supported'] else None
-                        if n:
-                            counters[key] = n
-                        row['position'] = n if n and n <= 9 else None
+                    assign_opening_slots(state['files'])
                     state['color_hint_warnings'] = warnings
                     state['active_color'] = next((f['color'] for f in state['files'] if f['color']), None)
 

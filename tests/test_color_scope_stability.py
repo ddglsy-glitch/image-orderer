@@ -267,7 +267,11 @@ class ColorScopeStabilityTests(unittest.TestCase):
         held = renamed.rename(renamed.with_suffix('.held'))
         copyfile(held, renamed)
         self.assertEqual(sha256(held), sha256(renamed))
-        self.assertEqual(self.command('open', '--root', self.root)['files'][0]['color'], 'Red')
+        review = self.command('open', '--root', self.root, expect=2)['reorder_review']
+        self.assertEqual(review['changed_files'], [
+            {'file': renamed.name, 'content_changed': False, 'identity_changed': True}])
+        replacement = self.command('open', '--root', self.root, '--confirm-reorder', review['review_id'])
+        self.assertEqual(replacement['files'][0]['color'], 'Red')
 
         # When the filename gives no color at all, an unrelated suffix hint is only a suggestion.
         held.replace(renamed)
@@ -277,7 +281,9 @@ class ColorScopeStabilityTests(unittest.TestCase):
         renamed = Path(custom['rows'][0]['destination'])
         (unrelated / 'Red-1-.png').unlink()
         copyfile(renamed, unrelated / renamed.name)
-        unopened = self.command('open', '--root', unrelated)
+        review = self.command('open', '--root', unrelated, expect=2)['reorder_review']
+        self.assertEqual(review['missing_files'], ['Red-1-.png'])
+        unopened = self.command('open', '--root', unrelated, '--confirm-reorder', review['review_id'])
         row, = unopened['files']
         self.assertEqual((row['color'], row['position'], row['color_candidates']), (None, None, ['Blue']))
         self.assertEqual(unopened['color_hint_warnings'], [renamed.name])
@@ -380,7 +386,9 @@ raise SystemExit(main())
         suffix = self.command('suffix-preview', '--root', self.root, '--suffix=-', '--session', sid)
         self.assertEqual(self.command('suffix-run', '--preview-id', suffix['preview_id'])['status'], 'renamed')
 
-        rebuilt = self.command('open', '--root', self.root)
+        review = self.command('open', '--root', self.root, expect=2)['reorder_review']
+        self.assertEqual(review['unplaced'], ['Red-1-.png'])
+        rebuilt = self.command('open', '--root', self.root, '--confirm-reorder', review['review_id'])
         row, = rebuilt['files']
         self.assertIsNone(row['color'])
         self.assertIsNone(row['position'])

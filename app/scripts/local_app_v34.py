@@ -17,6 +17,7 @@ from local_app_v3 import ThreadingHTTPServer
 from local_app_v32 import ZipDownloadStatus, native_picker
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
+from reorder_review import ReorderRequired
 from session_v34 import Sessions, VERSION
 
 
@@ -34,6 +35,7 @@ def session_color_keys(state):
 
 class LocalServer(previous.LocalServer):
     version = VERSION
+    resume_fallbacks = ('3.4',)
     # The inherited exit route and batch admission share the pipeline guard.
     shutdown_protocol = SAFE_EXIT_PROTOCOL
 
@@ -71,7 +73,7 @@ class Handler(previous.Handler):
                     value = self.server.sessions.present_product(value)
                 value = {**value, 'color_keys': session_color_keys(value)}
                 value.pop('product_proof', None)
-            elif path == '/api/drop/apply':
+            elif path == '/api/drop/apply' and 'session' in value:
                 state = self.server.sessions.present_product(value['session'])
                 value = {**value, 'session': {**state, 'color_keys': session_color_keys(state)}}
                 value['session'].pop('product_proof', None)
@@ -81,7 +83,8 @@ class Handler(previous.Handler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        assets = {'/assets/addons-v34.js': 'text/javascript', '/assets/layout-v34.css': 'text/css'}
+        assets = {'/assets/addons-v34.js': 'text/javascript', '/assets/layout-v34.css': 'text/css',
+                  '/assets/reorder-review.js': 'text/javascript'}
         if url.path not in {'/', '/api/health'} and url.path not in assets:
             return super().do_GET()
         try:
@@ -120,8 +123,11 @@ class Handler(previous.Handler):
             elif path == '/api/drop/preview':
                 result = self.server.drops.preview(data['paths'], data.get('session_id'))
             else:
-                result = self.server.accept_operation(self.server.drops.apply, data['preview_id'], data.get('choice'))
+                result = self.server.accept_operation(self.server.drops.apply, data['preview_id'], data.get('choice'),
+                                                      data.get('review_id'))
             self.send_data(result)
+        except ReorderRequired as exc:
+            self.send_data({'reorder_review': exc.review})
         except (InputError, ValueError, KeyError, TypeError, OSError) as exc:
             self.send_data({'error': str(exc)}, 400)
 

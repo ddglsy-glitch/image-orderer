@@ -301,9 +301,14 @@ def reconsider_variant_rows(records, issues, source, sheet=None):
     return [issue for issue in issues if key(issue) not in reopened]
 
 
+def _ambiguous_variant_issues(issues):
+    # An ignored incremental replacement does not claim its proposed ASIN.
+    return [issue for issue in issues if issue["reasons"] == ["ambiguous_color_variant"]]
+
+
 def omitted_variant_issues(records, issues):
     # Earlier increments could retain the diagnosis without keeping an ASIN in the index.
-    variants = [issue for issue in issues if issue["reasons"] == ["ambiguous_color_variant"]]
+    variants = _ambiguous_variant_issues(issues)
     if not variants:
         return []
     recorded = {(row["seller_sku"], row["asin"]) for row in records}
@@ -401,15 +406,21 @@ def _recorded_sku_conflict_claims(catalog):
         return set()
 
 
-def catalog_asin_conflicts(records, *, historical_claims=(), source=None):
-    claims = [row for row in records if row['usable'] or row.get('sku_conflict_asin_claim')
-              or _claim_key(row, source) in historical_claims]
+def _catalog_asin_claims(records, historical_claims, source):
+    claims = [row for row in records if row['spu'] and (
+        row['usable'] or row.get('sku_conflict_asin_claim') or _claim_key(row, source) in historical_claims)]
     # A duplicate SKU can still assert a literal product/color. Discard that
     # weaker evidence when the color prefix itself cannot be resolved.
-    ambiguous = ambiguous_color_variants((row['seller_sku'], row['spu']) for row in claims if row['spu'])
+    if any(not row['usable'] for row in claims):
+        ambiguous = ambiguous_color_variants((row['seller_sku'], row['spu']) for row in claims)
+        claims = [row for row in claims if row['usable'] or row['seller_sku'] not in ambiguous]
+    return claims
+
+
+def catalog_asin_conflicts(records, *, historical_claims=(), source=None):
     return asin_color_conflicts(
-        (row['spu'], sku_color(row['seller_sku'], row['spu']), row['asin']) for row in claims
-        if row['spu'] and (row['usable'] or row['seller_sku'] not in ambiguous))
+        (row['spu'], sku_color(row['seller_sku'], row['spu']), row['asin'])
+        for row in _catalog_asin_claims(records, historical_claims, source))
 
 
 def report_conflicts(records, products, *, historical_claims=(), source=None):
@@ -424,7 +435,7 @@ def report_conflicts(records, products, *, historical_claims=(), source=None):
     return conflicts
 
 
-def usable_mapping_count(records, products, *, selected_colors=None, conflict_claims=(), omitted_variants=(),
+def usable_mapping_count(records, products, *, selected_colors=None, conflict_claims=(), issues=(),
                          conflicting_columns=()):
     from scope_v32 import mapping_for_colors
 
@@ -432,8 +443,9 @@ def usable_mapping_count(records, products, *, selected_colors=None, conflict_cl
     for row in records:
         rows_by_product[row["spu"]].append(row)
     conflicted_asins = catalog_asin_conflicts([*records, *conflict_claims])
-    missing_colors = {variant_product_color(issue) for issue in omitted_variants}
-    missing_asins = {issue["asin"] for issue in omitted_variants}
+    variants = _ambiguous_variant_issues(issues)
+    ambiguous_colors = {variant_product_color(issue) for issue in variants}
+    ambiguous_asins = {issue["asin"] for issue in variants}
     count = 0
     for product, info in products.items():
         colors = info["colors"]
@@ -443,8 +455,8 @@ def usable_mapping_count(records, products, *, selected_colors=None, conflict_cl
                 continue
             colors = [color for color in colors if color_spelling(color) in wanted]
         for color in colors:
-            if (product, color_spelling(color)) in missing_colors or any(
-                    asin in conflicted_asins or asin in missing_asins for asin in info['colors'][color]):
+            if (product, color_spelling(color)) in ambiguous_colors or any(
+                    asin in conflicted_asins or asin in ambiguous_asins for asin in info['colors'][color]):
                 continue
             if info['blocked']:
                 try:
@@ -676,9 +688,8 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
                        for item in issues}.values())
     index = build_index(records)
     require(usable_mapping_count(records, index["products"], selected_colors=incoming_colors,
-                                 conflict_claims=conflict_claims,
-                                 conflicting_columns=conflicting_column_rows(records, issues, source_hash),
-                                 omitted_variants=omitted_variant_issues(records, issues) if incremental else ()),
+                                 conflict_claims=conflict_claims, issues=issues,
+                                 conflicting_columns=conflicting_column_rows(records, issues, source_hash)),
             NO_USABLE_INCREMENTAL_MAPPINGS if incremental else NO_USABLE_MAPPINGS)
     # Cleaner schema participates in the version: upgrading normalization never mutates an old snapshot.
     previous = old.get("version", "") if incremental else ""
@@ -836,12 +847,30 @@ def _legacy_xlsx_records_outside_dimensions(source, digest, selection, *, first_
         data = sheet_rows(sheet)
         headers = report_header(data)
         if selection:
-            records, _ = clean_selected_rows(headers, data, selection.get("sku_column"), selection.get("asin_column"))
+            records, issues = clean_selected_rows(headers, data, selection.get("sku_column"), selection.get("asin_column"))
         else:
-            records, _ = clean_full_rows(headers, data)
+            records, issues = clean_full_rows(headers, data)
     require(report_digest(source) == digest, source_error)
-    return [row for row in records if row["source_row"] in outside
-            and (row["usable"] or row.get("sku_conflict_asin_claim"))]
+    # A hidden plain color can also make a visible, prefixed SKU ambiguous.
+    ambiguous = {item["source_row"] for item in _ambiguous_variant_issues(issues)}
+    for row in records:
+        if row["source_row"] in ambiguous:
+            row["ambiguous_color_variant"] = True
+    return [row for row in records if row["source_row"] in outside or row.get("ambiguous_color_variant")]
+
+
+def _ambiguous_sku_error(row):
+    return InputError(f"SKU 的短前缀与颜色有歧义：{row['seller_sku']}（ASIN {row['asin']}），"
+                      "请核对 SKU，重新导入商品报告并切换草稿的数据版本")
+
+
+def _require_current_sku_color(row, parsed, ambiguous):
+    if row['seller_sku'] in ambiguous:
+        raise _ambiguous_sku_error(row)
+    if row['usable'] and color_spelling(parsed) != color_spelling(row['color']):
+        raise InputError(f"SKU {row['seller_sku']}（ASIN {row['asin']}）的旧颜色已变化，"
+                         f"原报告为 {row['color']}，现在识别为 {parsed or '无法确定'}。"
+                         "请重新导入商品报告并切换草稿的数据版本")
 
 
 def require_output_catalog(catalog, product, *, colors=None):
@@ -854,22 +883,55 @@ def require_output_catalog(catalog, product, *, colors=None):
                 for color in (row["color"], parsed[row["seller_sku"]]))]
     rows = [row for row in relevant if row["usable"]]
     ambiguous = ambiguous_color_variants((row["seller_sku"], product) for row in all_rows)
-    require(not any(row["seller_sku"] in ambiguous for row in relevant)
-            and not any(color_spelling(parsed[row["seller_sku"]]) != color_spelling(row["color"]) for row in rows),
-            "SKU 的短前缀与颜色有歧义或旧颜色已变化，请重新导入商品报告或使用明确颜色的 JSON 映射")
+    for row in relevant:
+        _require_current_sku_color(row, parsed[row['seller_sku']], ambiguous)
 
+    selected = [(product, row["color"], row["asin"]) for row in rows
+                if wanted is None or color_spelling(row["color"]) in wanted]
+    selected_asins = {asin for _, _, asin in selected}
+    for issue in _ambiguous_variant_issues(catalog.get("issues", ())):
+        other, spelling = variant_product_color(issue)
+        if (other == product and (wanted is None or spelling in wanted)
+                or issue["asin"] in selected_asins):
+            raise _ambiguous_sku_error(issue)
+    existing = {(color_spelling(color), asin) for _, color, asin in selected}
+    missing_claims = []
+    for row, known in _legacy_report_omissions(catalog, product, rows, selected_asins, report_colors=wanted):
+        if row["spu"] != product:
+            if row["asin"] in selected_asins and not known:
+                missing_claims.append((row["spu"], row["color"], row["asin"]))
+            continue
+        spelling = color_spelling(row["color"])
+        if row["asin"] in selected_asins and (spelling, row["asin"]) not in existing and not known:
+            raise InputError(f"旧商品报告的工作表范围遗漏冲突行：同一 ASIN 对应多个颜色：{row['asin']}。"
+                             "请重新导入原 XLSX，再选择报告并重新预览")
+        if wanted is not None and spelling not in wanted:
+            continue
+        if row.get("sku_conflict_asin_claim"):
+            if known:
+                continue
+        elif (spelling, row["asin"]) in existing:
+            continue
+        raise InputError(f"旧商品报告的工作表范围遗漏本次所选颜色的 ASIN：{row['color']}，请重新导入原 XLSX，再选择报告并重新预览")
+    if not missing_claims:
+        return
+    conflicts = cross_product_asin_conflicts([*selected, *missing_claims])
+    if conflicts:
+        asin = min(conflicts)
+        raise InputError("旧商品报告的工作表范围遗漏冲突行：" + asin_conflict_message(asin, conflicts[asin])
+                         + "，请重新导入原 XLSX，再选择报告并重新预览")
+
+
+def _legacy_report_omissions(catalog, product, rows, selected_asins, *, report_colors=()):
+    """Verify selected legacy rows and yield omitted ownership claims.
+
+    A temporary mapping requests individual ASINs. A report mapping additionally
+    depends on every row of its selected colors (None means all colors).
+    """
     active_source = catalog.get("source", {})
     old_sources = defaultdict(list)
     older_xlsx = {}
     selected_rows = {id(row) for row in rows}
-    selected = [(product, row["color"], row["asin"]) for row in rows
-                if wanted is None or color_spelling(row["color"]) in wanted]
-    selected_asins = {asin for _, _, asin in selected}
-    for issue in omitted_variant_issues(catalog["records"], catalog.get("issues", ())):
-        other, spelling = variant_product_color(issue)
-        if (other == product and (wanted is None or spelling in wanted)
-                or issue["asin"] in selected_asins):
-            raise InputError(f"增量报告有待核对的短前缀 SKU：{issue['seller_sku']}。请重新导入含该 SKU 的报告，再选择新版本")
     for row in catalog["records"]:
         origin = row.get("source_sha256", active_source.get("sha256"))
         own_source = origin == active_source.get("sha256")
@@ -903,14 +965,12 @@ def require_output_catalog(catalog, product, *, colors=None):
 
     if not older_xlsx:
         return
-    existing = {(color_spelling(color), asin) for _, color, asin in selected}
     known_pairs = {(row["seller_sku"], row["asin"]) for row in catalog["records"]
                    if row["usable"] or row.get("sku_conflict_asin_claim")}
     sku_sources = defaultdict(set)
     for row in catalog["records"]:
         if row["usable"] and row.get("source_sha256"):
             sku_sources[row["seller_sku"]].add(row["source_sha256"])
-    missing_claims = []
     for (path, digest, columns, first_sheet), relevant_source in older_xlsx.items():
         selection = dict(zip(("sheet", "sku_column", "asin_column"), columns)) if columns is not None else None
         try:
@@ -922,46 +982,77 @@ def require_output_catalog(catalog, product, *, colors=None):
         for row in missing:
             if not row["spu"] or not row["color"] or sku_sources[row["seller_sku"]] - {digest}:
                 continue  # A later valid increment can supersede this SKU.
-            sku_asin = row["seller_sku"], row["asin"]
-            if row["spu"] != product:
-                if row["asin"] in selected_asins and sku_asin not in known_pairs:
-                    missing_claims.append((row["spu"], row["color"], row["asin"]))
-                continue
-            spelling = color_spelling(row["color"])
-            if row["asin"] in selected_asins and (spelling, row["asin"]) not in existing and sku_asin not in known_pairs:
-                raise InputError(f"旧商品报告的工作表范围遗漏冲突行：同一 ASIN 对应多个颜色：{row['asin']}。"
-                                 "请重新导入原 XLSX，再选择报告并重新预览")
-            if wanted is not None and spelling not in wanted:
-                continue
-            if row.get("sku_conflict_asin_claim"):
-                if sku_asin in known_pairs:
-                    continue
-            elif (spelling, row["asin"]) in existing:
-                continue
-            raise InputError(f"旧商品报告的工作表范围遗漏本次所选颜色的 ASIN：{row['color']}，请重新导入原 XLSX，再选择报告并重新预览")
-    conflicts = cross_product_asin_conflicts([*selected, *missing_claims])
-    if conflicts:
-        asin = min(conflicts)
-        raise InputError("旧商品报告的工作表范围遗漏冲突行：" + asin_conflict_message(asin, conflicts[asin])
-                         + "，请重新导入原 XLSX，再选择报告并重新预览")
+            if not row["usable"] and not row.get("sku_conflict_asin_claim"):
+                selected_color = row["spu"] == product and (
+                    report_colors is None or color_spelling(row["color"]) in report_colors)
+                if row.get("ambiguous_color_variant"):
+                    if selected_color or row["asin"] in selected_asins:
+                        raise _ambiguous_sku_error(row)
+                elif selected_color:
+                    raise InputError(f"旧商品报告的工作表范围遗漏无效或冲突行：{row['seller_sku']}。请核对并重新导入原 XLSX")
+                continue  # Invalid or conflicting columns do not establish ASIN ownership.
+            yield row, (row["seller_sku"], row["asin"]) in known_pairs
 
 
-def require_json_asin_ownership(catalog, product, asins):
-    """Reject a selected ASIN known exclusively to other products in the report."""
+def _selected_asin_owners(catalog, product, requested):
+    owners = defaultdict(set)
+    if 'records' not in catalog:
+        # Index-only callers still have the accepted product/color assignments.
+        for code, details in catalog['products'].items():
+            for label, values in details['colors'].items():
+                for asin in requested.keys() & values:
+                    owners[asin].add((code, label))
+        return owners
+    # Some older increments kept only the issue and omitted the ambiguous
+    # row. Such an ASIN is not a new product with no ownership evidence.
+    for issue in _ambiguous_variant_issues(catalog.get('issues', ())):
+        if issue['asin'] in requested:
+            raise _ambiguous_sku_error(issue)
+    records = [*catalog['records'], *catalog.get('sku_conflict_asin_claims', ())]
+    historical = _recorded_sku_conflict_claims(catalog)
+    claims = _catalog_asin_claims(records, historical, catalog.get('source', {}).get('sha256'))
+    selected = [row for row in claims if row['asin'] in requested]
+    # Prefix evidence spans a product, but only the requested ASINs can block this output.
+    products = {row['spu'] for row in selected}
+    ambiguous = ambiguous_color_variants((row['seller_sku'], row['spu']) for row in catalog['records']
+                                         if row['spu'] in products)
+    for row in selected:
+        parsed = sku_color(row['seller_sku'], row['spu']) or ''
+        _require_current_sku_color(row, parsed, ambiguous)
+        owners[row['asin']].add((row['spu'], parsed))
+    for row, known in _legacy_report_omissions(catalog, product, selected, requested):
+        if not known and row['asin'] in requested:
+            owners[row['asin']].add((row['spu'], row['color']))
+    return owners
+
+
+def require_temporary_asin_ownership(catalog, product, selected):
+    """Validate actual output labels against the pinned report and return unlisted ASINs.
+
+    Use the original labels, not color_key: e.g. Blue-Green and BlueGreen
+    are different colors. A shared ASIN is valid when the product is an
+    owner and all owners agree on the color.
+    """
     if product not in catalog['products']:
         try:
             product = resolve_product(catalog, product)
         except InputError:
             pass  # An explicitly named product may be absent from this report.
-    requested = set(asins)
-    owners = defaultdict(set)
-    for code, details in catalog['products'].items():
-        for values in details['colors'].values():
-            for asin in requested.intersection(values):
-                owners[asin].add(code)
-    for asin, codes in sorted(owners.items()):
-        require(product in codes, f"临时 JSON 映射的 ASIN {asin} 已归属其他款号（{'、'.join(sorted(codes))}），"
-                                f"与当前款号 {product} 不一致，请核对映射")
+    requested = {asin: label for label, asins in selected.items() for asin in asins}
+    owners = _selected_asin_owners(catalog, product, requested)
+    for asin, pairs in sorted(owners.items()):
+        label = requested[asin]
+        codes = {code for code, _ in pairs}
+        if product not in codes:
+            reason = f"已归属其他款号（{'、'.join(sorted(codes))}）"
+        elif any(color_spelling(color) != color_spelling(label) for _, color in pairs):
+            reason = "颜色归属冲突"
+        else:
+            continue
+        actual = ' / '.join(f'{code} · {color}' for code, color in sorted(pairs))
+        raise InputError(f"临时映射的 ASIN {asin} {reason}。商品报告为 {actual}，本次请求 {product} · {label}。"
+                         "请更正临时映射，或更新并切换草稿所用的商品报告")
+    return sorted(requested.keys() - owners.keys())
 
 
 def check_output_asins(catalog, mapping, colors):

@@ -339,7 +339,7 @@ class Preparation:
             if uncertain:
                 return [], list(map(str, roots)), None, '草稿 ' + '、'.join(uncertain) + ' 无法读取。' + message
         try:
-            with self.sessions.use_merge_product_evidence(drafts):
+            with self.sessions.use_product_evidence(drafts):
                 return (*self._merge_products(scans, active_session, catalog), None)
         except (CatalogUnavailable, DraftUnavailable, OSError, KeyError, TypeError):
             return [], list(map(str, roots)), None, message

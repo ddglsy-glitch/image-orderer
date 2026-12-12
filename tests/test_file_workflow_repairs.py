@@ -829,11 +829,15 @@ sys.argv = ['workflow_v34', *sys.argv[2:]]
 with patch.object(session_v3, 'durable_json', exit_after_first_draft):
     raise SystemExit(main())
 """
-        run = subprocess.run(
-            [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), '--workspace',
-             str(self.sessions.workspace), 'open', '--root', str(source)],
-            capture_output=True, encoding='utf-8', timeout=30,
-        )
+        args = [sys.executable, '-B', '-X', 'utf8', '-c', worker, str(SCRIPTS), '--workspace',
+                str(self.sessions.workspace), 'open', '--root', str(source)]
+        pending = subprocess.run(args, capture_output=True, encoding='utf-8', timeout=30)
+        self.assertEqual(pending.returncode, 2, pending.stdout + pending.stderr)
+        review = json.loads(pending.stdout)['reorder_review']
+        self.assertEqual(review['changes'][0]['after'], ['Blue-1-proof.png'])
+        self.assertEqual(set(self.sessions.session_paths()), before)
+        run = subprocess.run([*args, '--confirm-reorder', review['review_id']],
+                             capture_output=True, encoding='utf-8', timeout=30)
         self.assertEqual(run.returncode, 73, run.stdout + run.stderr)
         journal, = set(self.sessions.session_paths()) - before
         saved = load_json(journal)

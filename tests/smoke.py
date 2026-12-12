@@ -144,6 +144,8 @@ def fixture(base):
         original / "Red-2.jpg": (210, 60, 30),
         extra / "Green-1.jpg": (20, 180, 70),
     }
+    for position in range(2, 10):
+        samples[original / f"Blue-{position}.jpg"] = (20, 40, 160 + 8 * position)
     for path, color in samples.items():
         Image.new("RGB", (28, 22), color).save(path)
     report = base / "合成商品报告.xlsx"
@@ -159,6 +161,8 @@ def fixture(base):
         "B012345679.MAIN.jpg": sha256(original / "Blue-1.jpg"),
         "B012345670.MAIN.jpg": sha256(extra / "Green-1.jpg"),
     }
+    for position in range(2, 10):
+        hashes[f"B012345679.PT{position-1:02d}.jpg"] = sha256(original / f"Blue-{position}.jpg")
     for asin in ("B012345678", "B087654321"):
         hashes[f"{asin}.MAIN.jpg"] = sha256(original / "Red-2.jpg")
         hashes[f"{asin}.PT01.jpg"] = sha256(original / "Red-1.jpg")
@@ -167,7 +171,20 @@ def fixture(base):
 
 def drop_scenarios(original, extra, report):
     idle = "typeof mayReceiveDrop==='function' && mayReceiveDrop()"
-    ready = "!nativeDrop.busy && S.files.length===5 && S.files.filter(f=>f.position===null).length===2"
+    ready = "!nativeDrop.busy && S.files.length===13 && S.files.filter(f=>f.position===null).length===2"
+    row_visible = """(() => {
+        const row = document.querySelector('.board .slot-scroll');
+        const images = row?.querySelectorAll('.slot img');
+        if (scrollY || images?.length !== 9 || row.scrollWidth > row.clientWidth) return false;
+        const footer = $('footer').getBoundingClientRect();
+        return footer.top < innerHeight && [...images].every(image => {
+            const photo = image.getBoundingClientRect();
+            const slot = image.closest('.slot').getBoundingClientRect();
+            return image.naturalWidth > 0 && photo.width >= 60 && photo.height >= 60 &&
+                   slot.left >= 0 && slot.right <= document.documentElement.clientWidth &&
+                   slot.top >= 0 && slot.bottom <= footer.top;
+        });
+    })()"""
     return [
         {"label": "WEBVIEW_IMPORT_SYNTHETIC_XLSX", "paths": [],
          "before": idle + " && !S.session && Object.keys(S.catalog.products).length===0",
@@ -178,20 +195,50 @@ def drop_scenarios(original, extra, report):
          "next": "$('report-apply').click()"},
         {"label": "SHELL_FOLDER_TO_DRAFT", "paths": [str(original)],
          "before": idle + " && !S.session && !!S.catalog.products.ME1",
-         "after": "S.files.length===3 && S.session.product==='ME1' && S.files.every(f=>f.position!==null)"},
+         "after": "S.files.length===11 && S.session.product==='ME1' && S.files.every(f=>f.position!==null)"},
+        *[{"label": f"WEBVIEW_NINE_VISIBLE_{width}x{height}", "paths": [], "viewport": [width, height],
+           "before": idle, "after": row_visible} for width, height in [(1366, 768), (1280, 680)]],
         {"label": "SHELL_REPEAT_DOES_NOT_DUPLICATE", "paths": [str(original)],
-         "before": idle + " && S.files.length===3",
-         "after": "S.files.length===3 && $('notice').textContent.includes('没有新图片')",
+         "before": idle + " && S.files.length===11",
+         "after": "S.files.length===11 && $('notice').textContent.includes('没有新图片')",
          "add_fixture": [str(original / "Red-1.jpg"), str(original / "Red-99.jpg")]},
         {"label": "SHELL_FOLDER_ADDS_NEW_IMAGE", "paths": [str(original)],
-         "before": idle + " && S.files.length===3",
-         "after": "S.files.length===4 && S.files.filter(f=>f.position===null).length===1 && !nativeDrop.busy"},
+         "before": idle + " && S.files.length===11",
+         "after": "S.files.length===12 && S.files.filter(f=>f.position===null).length===1 && !nativeDrop.busy"},
         {"label": "SHELL_SUPPLEMENT_PREVIEW_AND_CONFIRM", "paths": [str(extra)],
-         "before": idle + " && S.files.length===4",
+         "before": idle + " && S.files.length===12",
          "after": "document.getElementById('drop-dialog').open", "advance": "$('drop-apply').click()",
          "done": ready},
+        {"label": "WEBVIEW_ORGANIZE_SCOPE_AND_ARCHIVE", "paths": [],
+         "before": idle, "after": ready,
+         "advance": "setScope({mode:'colors',colors:['Red']}).then(()=>$('organize-package').click())",
+         "done": """$('preview-dialog').open && $('preview-rows').children.length===1 &&
+                    $('preview-rows').querySelector('img')?.naturalWidth>0 &&
+                    $('preview-rows').textContent.includes('Red-1.jpg') &&
+                    $('preview-rows').textContent.includes('B087654321') &&
+                    $('preview-rows').textContent.includes('移入备用目录 1 张')""",
+         "next": "$('preview-dialog').close()"},
+        {"label": "WEBVIEW_SLOT_DEFAULT_AND_MISSING_MAIN", "paths": [],
+         "before": idle, "after": ready,
+         "advance": "$('slot-button').click()",
+         "done": """$('slot-dialog').open && $('export-color-mode').value==='all' &&
+                    $('slot-scope-note').textContent.includes('Blue') && !$('use-task-scope').disabled""",
+         "next": "$('slot-zip').click()"},
+        {"label": "WEBVIEW_SLOT_CONFIRMATION_AND_SCOPE_SHORTCUT", "paths": [],
+         "before": "$('slot-preview-dialog').open",
+         "after": """$('slot-scope-warning').textContent.includes('Blue') &&
+                     $('slot-preview-summary').textContent.includes('Green 缺 MAIN') &&
+                     $('slot-preview-rows').children.length===3 &&
+                     $('slot-preview-rows').querySelectorAll('img').length===2""",
+         "advance": "$('slot-preview-dialog').close(); $('use-task-scope').click(); $('slot-zip').click()",
+         "done": """$('slot-preview-dialog').open && $('slot-scope-warning').hidden &&
+                    $('slot-preview-rows').children.length===1 &&
+                    $('slot-preview-rows').querySelector('img')?.naturalWidth>0 &&
+                    $('slot-preview-rows').textContent.includes('Red-1.jpg') &&
+                    T33.slotPreview.colors.join()==='Red' && S.scope.colors.join()==='Red'""",
+         "next": "$('slot-preview-dialog').close(); $('slot-dialog').close(); setScope({mode:'all',colors:[]})"},
         {"label": "WEBVIEW_SAVE_REORDERED_DRAFT_AND_END", "paths": [],
-         "before": ready,
+         "before": ready + " && S.scope.mode==='all' && S.saved===S.dirty",
          "after": ready,
          "advance": """change(()=>{const rows=M.clone(S.files);
             const named=Object.fromEntries(rows.map(f=>[f.source_path.split(/[\\\\/]/).pop(),f]));
@@ -200,6 +247,26 @@ def drop_scenarios(original, extra, report):
             named['Green-1.jpg'].position=1;
             return rows;}); $('end-session').click();""",
          "done": "!S.session && !nativeDrop.busy && $('notice').textContent.includes('本次已保存')"},
+        {"label": "WEBVIEW_REORDER_REQUIRES_REVIEW", "paths": [str(original)],
+         "before": idle + " && !S.session",
+         "after": "$('drop-dialog').open && !$('drop-new').hidden && !nativeDrop.busy",
+         "advance": "$('drop-new').click()",
+         "done": """$('drop-dialog').open && !nativeDrop.busy && $('drop-new').disabled &&
+                    $('drop-title').textContent.includes('主图') &&
+                    $('drop-conflicts').textContent.includes('Red-2.jpg') &&
+                    $('drop-conflicts').textContent.includes('Red-1.jpg') &&
+                    !$('confirm-reorder').checked && !S.session""",
+         "next": "$('confirm-reorder').click()"},
+        {"label": "WEBVIEW_RESUME_PRESERVES_POSITIONS", "paths": [],
+         "before": "$('drop-dialog').open && !$('drop-new').disabled",
+         "after": "!S.session", "advance": "$('drop-resume').click()",
+         "done": """!$('drop-dialog').open && !nativeDrop.busy && S.files.length===13 &&
+                    S.files.find(f=>f.source_path.endsWith('Red-2.jpg')).position===1 &&
+                    S.files.find(f=>f.source_path.endsWith('Red-1.jpg')).position===2 &&
+                    S.files.find(f=>f.source_path.endsWith('Red-99.jpg')).position===null""",
+         "next": "$('end-session').click()"},
+        {"label": "WEBVIEW_END_RESUMED_DRAFT", "paths": [],
+         "before": idle, "after": "!S.session && $('notice').textContent.includes('本次已保存')"},
     ]
 
 
@@ -256,6 +323,7 @@ def run_workflow(project):
     original, extra, report, expected = fixture(work)
     output = (work / "输出 ZIP").resolve()
     output.mkdir()
+    cli(project, "settings", "--output-root", output)
     run_entry(project, LAUNCH, "--no-browser")
     server = json.loads(runtime.read_text(encoding="utf-8"))
     check(Path(server["workspace"]).resolve() == workspace, "Launcher selected a different workspace")
@@ -300,7 +368,10 @@ def run_workflow(project):
     saved_hashes = {Path(row["source_path"]): row["sha256"] for row in draft["files"]}
     check(all(sha256(path) == checksum for path, checksum in saved_hashes.items()),
           "Read-only CLI preview modified the saved draft's files")
-    task = cli(project, "run", "--session", sid, "--action", "package", "--output-root", output)
+    task = cli(project, "run", "--preview-id", preview["preview_id"])
+    receipt = cli(project, "status", "--task", task["task_id"], "--session", sid)
+    check(receipt["task_id"] == task["task_id"] and receipt["status"] == "packaged",
+          "CLI status did not return the requested batch")
     verify_zip(task, expected, output)
     check(sha256(extra / "Green-1.jpg") == expected["B012345670.MAIN.jpg"], "External source was modified")
     restored = cli(project, "undo", "--task", task["task_id"])

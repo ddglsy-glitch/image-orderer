@@ -47,6 +47,13 @@ def untouched_ids(files, scope):
     return [row['id'] for row in files if not row['color'] or catalog_data.color_spelling(row['color']) not in colors]
 
 
+def require_assignments(rows):
+    # Missing fields must never have the same effect as a deliberate null
+    # assignment. An unassigned photo may be moved to the archive on execution.
+    require(isinstance(rows, list) and all(isinstance(row, dict) and 'color' in row and 'position' in row
+                                           for row in rows), '图片布局不完整，请明确每张图的颜色和位置')
+
+
 def manifest_scope(data):
     version = data.get('format_version')
     declared = data.get('scope')
@@ -56,6 +63,8 @@ def manifest_scope(data):
     require(version in {4, 6} or scope['mode'] == 'all', '局部清单必须使用第4版格式，旧格式不能声明局部范围')
     if version == 4:
         require(scope['mode'] == 'colors', '第4版清单必须明确指定颜色范围')
+    if version in {3, 4, 6}:
+        require_assignments(data.get('files'))
     if version in {4, 6}:
         files, untouched = data.get('files'), data.get('untouched_files')
         require(isinstance(files, list) and all(isinstance(row, dict) and isinstance(row.get('id'), str)

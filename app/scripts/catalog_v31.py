@@ -134,7 +134,7 @@ class Reports:
         changes = base.diff_catalog(old, data, new_conflicts=conflicts)
         public = {**info, "needs_columns": False, "preview_id": preview_id, "version": version,
                   "records": len(records), "usable": sum(row["usable"] for row in records),
-                  "usable_mappings": base.usable_mapping_count(records, index["products"]),
+                  "usable_mappings": base.usable_mapping_count(records, index["products"], issues=issues),
                   "products": len(index["products"]), "issues": len(issues),
                   "conflicts": len(conflicts),
                   "changes": {k: len(v) for k, v in changes.items()},
@@ -156,7 +156,7 @@ class Reports:
             source = _confirmed_report_source(public, data)
             base.require_catalog_indexes(data)
             conflicts = base.report_conflicts(data['records'], data['products'])
-            usable_mappings = base.usable_mapping_count(data["records"], data["products"])
+            usable_mappings = base.usable_mapping_count(data["records"], data["products"], issues=data["issues"])
             require(usable_mappings, base.NO_USABLE_MAPPINGS)
             source_hash = data['source']['sha256']
             require(base.report_digest(source) == source_hash, "报告在预览后发生变化，请重新预览")

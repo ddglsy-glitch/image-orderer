@@ -447,7 +447,7 @@ DRAFT_PLAN_ARGUMENTS = {"root", "session", "order", "action", "only_organize", "
 FILE_COMMAND_ARGUMENTS = {
     "merge-preview": {"folder", "output_root", "session"},
     "suffix-preview": {"root", "suffix", "session"},
-    "open": {"root"},
+    "open": {"root", "resume", "confirm_reorder"},
     "confirm-product": {"session", "revision", "sku"},
     "report-preview": {"source", "sheet", "sku_column", "asin_column"},
     "report-apply": {"preview_id"},
@@ -466,15 +466,18 @@ FILE_COMMAND_ARGUMENTS = {
 }
 
 
-def check_command_arguments(parser, args):
+def check_command_arguments(parser, args, *, status_filters=()):
     from path_identity import local_input_path
     for field in ('root', 'source', 'order', 'mapping', 'slots', 'record', 'output_root', 'output', 'workspace', 'runtime'):
         value = getattr(args, field, None)
-        if value:
+        if value is not None:
+            require(str(value).strip(), '--' + field.replace('_', '-') + ' 路径不能为空')
             local_input_path(value)
     for folder in getattr(args, 'folder', None) or ():
-        if folder:
-            local_input_path(folder)
+        require(folder.strip(), '--folder 路径不能为空')
+        local_input_path(folder)
+    if args.command == 'status':
+        require_only_arguments(parser, args, status_filters, 'status 不支持这些选项：')
     if args.command == 'open':
         require(args.root, 'open 需要 --root')
         require(args.sku is None, 'open 不支持 --sku。请打开目录后使用最新版 confirm-product 确认本任务的款号')
@@ -680,7 +683,7 @@ def main(argv=None, *, allow_direct_catalog=True):
                 slots, slots_sha256 = image_zip.read_verified_input(args.slots, load_json) if args.slots else (None, None)
                 digests = {"order": order_sha256, "mapping": mapping_sha256, "slots": slots_sha256}
                 plan = image_zip.make_plan(args.root, order, mapping, args.mode, slots)
-                image_zip.check_legacy_json_asins(workspace, order, plan, args.mapping)
+                image_zip.check_legacy_mapping_asins(workspace, order, plan, args.mapping)
                 job, task = new_task(workspace, args.root, order)
                 journal = job / 'task.json'
                 with worker_claim(journal, 'legacy-package') as claimed:

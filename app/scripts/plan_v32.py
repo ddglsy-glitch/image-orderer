@@ -12,7 +12,7 @@ from image_validation import require_image
 import image_zip
 from image_zip import require, color_key
 from path_identity import local_input_path
-from output_mapping import RETAINED_OUTPUT_VERSIONS, check_temporary_json_asins, preview_output_id
+from output_mapping import RETAINED_OUTPUT_VERSIONS, preview_output_id, selected_asins
 from rename_files import durable_json, require_movable_picture, valid_name
 from session_v3 import (draft_root_id, existing_directory, new_archive_root, path_key, now, require_color_confirmation,
                         require_external_archive, require_output_outside_sources, slot)
@@ -119,7 +119,7 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
                             'extra':row['position'] is None and operation=='organize'})
         require_external_archive(root, archive, entries)
         mapping,catalog_file,output_count,asin_count=None,None,0,0
-        asin_by_color = {}
+        asin_by_color, new_asins = {}, []
         if action!='organize':
             require(state['product'],'请输入款号或 seller SKU 后再输出')
             pipeline.product_provenance.check_product(state, selected_ids={row['id'] for row in selected})
@@ -135,16 +135,11 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
             else:
                 require(mapping_path,'临时映射需要记录其来源文件')
                 mapping=mapping_override;catalog_file=str(local_input_path(mapping_path))
-            if hasattr(sessions, 'check_mapping_colors'):
-                sessions.check_mapping_colors(state, mapping, colors, '商品报告' if mapping_override is None else '临时映射')
-            groups=[{'label':c,'order':[r['id'] for r in selected if r['color']==c]} for c in colors]
-            normalized=scopes.normalize_mapping(mapping,groups,scope)
-            if mapping_override is not None:
-                check_temporary_json_asins(sessions, state, catalog_file, normalized)
-            asin_by_color = {label: normalized[color_key(label)] for label in colors}
-            asin_count=len({a for values in normalized.values() for a in values})
+            asin_by_color, new_asins = selected_asins(sessions, state, mapping, selected, scope,
+                                                      temporary=mapping_override is not None)
+            asin_count=len({a for values in asin_by_color.values() for a in values})
             estimates=[{'source':r['source_path'],'target':f"{asin}.{slot(r['position'])}{Path(r['source_path']).suffix.lower()}",'size':r['size']}
-                       for r in selected for asin in normalized[color_key(r['color'])]]
+                       for r in selected for asin in asin_by_color[r['color']]]
             if action == 'package':
                 archive_stage.split_entries(estimates)
             output_count=len(estimates)
@@ -161,6 +156,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
               'mapping_sha256':mapping_sha256,'output_count':output_count,
               'asin_count':asin_count,'asin_by_color':asin_by_color,'before':before,'scope':scope,
               **batch_members(state['files'], summary)}
+        if new_asins:
+            plan['new_asins'] = new_asins
         if draft_before is not None:
             plan['draft_before'] = draft_before
         if shared_rename_targets:

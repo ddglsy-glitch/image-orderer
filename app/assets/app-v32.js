@@ -459,7 +459,9 @@ function imageCard(f){
   node.querySelector('.card-check').disabled=S.working||!M.allows(S.scope,f.color);
   node.querySelector('.card-check').checked=S.checked.has(f.id);
   node.querySelector('.badge').textContent=f.position===null?'额外':S.display==='numbers'?f.position:M.slot(f.position);
-  node.querySelector('.name').textContent=titleOf(f);
+  const name=node.querySelector('.name');
+  name.title=name.textContent=titleOf(f);
+  node.querySelector('.zoom').ariaLabel='放大 '+name.textContent;
   node.querySelector('.meta').textContent=cardMeta(f);
   return node;
 }
@@ -467,7 +469,7 @@ function colorBoard(color){
   const k=M.aliasKey(color);let el=boardCache.get(k);
   if(!el){
     el=document.createElement('section');el.className='board'+(color===null?' unknown':'');el.id=boardId(color);
-    el.innerHTML=`<div class="board-head"><h3><span class="dot"></span><b></b></h3><small></small></div><div class="slot-scroll"><div class="slots"></div></div><div class="extra" data-drop="true" data-position=""><div class="extra-title"><b></b><span>执行时移至上一级备用目录</span></div><div class="extra-cards"></div></div>`;
+    el.innerHTML=`<div class="board-head"><h3><span class="dot"></span><b></b></h3><small></small></div><div class="slot-scroll"><div class="slots"></div></div><div class="extra" data-drop="true" data-position=""><div class="extra-title"><b></b><span>整理时移至上一级备用目录</span></div><div class="extra-cards"></div></div>`;
     const slots=el.querySelector('.slots');
     if(color!==null)for(let n=1;n<=9;n++){const cell=document.createElement('div');cell.className='slot';cell.dataset.drop='true';cell.dataset.color=color;cell.dataset.position=n;cell.innerHTML=`<div class="slot-label"><span>${M.slot(n)}</span><small>${n===1?'主图':'附图 '+(n-1)}</small></div><div class="slot-body"></div>`;slots.append(cell);}
     else el.querySelector('.slot-scroll').hidden=true;
@@ -477,7 +479,7 @@ function colorBoard(color){
   el.classList.toggle('scope-locked',!M.allows(S.scope,color));
   el.querySelector('.board-head b').textContent=color||'待指定颜色';el.querySelector('.dot').style.setProperty('--paint',paint(color));
   el.querySelector('.board-head small').textContent=`${rows.length-extras.length} 张入槽 · ${extras.length} 张额外`;
-  const extra=el.querySelector('.extra');extra.dataset.color=color||'';extra.querySelector('.extra-title span').textContent=M.allows(S.scope,color)?'执行时移至上一级备用目录':'本次保持原处，不归档';
+  const extra=el.querySelector('.extra');extra.dataset.color=color||'';extra.querySelector('.extra-title span').textContent=M.allows(S.scope,color)?'整理时移至上一级备用目录':'本次保持原处，不归档';
   extra.querySelector('.extra-title b').textContent=color===null?'待指定颜色 · 不改名、不进包':'额外图片 · 不改名、不进包';
   for(const cell of el.querySelectorAll('.slot')){
     cell.dataset.color=color;

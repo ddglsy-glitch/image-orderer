@@ -776,9 +776,12 @@ with patch.object(rename_files, 'durable_json', interrupt):
         args = ('--session', self.session, '--output-root', self.output, '--color', 'Red')
         for command in ('preview', 'run', 'slot-preview', 'slot-run'):
             with self.subTest(command=command):
-                for flags in ((), ('--mapping', '')):
-                    result = self.command(command, *args, '--sku', 'ME2-Red-S', *flags, expect=2)
-                    self.assertIn('款号与当前草稿不同', result['error'])
+                result = self.command(command, *args, '--sku', 'ME2-Red-S', expect=2)
+                self.assertIn('款号与当前草稿不同', result['error'])
+                # An explicitly empty temporary path must not select the bound report.
+                for sku in ('ME1-Red-S', 'ME2-Red-S'):
+                    refused = self.command(command, *args, '--sku', sku, '--mapping', '', expect=2)
+                    self.assertIn('--mapping 路径不能为空', refused['error'])
                 self.assertEqual((draft.read_bytes(), self.source_inventory()), before)
                 self.assertFalse(list(self.output.iterdir()))
         self.command('preview', *args, '--sku', ' me1-red-s ')

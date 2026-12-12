@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import catalog_data
+from scope_v32 import require_assignments
 from image_zip import InputError, color_key, load_json, require
 from rename_files import durable_json
 from session_v3 import Sessions as LegacySessions, existing_directory, require_safe_retained_product_change, set_layout_row, slot
@@ -45,6 +46,7 @@ class Sessions(LegacySessions):
             self.require_legacy_editable_scope(state)
             require(payload.get("revision") == state["revision"], "页面数据已过期，请重新载入任务")
             rows = payload.get("layout")
+            require_assignments(rows)
             require(isinstance(rows, list) and len(rows) == len(state["files"]), "图片布局不完整")
             original = {row["id"]: row for row in state["files"]}
             used, occupied = set(), set()

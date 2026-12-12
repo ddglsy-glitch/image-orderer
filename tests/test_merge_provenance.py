@@ -133,7 +133,11 @@ class MergeProvenanceTests(unittest.TestCase):
         held = copy.rename(self.root / 'registered-copy.png')
         copyfile(held, copy)
         self.assertNotEqual(identity(held), identity(copy))
-        replaced = self.retained_cli(program, 'open', '--root', merged_root)
+        pending = self.retained_cli(program, 'open', '--root', merged_root, expect=2)
+        review = pending['reorder_review']
+        self.assertEqual(review['changes'][0]['from_slots'], ['PT01'])
+        self.assertEqual((review['previous_product'], review['product']), ('A1', ''))
+        replaced = self.retained_cli(program, 'open', '--root', merged_root, '--confirm-reorder', review['review_id'])
         copy_row = row_for(replaced, copy)
         self.assertEqual((copy_row['color'], copy_row['position']), (None, None))
         self.assertFalse(copy_row.get('color_candidates'))

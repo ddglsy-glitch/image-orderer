@@ -40,9 +40,47 @@ recent = function(showListError = false) {
   }, showListError);
 };
 
+function toggleBatchTools(expanded) {
+  $('batch-tools').hidden = !expanded;
+  $('batch-toggle').ariaExpanded = String(expanded);
+}
+
+$('batch-toggle').onclick = () => toggleBatchTools($('batch-tools').hidden);
+$('change-output').onclick = () => $('choose-output').click();
+document.addEventListener('click', event => {
+  if (!event.target.closest('#paths')) $('paths').open = false;
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+  for (const id of ['more-actions', 'paths']) {
+    if (!$(id).open) continue;
+    $(id).open = false;
+    $(id).querySelector('summary').focus();
+    return;
+  }
+  if (!$('batch-tools').hidden && event.target.closest('#batch-tools, #batch-toggle')) {
+    toggleBatchTools(false);
+    $('batch-toggle').focus();
+  }
+});
+// Reserve exactly the space taken by the result and toolbar, even when they wrap.
+if (window.ResizeObserver) {
+  new ResizeObserver(() => {
+    const footer = $('footer');
+    const height = getComputedStyle(footer).position === 'fixed' ? footer.offsetHeight : 0;
+    document.documentElement.style.setProperty('--footer-height', height + 'px');
+  }).observe($('footer'));
+}
+
+let visibleSessionId;
 const previousRender34 = render;
 render = function() {
   previousRender34();
+  if (visibleSessionId !== S.session?.session_id) {
+    visibleSessionId = S.session?.session_id;
+    $('paths').open = false;
+    toggleBatchTools(false);
+  }
   $('task-heading').hidden = $('task-sidebar').hidden = !S.session;
   const navigationLocked = (S.batchWorking && !canLeaveFailedSync()) || nativeDrop.busy || serviceExitState !== 'idle';
   $('end-session').disabled = navigationLocked;
@@ -65,7 +103,14 @@ render = function() {
   recovery.hidden = !recovery.textContent;
   if (S.session) {
     $('folder-title').textContent = S.session.product || fileName(S.session.root);
-    $('root-path').textContent = S.session.root;
+    $('folder-title').title = S.session.root;
+    $('root-path').textContent = '当前原图目录 ' + S.session.root;
+    $('output-name').textContent = S.output_root ? fileName(S.output_root) || S.output_root : '未设置';
+    $('output-name').title = S.output_root || '';
+    $('change-output').disabled = $('choose-output').disabled;
+    $('checked-count').hidden = !S.checked.size;
+    $('mode-drag').ariaPressed = String(S.mode === 'drag');
+    $('mode-click').ariaPressed = String(S.mode === 'click');
     $('sku-input').placeholder = S.session.product_warning ? '图片来源已变化，请重新确认款号' : '输入款号 / seller SKU';
   }
 };
@@ -132,28 +177,110 @@ function asinDetails(values) {
   return list;
 }
 
-function showReviewGroups(mount, rows) {
-  const groups = new Map(), labels = fileLabels(rows.map(row => row.source));
-  for (const row of rows) {
-    const color = row.color || '待指定颜色';
-    if (!groups.has(color)) groups.set(color,[]);
-    groups.get(color).push(row);
+// The slot dialog has its own selection. Compare using the same color keys as
+// the board and only offer colors that are present in this task.
+function outsideTaskScope(colors) {
+  return colors.filter(color => !M.allows(S.scope, color));
+}
+
+function drawSlotScope34() {
+  const panel = $('slot-scope');
+  panel.hidden = S.scope.mode !== 'colors';
+  if (panel.hidden) return;
+  const all = $('export-color-mode').value === 'all';
+  const boxes = [...$('export-colors').querySelectorAll('input')];
+  const current = boxes.filter(box => all || box.checked).map(box => box.value);
+  const extra = outsideTaskScope(current);
+  const available = boxes.filter(box => M.allows(S.scope, box.value));
+  const same = !extra.length && current.length === available.length;
+  panel.classList.toggle('warning', !!extra.length);
+  $('use-task-scope').disabled = !available.length || same;
+  const main = S.scope.colors.join('、') || '未选颜色';
+  const note = extra.length ? '本次另选了 ' + extra.join('、') + '。' :
+    same && available.length ? '本次已选中该范围内全部有图颜色。' : '本次独立选择颜色。';
+  $('slot-scope-note').textContent = '主界面范围为 ' + main + '。' + note +
+    (!available.length ? '当前范围内没有可选的有图颜色。' : '');
+}
+
+$('use-task-scope').onclick = () => {
+  if (S.working || S.scope.mode !== 'colors' || !$('slot-dialog').open) return;
+  for (const box of $('export-colors').querySelectorAll('input')) box.checked = M.allows(S.scope, box.value);
+  $('export-color-mode').value = 'colors';
+  $('export-color-mode').onchange(); // also invalidate any in-flight preview
+};
+
+function reviewText(tag, text, style = '') {
+  const node = document.createElement(tag);
+  node.className = style;
+  node.textContent = text;
+  return node;
+}
+
+function reviewPhoto(row, file, fallback) {
+  const tile = reviewText('span', fallback, 'review-photo');
+  if (!row) return tile;
+  // A restored confirmation can refer to a different set of slots. Never
+  // substitute the picture that happens to occupy MAIN in the visible draft.
+  const unavailable = '主图无法预览';
+  if (!file || file.source_path !== row.source || (row.sha256 && file.sha256 !== row.sha256)) {
+    tile.textContent = unavailable;
+    return tile;
   }
+  const image = document.createElement('img');
+  image.loading = 'lazy';
+  image.alt = row.color + ' 主图 ' + fileName(row.source);
+  image.onerror = () => { tile.textContent = unavailable; };
+  image.src = thumbnailSource(file);
+  tile.replaceChildren(image);
+  return tile;
+}
+
+function showReviewGroups(mount, rows, {colors, slots, missing, output, renameOnly = false}) {
+  const groups = new Map(colors.map(color => [color, []]));
+  const labels = fileLabels(rows.map(row => row.source));
+  const byId = new Map(S.files.map(file => [file.id, file]));
+  for (const row of rows) groups.get(row.color).push(row);
   mount.replaceChildren();
-  for (const [color,files] of groups) {
+  for (const [color, files] of groups) {
     const group = document.createElement('details'), heading = document.createElement('summary');
     group.className = 'review-group';
-    const count = files.reduce((total,row) => total + (row.asins?.length || 0),0);
-    heading.textContent = `${color} · ${files.length} 张源图` + (count ? ` → ${count} 张成品` : '');
+    const main = files.find(row => row.slot === 'MAIN');
+    const checkMain = !!color && slots.includes('MAIN');
+    const empty = missing ? (missing.get(color) || []) :
+      color ? slots.filter(slot => !files.some(row => row.slot === slot)) : [];
+    const asins = [...new Set(files.flatMap(row => row.asins || []))];
+    const count = files.reduce((total, row) => total + (row.asins?.length || 0), 0);
+    const moves = files.filter(row => row.moving).length;
+    const restores = files.filter(row => row.restoring).length;
+    const names = files.filter(row => row.renamed).length;
+    const title = [color || '待指定颜色', files.length + ' 张源图'];
+    if (output) title.push(asins.length + ' 个 ASIN', count + ' 张成品');
+    if (names) title.push('改名 ' + names + ' 张');
+    if (moves) title.push('移入备用目录 ' + moves + ' 张');
+    if (restores) title.push('取回 ' + restores + ' 张');
+    const overview = reviewText('span', '', 'review-overview');
+    const fallback = renameOnly ? '仅改名' : !color ? '未分色' : checkMain ? '缺主图' : '未选主图';
+    overview.append(reviewPhoto(main, byId.get(main?.id), fallback));
+    const info = document.createElement('span');
+    info.append(reviewText('b', title.join(' · ')));
+    if (main) info.append(reviewText('small', '主图 MAIN · ' + labels.get(main.source)));
+    if (asins.length) info.append(reviewText('small', 'ASIN  ' + asins.slice(0, 3).join('、') +
+      (asins.length > 3 ? ' … 展开查看全部' : '')));
+    if (empty.length) info.append(reviewText('small', '空位 ' + empty.join('、') +
+      (files.length ? '' : ' · 本色不生成'), empty.includes('MAIN') ? 'warning' : ''));
+    overview.append(info);
+    heading.append(overview);
     group.append(heading);
     group.addEventListener('toggle', () => {
       if (!group.open || group.children.length > 1) return;
       const ul = document.createElement('ul');
       ul.className = 'review-files';
+      if (asins.length > 3) ul.append(reviewText('li', '全部 ASIN  ' + asins.join('、')));
+      if (!files.length) ul.append(reviewText('li', '所选位置均无图片，将跳过这个颜色。'));
       for (const row of files) {
-        const li = document.createElement('li');
-        li.textContent = labels.get(row.source) + ' → ' + row.description;
+        const li = reviewText('li', labels.get(row.source) + ' → ' + row.description);
         if (row.asins?.length) li.append(asinDetails(row.asins));
+        if (row.moving || row.restoring) li.append(reviewText('small', row.source + ' → ' + row.target, 'path'));
         ul.append(li);
       }
       group.append(ul);
@@ -163,40 +290,59 @@ function showReviewGroups(mount, rows) {
 }
 
 function drawOrganizePreview34(plan, action) {
-  const rows = plan.summary;
-  const renamed = rows.filter(r => fileName(r.old) !== fileName(r.new)).length;
-  const moving = rows.filter(r => r.extra && r.old !== r.new).length;
-  const archived = rows.filter(r => r.extra && r.old === r.new).length;
-  const restoring = rows.filter(r => !r.extra && r.old !== r.new &&
-    r.old.split(/[\\/]/).slice(0,-1).join('/') !== r.new.split(/[\\/]/).slice(0,-1).join('/')).length;
-  const lines = [`${plan.handled_colors.map(c=>c||'待指定颜色').join('、')} · ${rows.length} 张源图`];
-  if (action !== 'organize') lines[0] += ` → ${plan.asin_count} 个 ASIN、${plan.output_count} 张成品`;
-  lines.push(`改名 ${renamed} 张 · 移入备用目录 ${moving} 张 · 已在备用目录 ${archived} 张` +
-    (restoring ? ` · 从备用目录取回 ${restoring} 张` : ''));
-  if (plan.untouched_colors.length) lines.push('本次跳过 ' + plan.untouched_colors.map(c=>c||'待指定颜色').join('、'));
+  const renameOnly = plan.operation === 'rename-only', output = action !== 'organize';
+  const rows = plan.summary.map(row => {
+    const moving = row.extra && row.old !== row.new;
+    const restoring = !row.extra && row.old.split(/[\\/]/).slice(0, -1).join('/') !==
+      row.new.split(/[\\/]/).slice(0, -1).join('/');
+    const renamed = fileName(row.old) !== fileName(row.new);
+    const description = row.extra ? (moving ? '移入备用目录' : '已在备用目录') :
+      [restoring && '从备用目录取回', !renameOnly && row.slot, fileName(row.new)].filter(Boolean).join(' · ');
+    const asins = output && !row.extra && Object.hasOwn(plan.asin_by_color, row.color) ?
+      plan.asin_by_color[row.color] : [];
+    return {id:row.id, color:row.color, source:row.old, target:row.new, slot:row.slot,
+      moving, restoring, renamed, description, asins};
+  });
+  const renamed = rows.filter(row => row.renamed).length;
+  const moving = rows.filter(row => row.moving).length;
+  const archived = plan.summary.filter(row => row.extra && row.old === row.new).length;
+  const restoring = rows.filter(row => row.restoring).length;
+  const lines = [plan.handled_colors.map(c => c || '待指定颜色').join('、') + ' · ' + rows.length + ' 张源图'];
+  if (output) lines[0] += ' → ' + plan.asin_count + ' 个 ASIN、' + plan.output_count + ' 张成品';
+  if (renameOnly) lines.push('只替换勾选图片的文件名，改名 ' + renamed + ' 张，不归档其他图片。');
+  else lines.push('原图改名 ' + renamed + ' 张 · 移入备用目录 ' + moving + ' 张 · 已在备用目录 ' + archived + ' 张' +
+    (restoring ? ' · 从备用目录取回 ' + restoring + ' 张' : ''));
+  if (plan.untouched_colors.length) lines.push('本次跳过 ' + plan.untouched_colors.map(c => c || '待指定颜色').join('、'));
   $('preview-summary').textContent = lines.join('\n');
-  $('preview-root').textContent = (plan.delivery_root ? '输出目录 ' + plan.delivery_root : '原图目录 ' + plan.root);
-  showReviewGroups($('preview-rows'), rows.map(r => {
-    let description = fileName(r.new);
-    if (r.extra) description = r.old === r.new ? '已在备用目录' : '移入备用目录';
-    else if (r.slot) description = `${r.slot} · ${description}`;
-    return {color:r.color,source:r.old,description,asins:!r.extra && action !== 'organize' ? plan.asin_by_color?.[r.color] : []};
-  }));
+  const paths = ['原图目录 ' + plan.root];
+  if (moving) paths.push('备用目录 ' + plan.archive_root);
+  if (plan.delivery_root) paths.push('输出目录 ' + plan.delivery_root);
+  $('preview-root').textContent = paths.join('\n');
+  const slots = renameOnly ? [] : Array.from({length:9}, (_, i) => M.slot(i + 1));
+  showReviewGroups($('preview-rows'), rows, {colors:plan.handled_colors, slots, output, renameOnly});
 }
 
 function drawSlotPreview34(plan) {
   const rows = new Map();
-  for (const e of plan.entries) {
-    if (!rows.has(e.id)) rows.set(e.id,{source:e.source,color:e.color,description:e.slot,asins:[]});
-    rows.get(e.id).asins.push(e.asin);
+  for (const entry of plan.entries) {
+    if (!rows.has(entry.id)) rows.set(entry.id, {id:entry.id, source:entry.source, color:entry.color,
+      sha256:entry.sha256, slot:entry.slot, description:entry.slot, asins:[]});
+    rows.get(entry.id).asins.push(entry.asin);
   }
   const summary = [
-    `仅生成 ${plan.slots.join('、')} · ${plan.colors.length} 个颜色 · ${rows.size} 张源图 → ${plan.asin_count} 个 ASIN、${plan.output_count} 张成品`,
-    plan.missing.length ? '缺位 ' + plan.missing.map(m=>m.color+' 缺 '+m.slots.join('、')).join('；') + '。本次只生成已有位置。' : '所选位置齐全。'
+    '原图不改名、不移动。仅生成 ' + plan.slots.join('、') + ' · ' + plan.colors.length + ' 个颜色 · ' +
+      rows.size + ' 张源图 → ' + plan.asin_count + ' 个 ASIN、' + plan.output_count + ' 张成品',
+    plan.missing.length ? '缺位 ' + plan.missing.map(m => m.color + ' 缺 ' + m.slots.join('、')).join('，') +
+      '。本次只生成已有位置。' : '所选位置齐全。'
   ];
+  const extra = outsideTaskScope(plan.colors);
+  const warning = $('slot-scope-warning');
+  warning.hidden = !extra.length;
+  warning.textContent = extra.length ? '本次还选了主界面范围外的颜色 ' + extra.join('、') + '。请核对下方实际成品数。' : '';
   $('slot-preview-summary').textContent = summary.join('\n');
   $('slot-preview-path').textContent = '输出目录 ' + plan.delivery_root;
-  showReviewGroups($('slot-preview-rows'), [...rows.values()]);
+  const missing = new Map(plan.missing.map(item => [item.color, item.slots]));
+  showReviewGroups($('slot-preview-rows'), [...rows.values()], {colors:plan.colors, slots:plan.slots, missing, output:true});
 }
 
 function drawPreparationPreview34(plan) {
@@ -378,7 +524,7 @@ document.addEventListener('drop', event => {
   if (!mayReceiveDrop()) return;
   try {
     const bridge = window.chrome?.webview;
-    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序 3.4.9 启动入口直接拖入，或点击“选择图片目录”。');
+    if (!bridge?.postMessageWithAdditionalObjects) throw Error('请用图序启动入口直接拖入，或点击“选择图片目录”。');
     const files = [...event.dataTransfer.files];
     if (!files.length) throw Error('没有读到可用的本地文件或文件夹，请从资源管理器重新拖入。');
     bridge.postMessageWithAdditionalObjects({kind:'glassbox-drop'},files);
@@ -413,7 +559,17 @@ async function installDropSession(plan, state) {
 }
 
 async function applyDrop(plan, choice) {
-  const result = await api('/api/drop/apply',{preview_id:plan.preview_id,...(choice ? {choice} : {})});
+  const request = {preview_id:plan.preview_id,...(choice ? {choice} : {})};
+  if (choice === 'new' && plan.review_id) {
+    if (!$('confirm-reorder')?.checked) throw Error('请先核对重排变化。');
+    request.review_id = plan.review_id;
+  }
+  const result = await api('/api/drop/apply',request);
+  if (result.reorder_review) {
+    showReorderReview(result.reorder_review);
+    plan.review_id = result.reorder_review.review_id;
+    return;
+  }
   nativeDrop.plan = null;
   let state = result.session;
   try {
@@ -444,10 +600,11 @@ function describeDrop(plan) {
   const resume = plan.kind === 'resume';
   $('drop-title').textContent = resume ? '这个文件夹有排图草稿' : plan.kind === 'append' ? '确认补入当前款' : '将所选图片复制到新任务';
   $('drop-resume').hidden = $('drop-new').hidden = !resume;
+  $('drop-new').textContent = '重新按文件名排';
   $('drop-apply').hidden = resume;
   $('drop-apply').textContent = plan.kind === 'append' ? '确认补图' : '确认复制并开始排图';
   $('drop-summary').textContent = resume
-    ? `${fileName(plan.root)}\n上次排图 ${prettyTime(plan.recent?.updated_at)}`
+    ? `${fileName(plan.root)}\n上次排图 ${prettyTime(plan.recent?.updated_at)}\n继续上次排图可保留空位。重新排序会按文件名连续填格。`
     : `新增 ${plan.added_count} 张 · 其中 ${plan.copy_count} 张从外部复制 · ${plan.collision_count} 张避让重名\n复制位置 ${plan.copy_to}`;
   if (plan.product_conflicts?.length) {
     const sources = plan.product_conflicts.map(row => `${fileName(row.source)}（${row.product}）`);
@@ -507,11 +664,19 @@ for (const [id,choice] of [['drop-new','new'],['drop-resume','resume'],['drop-ap
     const buttons = [...$('drop-dialog').querySelectorAll('button')];
     for (const b of buttons) b.disabled = true;
     try { await applyDrop(nativeDrop.plan,choice); }
-    finally { for (const b of buttons) b.disabled = false; nativeDrop.busy = false; render(); }
+    finally {
+      for (const b of buttons) b.disabled = false;
+      if (nativeDrop.plan?.review_id) $('drop-new').disabled = !$('confirm-reorder')?.checked;
+      nativeDrop.busy = false;
+      render();
+    }
   });
 }
 $('drop-dialog').addEventListener('cancel', e => { if (nativeDrop.busy) e.preventDefault(); });
-$('drop-dialog').addEventListener('close', () => { nativeDrop.plan = null; });
+$('drop-dialog').addEventListener('close', () => {
+  nativeDrop.plan = null;
+  $('drop-new').disabled = false;
+});
 function releaseNativeCloseControls() {
   if (nativeCloseRequest || nativeCloseSave || serviceExitState !== 'idle' || !nativeCloseLocked) return;
   nativeCloseLocked = false;

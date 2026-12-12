@@ -829,16 +829,19 @@ def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, m
         raise _discard_created_archives(created, exc)
 
 
-def check_legacy_json_asins(workspace, order, plan, mapping_path):
+def check_legacy_mapping_asins(workspace, order, plan, mapping_path):
     product = order.get('product')
-    if product and mapping_path and Path(mapping_path).suffix.lower() == '.json':
-        from catalog_data import require_json_asin_ownership
-        from workflow import pinned_catalog
+    if not product or not mapping_path:
+        return []
+    from catalog_data import require_temporary_asin_ownership
+    from workflow import pinned_catalog
 
-        catalog, _, _ = pinned_catalog(workspace, order, optional=True)
-        if catalog is not None:
-            asins = (entry['target'].split('.', 1)[0] for entry in plan['entries'])
-            require_json_asin_ownership(catalog, product, asins)
+    catalog, _, _ = pinned_catalog(workspace, order, optional=True)
+    if catalog is None:
+        return []  # Legacy offline orders may have no local report at all.
+    colors = dict.fromkeys(entry['color'] for entry in plan['entries'])
+    selected = {color: plan['mapping'][color_key(color)] for color in colors}
+    return require_temporary_asin_ownership(catalog, product, selected)
 
 
 def legacy_package_publication(workspace, order, plan):
@@ -878,8 +881,9 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
             digests[key] = sha256(path) if path else None
     verify_inputs(paths, digests)
     plan = make_plan(root, order, mapping, mode, slots, numbering, selected_files=selected_files)
+    new_asins = []
     if legacy_workspace is not None:
-        check_legacy_json_asins(legacy_workspace, order, plan, mapping_path)
+        new_asins = check_legacy_mapping_asins(legacy_workspace, order, plan, mapping_path)
         publication = legacy_package_publication(legacy_workspace, order, plan)
     batches = split_entries(plan["entries"], max_files, max_bytes)
     source_root = Path(plan["root"])
@@ -896,6 +900,8 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
     write_json(job / "plan.json", plan)
     report = {"status": "building", "tool_version": VERSION, "created_at": datetime.now(timezone.utc).isoformat(),
               "image_count": plan["image_count"], "packages": [], "input_sha256": digests}
+    if new_asins:
+        report['new_asins'] = new_asins
     if mapping_sheet is not None:
         report['mapping_sheet'] = mapping_sheet
     report_path = job / "report.json"
@@ -1040,12 +1046,14 @@ def main():
         with source_transaction(args.root):
             if args.command == "check":
                 plan = make_plan(args.root, order, mapping, args.mode, slots, args.numbering)
-                check_legacy_json_asins(args.workspace, order, plan, args.mapping)
+                new_asins = check_legacy_mapping_asins(args.workspace, order, plan, args.mapping)
                 legacy_package_publication(args.workspace, order, plan)
                 batches = split_entries(plan["entries"], args.max_files, args.max_bytes)
                 verify_inputs(paths, digests)
                 result = {"status": "passed", "image_count": plan["image_count"], "package_count": len(batches),
                           "entries": plan["entries"]}
+                if new_asins:
+                    result['new_asins'] = new_asins
             else:
                 require(args.output, "build 必须指定 --output")
                 job, report = build(args.root, order, mapping, args.output, mode=args.mode, slots=slots,

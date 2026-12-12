@@ -556,13 +556,14 @@ class Drops:
                 public['base_revision'] = plan['revision']
             return public
 
-    def apply(self, preview_id, choice=None):
+    def apply(self, preview_id, choice=None, review_id=None):
         s = self.sessions
         plan = _read_plan(s, preview_id)
         local_input_path(plan['root'])
         with s.lock, s.lock_root(plan['root']), ExitStack() as leases:
             require(not s.busy, '请等待当前任务完成')
             kind, sid = plan['kind'], plan['session_id']
+            require(review_id is None or (kind == 'resume' and choice == 'new'), '重排确认只用于重新按文件名排')
             root = Path(plan['root'])
             folder_file_id = plan.get('folder_file_id')
             if kind == 'append':
@@ -632,8 +633,14 @@ class Drops:
                 state = self._commit(plan, state, inputs, skipped_sources)
             else:
                 require('file_snapshot' in plan, '拖入预览缺少图片校验记录，请重新拖入')
-                state = s.open_root(root, paths=photos if kind == 'select' else None, session_id=sid,
-                                    file_snapshot=plan['file_snapshot'])
+                if kind == 'resume':
+                    state = s.open_user_folder(root, session_id=sid, file_snapshot=plan['file_snapshot'],
+                                               previous_id=plan['recent']['session_id'], confirmation=review_id)
+                else:
+                    if kind == 'open':
+                        require(s.find_folder(root) is None, '另一个窗口已为该目录保存草稿，请重新打开目录核对排图')
+                    state = s.open_root(root, paths=photos if kind == 'select' else None, session_id=sid,
+                                        file_snapshot=plan['file_snapshot'])
             return dict(session=s.present_product(state), added_count=plan['added_count'], duplicates=plan['duplicates'])
 
     def _commit(self, plan, state, inputs, skipped_sources):
