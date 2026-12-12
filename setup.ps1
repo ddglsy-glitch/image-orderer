@@ -68,14 +68,25 @@ function Find-BasePython {
 }
 
 function Confirm-WebViewRuntime {
+    # Also enforced against the runtime actually selected by host/ImageOrderer.cs.
+    # https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/sdk/1-0-1823-32
+    $minimumVersion = [version]'114.0.1823.32'
+    $missingVersion = [version]'0.0.0.0'
+    $installedVersion = $missingVersion
     $clientKey = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
     $runtimeKeys = @("HKLM:\SOFTWARE\WOW6432Node\$clientKey", "HKLM:\SOFTWARE\$clientKey", "HKCU:\SOFTWARE\$clientKey")
     foreach ($key in $runtimeKeys) {
         $state = Get-ItemProperty -LiteralPath $key -Name pv -ErrorAction SilentlyContinue
         $version = $null
-        if ($state.pv -and [version]::TryParse($state.pv, [ref]$version) -and $version -gt [version]'0.0.0.0') { return }
+        if ($state.pv -and [version]::TryParse($state.pv, [ref]$version)) {
+            if ($version -ge $minimumVersion) { return }
+            if ($version -gt $installedVersion) { $installedVersion = $version }
+        }
     }
-    throw "未检测到 Microsoft Edge WebView2 Evergreen Runtime。请安装后重跑本程序。$webViewInstallUrl"
+    if ($installedVersion -gt $missingVersion) {
+        throw "Microsoft Edge WebView2 Evergreen Runtime 版本过低（当前 $installedVersion）。请更新至 $minimumVersion 或更高版本后重跑本程序。$webViewInstallUrl"
+    }
+    throw "未检测到 Microsoft Edge WebView2 Evergreen Runtime。请安装 $minimumVersion 或更高版本后重跑本程序。$webViewInstallUrl"
 }
 
 function Invoke-Checked([string]$Executable, [string[]]$Arguments, [string]$FailureMessage) {

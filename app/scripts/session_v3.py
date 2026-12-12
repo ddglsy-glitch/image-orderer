@@ -86,7 +86,8 @@ def read_draft_record(path):
 
 
 def natural(value):
-    return [int(p) if p.isdecimal() else p.casefold() for p in re.split(r"(\d+)", value)]
+    parts = [int(p) if p.isdecimal() else p.casefold() for p in re.split(r"(\d+)", value)]
+    return parts, value
 
 
 def _component_length(name):
@@ -483,9 +484,10 @@ class Sessions:
     def catalog(self, version=None):
         if version is None:
             pointer = self.workspace / "catalog-current.json"
-            if not pointer.exists():
-                return empty_catalog()
             try:
+                pointer = local_input_path(pointer)
+                if not pointer.exists():
+                    return empty_catalog()
                 version = load_json(pointer)["version"]
                 require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -493,6 +495,7 @@ class Sessions:
         require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
         path = self.workspace / "catalogs" / version / "catalog.json"
         try:
+            path = local_input_path(path)
             return self._cached_snapshot(path, version, file_fingerprint(path))
         except FileNotFoundError as exc:
             raise CatalogUnavailable("任务所用的商品数据版本找不到") from exc

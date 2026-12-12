@@ -44,6 +44,28 @@ class DesktopLaunchTests(unittest.TestCase):
         self.runtime_directory.mkdir()
         self.runtime = self.runtime_directory / 'server.json'
 
+    def test_custom_service_registration_in_checkout_requires_a_private_filename(self):
+        project = self.base / 'project'
+        project.mkdir()
+        shutil.copyfile(SCRIPTS.parents[1] / '.gitignore', project / '.gitignore')
+        git_env = dict(os.environ)
+        subprocess.run(['git', 'init', '-q', str(project)], env=git_env, check=True)
+        value = {'workspace': str(self.workspace), 'token': '0' * 64}
+        unsafe = project / 'unignored' / 'server.json'
+        approved = project / 'loopback.image-orderer-runtime.json'
+        with patch('project_paths.PROJECT_ROOT', project):
+            with self.assertRaisesRegex(InputError, r'\.image-orderer-runtime\.json'):
+                ensure_service(self.workspace, unsafe.parent, VERSION)
+            with self.assertRaisesRegex(InputError, r'\.image-orderer-runtime\.json'):
+                with service_registration(unsafe, value):
+                    self.fail('a registration was written to an ordinary checkout path')
+            self.assertFalse(unsafe.parent.exists())
+            with service_registration(approved, value):
+                self.assertEqual(json.loads(approved.read_bytes()), value)
+                subprocess.run(['git', '-C', str(project), '-c', 'core.excludesFile=' + os.devnull,
+                                'check-ignore', '--quiet', '--', approved.name], env=git_env, check=True)
+            self.assertFalse(approved.exists())
+
     def existing_backend(self):
         server = LocalServer(self.workspace, runtime_directory=self.runtime_directory)
         info = {'port': server.server_port, 'token': server.token, 'pid': os.getpid(),
@@ -67,6 +89,48 @@ class DesktopLaunchTests(unittest.TestCase):
 
         self.addCleanup(close_backend)
         return server, info
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows installer runtime registry check')
+    def test_setup_distinguishes_missing_and_outdated_webview_runtime(self):
+        probe = self.base / 'probe-webview-runtime.ps1'
+        probe.write_text("""
+param($SetupPath, $MachineRuntime, $UserRuntime)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$webViewInstallUrl = 'https://developer.microsoft.com/en-us/microsoft-edge/webview2/'
+$source = [System.Management.Automation.Language.Parser]::ParseFile($SetupPath, [ref]$null, [ref]$null)
+$definition = $source.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Confirm-WebViewRuntime'
+}, $false)
+. ([scriptblock]::Create($definition.Extent.Text))
+function Get-ItemProperty($LiteralPath, $Name, $ErrorAction) {
+    $version = if ($LiteralPath -like 'HKCU:*') { $UserRuntime } else { $MachineRuntime }
+    if ($version -ne 'absent') { [pscustomobject]@{pv = $version} }
+}
+try { Confirm-WebViewRuntime } catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+""", encoding='utf-8-sig')
+        setup = SCRIPTS.parents[1] / 'setup.ps1'
+        for machine, user, diagnostic in (
+            ('114.0.1823.31', '112.0.1722.45', '114.0.1823.31'),
+            ('invalid', '0.0.0.0', '未检测到'),
+            ('114.0.1823.32', 'absent', None),
+            ('114.0.1823.31', '115.0.1901.177', None),
+        ):
+            with self.subTest(machine=machine, user=user):
+                result = subprocess.run([
+                    'powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', str(probe), str(setup), machine, user,
+                ], capture_output=True, encoding='utf-8', timeout=20, check=False)
+                self.assertEqual(result.returncode, 0 if diagnostic is None else 1, result.stdout + result.stderr)
+                if diagnostic is not None:
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertIn('114.0.1823.32', result.stderr)
+                    self.assertIn('/microsoft-edge/webview2/', result.stderr)
 
     def test_missing_dependency_produces_an_install_message_before_startup(self):
         result = subprocess.run([

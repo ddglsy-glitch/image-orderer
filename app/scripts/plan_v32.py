@@ -12,7 +12,7 @@ from image_validation import require_image
 import image_zip
 from image_zip import require, color_key
 from path_identity import local_input_path
-from output_mapping import RETAINED_OUTPUT_VERSIONS, preview_output_id
+from output_mapping import RETAINED_OUTPUT_VERSIONS, check_temporary_json_asins, preview_output_id
 from rename_files import durable_json, require_movable_picture, valid_name
 from session_v3 import (draft_root_id, existing_directory, new_archive_root, path_key, now, require_color_confirmation,
                         require_external_archive, require_output_outside_sources, slot)
@@ -139,6 +139,8 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
                 sessions.check_mapping_colors(state, mapping, colors, '商品报告' if mapping_override is None else '临时映射')
             groups=[{'label':c,'order':[r['id'] for r in selected if r['color']==c]} for c in colors]
             normalized=scopes.normalize_mapping(mapping,groups,scope)
+            if mapping_override is not None:
+                check_temporary_json_asins(sessions, state, catalog_file, normalized)
             asin_by_color = {label: normalized[color_key(label)] for label in colors}
             asin_count=len({a for values in normalized.values() for a in values})
             estimates=[{'source':r['source_path'],'target':f"{asin}.{slot(r['position'])}{Path(r['source_path']).suffix.lower()}",'size':r['size']}

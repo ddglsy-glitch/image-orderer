@@ -14,6 +14,7 @@ from pathlib import Path
 
 import csv_export
 from path_identity import local_input_path
+from project_paths import require_private_output
 from image_zip import (ASIN_HEADERS, CHILD_ASIN_HEADERS, InputError, ambiguous_color_variants, asin_color_conflicts,
                        asin_conflict_message, asin_column_values, color_key, color_spelling, cross_product_asin_conflicts,
                        header_key, load_json,
@@ -23,7 +24,7 @@ from picture_move import open_stable_reader
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
-CLEANER_SCHEMA = 14
+CLEANER_SCHEMA = 15
 ASCII_ASIN_SCHEMA = 13
 IMPLICIT_SKU_COLUMNS_SCHEMA = 11
 CHILD_ASIN_SCHEMA = 5
@@ -529,20 +530,34 @@ def verified_snapshot(path, expected):
         yield saved
 
 
+def ensure_catalog_csv(directory, records):
+    output = catalog_record_path(directory / 'sku-asin.csv')
+    if not output.exists():
+        with atomic_text_writer(output, prefix='.csv-', replacing=False, encoding='utf-8-sig', newline='') as stream:
+            csv_export.write_rows(stream, CATALOG_CSV_FIELDS, records)
+
+
 def current_catalog(workspace):
-    workspace = Path(workspace).resolve()
-    pointer = workspace / "catalog-current.json"
-    require(pointer.is_file(), "尚未导入商品报告，请先运行 catalog 命令")
+    workspace = local_input_path(workspace)
+    pointer = local_input_path(workspace / "catalog-current.json")
+    require(pointer.is_file(), "尚未导入商品报告，请先执行 report-preview 和 report-apply")
     version = load_json(pointer)["version"]
     require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{16}", version), "无效商品数据版本")
     location = workspace / "catalogs" / version / "catalog.json"
-    require(location.is_file(), "当前工作区找不到启用的商品数据版本")
-    return read_catalog_version(location, version), location
+    snapshot = local_input_path(location)
+    require(snapshot.is_file(), "当前工作区找不到启用的商品数据版本")
+    return read_catalog_version(snapshot, version), location
+
+
+def catalog_record_path(path):
+    """Check locality before publication, keeping the name that atomic replacement will update."""
+    local_input_path(path)
+    return path
 
 
 def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_column=None, asin_column=None,
                    return_changes=False):
-    source, workspace = local_input_path(source), Path(workspace).resolve()
+    source, workspace = local_input_path(source), local_input_path(workspace)
     require(source.is_file(), f"商品报告不存在：{source}")
     source_hash = report_digest(source)
     selection = None
@@ -561,7 +576,7 @@ def update_catalog(source, workspace, *, incremental=False, sheet=None, sku_colu
         records, issues = clean_report(source)
     require(report_digest(source) == source_hash, '报告读取期间发生变化，请重试')
     workspace.mkdir(parents=True, exist_ok=True)
-    with transaction(workspace / 'catalog-current.json'):
+    with transaction(catalog_record_path(workspace / 'catalog-current.json')):
         return activate_catalog(source, workspace, source_hash, records, issues, incremental=incremental,
                                 selection=selection, return_changes=return_changes)
 
@@ -595,7 +610,8 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
     for record in records:
         record.update(source_sha256=source_hash, source_path=str(source), source_cleaner_schema=CLEANER_SCHEMA)
     old = {}
-    if (workspace / "catalog-current.json").exists():
+    pointer = catalog_record_path(workspace / "catalog-current.json")
+    if pointer.exists():
         old, _ = current_catalog(workspace)
     incoming_colors = None
     conflict_claims = []
@@ -674,7 +690,7 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
     if any(csv_export.formula_like(row.get(field)) for row in records for field in CATALOG_CSV_FIELDS):
         version_input += "|csv-text:2"
     identity = hashlib.sha256(version_input.encode()).hexdigest()[:16]
-    directory = workspace / "catalogs" / identity
+    directory = catalog_record_path(workspace / "catalogs" / identity)
     directory.mkdir(parents=True, exist_ok=True)
     data = {"format": "glassbox-product-catalog", "format_version": 1, "cleaner_schema": CLEANER_SCHEMA, "version": identity,
             "source": {"path": str(source), "name": source.name, "sha256": source_hash,
@@ -684,18 +700,19 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
         data["source"]["selection"] = selection
     if conflict_claims:
         data["sku_conflict_asin_claims"] = conflict_claims
-    snapshot = directory / "catalog.json"
+    snapshot = catalog_record_path(directory / "catalog.json")
     new_snapshot = not snapshot.exists()
     changes = diff_catalog(old, data) if new_snapshot or return_changes else None
     if new_snapshot:
-        durable_json(directory / "changes.json", changes)
-        durable_json(directory / "issues.json", issues)
-        durable_json(directory / "mapping-conflicts.json", report_conflicts([*records, *conflict_claims], index['products']))
-        with (directory / "sku-asin.csv").open("w", encoding="utf-8-sig", newline="") as stream:
-            csv_export.write_rows(stream, CATALOG_CSV_FIELDS, records)
+        exports = {name: catalog_record_path(directory / name) for name in (
+            "changes.json", "issues.json", "mapping-conflicts.json")}
+        durable_json(exports["changes.json"], changes)
+        durable_json(exports["issues.json"], issues)
+        durable_json(exports["mapping-conflicts.json"], report_conflicts([*records, *conflict_claims], index['products']))
         durable_json(snapshot, data)
     with verified_snapshot(snapshot, data) as saved:
-        durable_json(workspace / "catalog-current.json", {"version": identity, "catalog": str(snapshot), "activated_at": now()})
+        ensure_catalog_csv(directory, saved['records'])
+        durable_json(pointer, {"version": identity, "catalog": str(snapshot), "activated_at": now()})
     return (saved, directory, changes) if return_changes else (saved, directory)
 
 
@@ -929,6 +946,24 @@ def require_output_catalog(catalog, product, *, colors=None):
                          + "，请重新导入原 XLSX，再选择报告并重新预览")
 
 
+def require_json_asin_ownership(catalog, product, asins):
+    """Reject a selected ASIN known exclusively to other products in the report."""
+    if product not in catalog['products']:
+        try:
+            product = resolve_product(catalog, product)
+        except InputError:
+            pass  # An explicitly named product may be absent from this report.
+    requested = set(asins)
+    owners = defaultdict(set)
+    for code, details in catalog['products'].items():
+        for values in details['colors'].values():
+            for asin in requested.intersection(values):
+                owners[asin].add(code)
+    for asin, codes in sorted(owners.items()):
+        require(product in codes, f"临时 JSON 映射的 ASIN {asin} 已归属其他款号（{'、'.join(sorted(codes))}），"
+                                f"与当前款号 {product} 不一致，请核对映射")
+
+
 def check_output_asins(catalog, mapping, colors):
     if 'records' in catalog:
         records = [*catalog['records'], *catalog.get('sku_conflict_asin_claims', ())]
@@ -956,6 +991,10 @@ def _generated_page_digest(stream):
     return digest.hexdigest()
 
 
+def require_private_page_output(path):
+    require_private_output(path, '排图页', '.image-orderer.html', ignored_tail=('exports', 'legacy-page.html'))
+
+
 def publish_page(template, output, catalog, *, workspace):
     """Embed only the compact lookup in a private local HTML; no file:// fetch needed."""
     compact = {k: catalog[k] for k in ("version", "source", "products", "sku_lookup", "all_colors")}
@@ -972,10 +1011,11 @@ def publish_page(template, output, catalog, *, workspace):
     payload = json.dumps(compact, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     html = html.replace(marker, f'<script type="application/json" id="catalog-data">{payload}</script>')
     output = Path(output).absolute()
-    local_input_path(output)
+    require_private_page_output(local_input_path(output))
     local_input_path(output.parent).mkdir(parents=True, exist_ok=True)
     with protect_output(output, "生成页面", workspace=workspace, approved_digest=_generated_page_digest) as (target, publish):
         resolved = target
+        require_private_page_output(resolved)
         require(resolved != Path(template).resolve(), "不能将生成的页面写回应用模板")
         reports = {row.get("source_path") for row in catalog.get("records", ())}
         reports.add(catalog["source"].get("path"))

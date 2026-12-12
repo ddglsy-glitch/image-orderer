@@ -21,7 +21,7 @@
     if(oldColor===color&&oldPosition===n)return result;
     const occupant=n===null?null:result.find(f=>f.id!==id&&f.color===color&&f.position===n);
     if(occupant&&behavior==='swap'){
-      occupant.color=oldPosition!==null?oldColor:color;occupant.position=oldPosition;
+      occupant.color=oldColor||occupant.color;occupant.position=oldPosition;
     }else if(occupant){
       if(oldColor===color&&oldPosition!==null){
         for(const f of result){

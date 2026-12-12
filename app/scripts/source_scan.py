@@ -72,8 +72,8 @@ def recursive_files(root, extensions=None, *, include_other=False, legacy_bare_o
                     mode = path.stat().st_mode
             except FileNotFoundError as error:
                 # Unrelated temporary files may be retired during the walk.
-                # A missing picture still makes the selected inventory incomplete.
-                if not selected or path.is_symlink():
+                # Missing picture links also make the selected inventory incomplete.
+                if not selected:
                     continue
                 _scan_error(error, path)
             except OSError as error:

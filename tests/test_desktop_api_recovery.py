@@ -1236,8 +1236,9 @@ class DesktopApiRecoveryTests(unittest.TestCase):
     def test_legacy_zip_download_without_a_receipt_still_streams_directly(self):
         from local_app_v3 import LocalServer as LegacyV3
         from local_app_v31 import LocalServer as LegacyV31
+        from local_app_v32 import LocalServer as LegacyV32
 
-        for server_type in (LegacyV3, LegacyV31):
+        for server_type in (LegacyV3, LegacyV31, LegacyV32, LocalServer):
             with self.subTest(version=server_type.__module__), server_type(self.base / server_type.__module__) as server:
                 worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
                 worker.start()
@@ -1251,10 +1252,68 @@ class DesktopApiRecoveryTests(unittest.TestCase):
                     task = {'task_id': task_id, 'status': 'packaged', 'zip_files': [str(path)]}
                     with (patch.object(server.pipeline, 'task', return_value=task),
                           patch('local_app_v3.SpooledTemporaryFile') as snapshot):
+                        status, _, payload = self.response(f'/api/task/{task_id}', server=server)
+                        self.assertEqual(status, 200)
+                        self.assertEqual(json.loads(payload)['zip_unverified'], [0])
                         status, headers, body = self.response(f'/api/download/{task_id}/0', server=server)
                     self.assertEqual((status, body), (200, path.read_bytes()))
                     self.assertTrue(headers['Content-Disposition'].startswith('attachment;'))
                     snapshot.assert_not_called()
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
+
+    def test_legacy_zip_uses_original_approval_when_task_and_report_lack_zip_digests(self):
+        from catalog_data import update_catalog
+        from local_app_v3 import LocalServer as LegacyV3
+        from local_app_v31 import LocalServer as LegacyV31
+        from local_app_v32 import LocalServer as LegacyV32
+
+        root = self.base / 'S100 legacy photos'
+        root.mkdir()
+        Image.new('RGB', (6, 4), 'red').save(root / 'Red.png')
+        upstream = self.base / 'legacy-approved.tsv'
+        upstream.write_text('seller-sku\tasin1\nS100-Red-S\tSYNTH00001\n', encoding='utf-8')
+        workspace = self.base / 'legacy-approved'
+        update_catalog(upstream, workspace)
+        with LegacyV3(workspace) as source:
+            draft = source.sessions.open_root(root)
+            plan = source.pipeline.prepare(draft['session_id'], 'package')
+            task = source.pipeline.start(plan['preview_id'], background=False)
+            self.assertEqual(task['status'], 'packaged', task)
+        archive_path, = map(Path, task['zip_files'])
+        source_zip = archive_path.read_bytes()
+        with ZipFile(archive_path) as archive:
+            member, = archive.namelist()
+            member_size = len(archive.read(member))
+        report_path = archive_path.parent / 'report.json'
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        for package in report['packages']:
+            package.pop('bytes')
+            package.pop('sha256')
+        report_path.write_text(json.dumps(report, ensure_ascii=False), encoding='utf-8')
+        historic = dict(task)
+        historic.pop('packages')
+        job_id = task['task_id']
+        download = f'/api/download/{job_id}/0?version={archive_path.parent.name}'
+
+        for server_type in (LegacyV3, LegacyV31, LegacyV32, LocalServer):
+            with self.subTest(version=server_type.__module__), server_type(workspace) as server:
+                archive_path.write_bytes(source_zip)
+                worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+                worker.start()
+                try:
+                    with patch.object(server.pipeline, 'task', return_value=historic):
+                        status, _, body = self.response(f'/api/task/{job_id}', server=server)
+                        self.assertEqual((status, json.loads(body)['zip_unverified']), (200, []))
+                        status, _, body = self.response(download, server=server)
+                        self.assertEqual((status, body), (200, source_zip))
+                        with ZipFile(archive_path, 'w') as archive:
+                            archive.writestr(member, b'x' * member_size)
+                        status, headers, body = self.response(download, server=server)
+                        self.assertIn(status, (400, 403), body)
+                        self.assertNotIn('Content-Disposition', headers)
+                        self.assertIn('ZIP', json.loads(body)['error'])
                 finally:
                     server.shutdown()
                     worker.join(timeout=5)

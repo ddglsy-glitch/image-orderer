@@ -47,6 +47,29 @@ class FileWorkflowRepairTests(unittest.TestCase):
         Image.new('RGB', (5, 4), color).save(file)
         return file
 
+    def test_existing_drop_preview_keeps_approved_order_when_natural_keys_tie(self):
+        import re
+
+        source = self.root / 'photos'
+        self.image(source, 'Red-3.jpg')
+        opened = self.sessions.open_root(source)
+        sid = opened['session_id']
+        short = self.image(source, 'Red-1.jpg', 'pink')
+        padded = self.image(source, 'Red-01.jpg', 'purple')
+
+        def old_natural(value):
+            return [int(part) if part.isdecimal() else part.casefold() for part in re.split(r'(\d+)', value)]
+
+        with patch('drops_v34.natural', side_effect=old_natural):
+            legacy = self.drops.preview([str(short), str(padded)], sid)
+        current = self.drops.preview([str(short), str(padded)], sid)
+        plan = self.sessions.workspace / 'drop-previews-v34' / (current['preview_id'] + '.json')
+        self.assertEqual([Path(row['source_path']).name for row in load_json(plan)['rows']], [padded.name, short.name])
+
+        applied = self.drops.apply(legacy['preview_id'])['session']
+        self.assertEqual([Path(row['source_path']).name for row in applied['files']], ['Red-3.jpg', short.name, padded.name])
+        self.assertEqual([row['position'] for row in applied['files']], [1, None, None])
+
     def test_suffix_discloses_replacements_and_syncs_only_matching_drafts_and_rows(self):
         source = self.root / 'suffix'
         replaced = self.image(source, 'Red 1.png')
@@ -403,7 +426,7 @@ class FileWorkflowRepairTests(unittest.TestCase):
         root = self.root / 'photos'
         first = self.image(root, 'Red-7.png')
         second = self.image(root, 'Red-8.png', 'blue')
-        state = self.sessions.open_root(root)
+        state = self.sessions.open_root(root, paths=[first, second], session_id='sel-' + 'a' * 32)
         sid = state['session_id']
         dangling = root / 'Red-1.png'
         missing = Path('missing-image')

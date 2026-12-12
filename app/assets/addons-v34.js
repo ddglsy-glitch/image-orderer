@@ -33,27 +33,11 @@ function prettyTime(value) {
   return Number.isNaN(+date) ? '' : date.toLocaleString('zh-CN', {hour12:false, timeZone:'Asia/Shanghai'});
 }
 
-let recentRequest = 0;
-recent = async function(showListError = false) {
-  const request = ++recentRequest;
-  const current = () => recentRequest === request;
-  try {
-    await renderRecentDrafts(row => {
-      const name = fileName(row.root), sku = row.product && name !== row.product ? row.product + ' · ' : '';
-      return `<button class="recent" data-session="${esc(row.session_id)}" title="${esc(row.root)}"><b>${esc(name)}</b><br><small>${esc(sku + prettyTime(row.updated_at))}</small></button>`;
-    }, current);
-  } catch (error) {
-    if (!showListError) throw error;
-    if (!current()) return;
-    const list = $('recent');
-    let warning = list.querySelector('.recent-refresh-warning');
-    if (!warning) {
-      warning = document.createElement('small');
-      warning.className = 'recent-refresh-warning';
-      list.append(warning);
-    }
-    warning.textContent = '最近任务暂未刷新：' + error.message;
-  }
+recent = function(showListError = false) {
+  return renderRecentDrafts(row => {
+    const name = fileName(row.root), sku = row.product && name !== row.product ? row.product + ' · ' : '';
+    return `<button class="recent" data-session="${esc(row.session_id)}" title="${esc(row.root)}"><b>${esc(name)}</b><br><small>${esc(sku + prettyTime(row.updated_at))}</small></button>`;
+  }, showListError);
 };
 
 const previousRender34 = render;
@@ -287,7 +271,7 @@ renderResult = function() {
   if (undo?.previous) primary.push(button(undo.action,undo.label));
   const version = outputVersion(job);
   const query = version ? '?version=' + encodeURIComponent(version) : '';
-  const links = zips.map((p,i) => `<a data-zip-download download href="/api/download/${esc(job.task_id)}/${i}${esc(query)}">${esc(fileName(p))}</a>`);
+  const links = zips.map((p,i) => `<a data-zip-download download href="/api/download/${esc(job.task_id)}/${i}${esc(query)}">${esc(fileName(p))}${zipDownloadWarning(job,i)}</a>`);
   if (job.images_dir && status === 'packaged') links.push(button('images','打开 ASIN 图片'),button('pack','检查后再打包'));
   if (undo && !undo.previous) links.push(button(undo.action,undo.label));
   const isOpen = el.dataset.task === job.task_id && el.querySelector('.result-info')?.open;
@@ -504,7 +488,7 @@ async function receivePaths(paths, append=true) {
       T33.prepTask = null;
       prepMode(); renderPrepTask();
       $('prep-dialog').showModal();
-      await prepHistory();
+      void prepHistory();
     } else if (plan.kind === 'resume' || plan.copy_count > 0) {
       describeDrop(plan);
     } else if (plan.kind === 'append' && !plan.added_count) {

@@ -46,6 +46,10 @@ if os.name == 'nt':
     _set_file_info = _kernel.SetFileInformationByHandle
     _set_file_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     _set_file_info.restype = wintypes.BOOL
+    _get_volume_info = _kernel.GetVolumeInformationByHandleW
+    _get_volume_info.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.LPDWORD,
+                                 wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPWSTR, wintypes.DWORD]
+    _get_volume_info.restype = wintypes.BOOL
 
 
 def _require_verified(stream, source, entry):
@@ -98,6 +102,19 @@ def _windows_handle(source, *, directory=False, read_only=False, create=False):
         yield handle, fd
     finally:
         os.close(fd)
+
+
+def require_stable_picture_volume(path):
+    """Only move originals on volumes where the journal can find them after a rename."""
+    if os.name != 'nt':
+        return
+    source = local_input_path(path, strict=True)
+    filesystem = ctypes.create_unicode_buffer(261)
+    with _windows_handle(source, read_only=True) as (handle, _):
+        require(_get_volume_info(handle, None, 0, None, None, None, filesystem, len(filesystem)),
+                '无法确认原图所在卷的文件系统：' + str(path))
+    require(filesystem.value.upper() in {'NTFS', 'REFS'},
+            f'原图所在卷的文件系统（{filesystem.value}）无法保证改名后的文件身份，请先复制原图到 NTFS 或 ReFS 卷：{path}')
 
 
 @contextmanager

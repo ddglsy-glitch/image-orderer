@@ -27,7 +27,7 @@ from PIL import Image
 
 from image_validation import FORMAT_SUFFIXES
 from image_zip import InputError, load_json, require
-from launch_support import default_directory_ids, remove_registration, runtime_process_fields
+from launch_support import default_directory_ids, remove_registration, require_private_registration, runtime_process_fields
 from pipeline_v3 import Pipeline
 from path_identity import local_input_path
 from rename_files import create_owned_json, durable_json
@@ -37,6 +37,20 @@ from task_journal import transaction
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
 SNAPSHOT_MEMORY_BYTES = 8 * 1024 * 1024
+
+
+def historical_zip_evidence(job, task, path):
+    """Recognize the original approval files for a historical internal ordinary ZIP."""
+    folder = path.parent
+    if (job is None or task.get('output_root') or task.get('action') != 'package'
+            or folder.parent != job / 'packages'
+            or not re.fullmatch(r'image-zip-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}', folder.name)):
+        return False
+    approval = (job / 'plan-v3.json', job / 'package-order-v2.json',
+                *(folder / name for name in ('order.json', 'mapping.json', 'plan.json', 'report.json')))
+    require(local_input_path(folder) == folder and all(local_input_path(file) == file for file in approval),
+            '历史 ZIP 校验记录路径已变化')
+    return all(file.is_file() for file in approval)
 
 
 @cache
@@ -228,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_data(self, value, code=200, content_type="application/json; charset=utf-8", *, filename=None, cookie=False,
                   script_nonce=None):
+        if code == 200 and filename is None and isinstance(value, dict) and value.get('zip_files') and value.get('task_id'):
+            value = {**value, 'zip_unverified': self.unverified_zips(value)}
         if isinstance(value, (dict, list)):
             value = json.dumps(value, ensure_ascii=False).encode("utf-8")
         elif isinstance(value, str):
@@ -281,12 +297,36 @@ class Handler(BaseHTTPRequestHandler):
         durable_json(directory / archive_name, value)
         self.send_data(value, filename=generated_component(stem, f"-{label}.json"))
 
+    def unverified_zips(self, task):
+        if (task.get('packages') or task.get('ordinary_receipt_version') or task.get('pack_receipt_version')
+                or task.get('operation') == 'export-only'):
+            return []
+        try:
+            job = local_input_path(self.server.pipeline.task_path(task['task_id']))
+        except (OSError, ValueError, TypeError):
+            return []
+        unverified = []
+        for index, name in enumerate(task['zip_files']):
+            try:
+                path = Path(name)
+                version = re.fullmatch(r'ZIP-([0-9a-f]{12})', path.parent.name)
+                if version and any(job.glob('pack-' + version[1] + '*.json')):
+                    continue
+                if historical_zip_evidence(job, task, path):
+                    continue
+            except (OSError, ValueError, TypeError):
+                pass
+            unverified.append(index)
+        return unverified
+
     @staticmethod
-    def zip_receipt(task, path, index):
+    def zip_receipt(task, path, index, job=None):
         error = '找不到该 ZIP 的交付校验记录'
         packages = task.get('packages')
         if not packages:
             require(not task.get('ordinary_receipt_version') and not task.get('pack_receipt_version'), error)
+            if historical_zip_evidence(job, task, path):
+                return Pipeline.verify_historical_zip(job, task, path, index)
             return None
         matched = next((item for item in packages if item['name'] == path.name), None)
         # Some older versions recorded staging names in delivery order.
@@ -465,8 +505,9 @@ class Handler(BaseHTTPRequestHandler):
                     index = int(parts[4])
                     require(0 <= index < len(task["zip_files"]), "ZIP 不存在")
                     path = local_input_path(task["zip_files"][index])
-                    require(path.is_relative_to(local_input_path(self.server.pipeline.task_path(task["task_id"]))), "ZIP 超出任务输出目录")
-                    self.send_file(path, download=True, expected=self.zip_receipt(task, path, index))
+                    job = local_input_path(self.server.pipeline.task_path(task["task_id"]))
+                    require(path.is_relative_to(job), "ZIP 超出任务输出目录")
+                    self.send_file(path, download=True, expected=self.zip_receipt(task, path, index, job))
             else:
                 self.send_data({"error": "找不到此入口"}, 404)
         except ConnectionError:
@@ -560,8 +601,9 @@ def announce_server(server):
 @contextmanager
 def service_registration(path, value):
     path = Path(path).absolute()
-    local_input_path(path)
+    require_private_registration(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    require_private_registration(path)
     require(not os.path.lexists(path), '图序后台登记位置已存在，请使用空闲路径：' + str(path))
     if ids := default_directory_ids(path, value['workspace']):
         value = {**value, 'default_directory_ids': ids}

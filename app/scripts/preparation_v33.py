@@ -19,7 +19,7 @@ from path_identity import in_namespace_of, inside_any, local_input_path, locatio
 from picture_move import hold_directory, remove_empty_directory_verified, remove_file_verified
 from pipeline_v3 import legacy_worker_active, transition
 from pipeline_v32 import copy_verified
-from rename_files import durable_json, valid_name
+from rename_files import durable_json, require_movable_picture, valid_name
 from session_v3 import (BASIC_COLORS, CatalogUnavailable, DraftUnavailable, archive_directory, available_copy_name, existing_directory, generated_component, identity,
                         index_photo_paths, infer_color_match, infer_product, natural, now, path_key, photo_inventory, read_draft_record)
 from session_v33 import merge_product_candidates, resolve_merge_product
@@ -490,6 +490,7 @@ class Preparation:
                     used.add(name.casefold())
                     row['destination'] = str(final / name)
                 else:
+                    require_movable_picture(source)
                     name = source.stem + suffix + source.suffix
                     valid_name(name)
                     target = source.with_name(name)
@@ -545,8 +546,10 @@ class Preparation:
             require(root.is_dir(), '源目录不存在')
         actual = index_photo_paths((p for root in roots for p in recursive_files(root, image_zip.PHOTO_EXT)), path_field=None)
         require(actual.keys() == expected.keys(), '源目录图片清单已变化，请重新预览')
-        for row in expected.values():
-            path = Path(row['source'])
+        for key, row in expected.items():
+            path = actual[key]
+            if plan['mode'] == 'suffix':
+                require(str(path) == row['source'], '源图片或目录的名称大小写已变化，请重新预览：' + str(path))
             require(any(path.resolve().is_relative_to(Path(p).resolve()) for p in plan['sources']), '图片超出本批范围')
             require(path.is_file() and identity(path) == row['file_id'] and path.stat().st_size == row['size'] and sha256(path) == row['sha256'],
                     '源图片缺失或已改动：' + path.name)

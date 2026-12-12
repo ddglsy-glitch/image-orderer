@@ -784,7 +784,7 @@ const [origin, token, asset, session, job, mode, release] = process.argv.slice(1
       return fetch(origin + path, {...options, headers:{...options.headers, Connection:'close'}});
     },
   });
-  const resultStart = asset === 'app-v31.js' ? 'function outputVersion(' : 'function renderResult(';
+  const resultStart = asset === 'app-v31.js' ? 'function outputVersion(' : 'function zipDownloadWarning(';
   vm.runInContext([
     section('async function apiJson(', 'function titleOf('),
     section('async function loadSession(', 'async function openFolder('),

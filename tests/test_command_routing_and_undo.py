@@ -71,7 +71,7 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         other.mkdir()
         report = self.base / 'products.tsv'
         report.write_text('SKU\tASIN\nME42-Red-M\tB000000091\n', encoding='utf8')
-        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        self.activate_report(report)
         for script in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
             with self.subTest(script=script):
                 parent = self.base / Path(script).stem
@@ -105,7 +105,7 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         Image.new('RGB', (2, 3), 'blue').save(blue)
         report = self.base / 'two-colors.tsv'
         report.write_text('SKU\tASIN\nME42-Red-M\tB000000091\nME42-Blue-M\tB000000092\n', encoding='utf8')
-        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        self.activate_report(report)
         state = self.sessions.open_root(self.photos)
         output = self.base / 'output'
         output.mkdir()
@@ -153,12 +153,45 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         self.assertEqual(process.returncode, expect, process.stdout + process.stderr)
         return json.loads(process.stdout)
 
+    def activate_report(self, source):
+        preview = self.cli('report-preview', '--workspace', self.workspace, '--source', source)
+        return self.cli('report-apply', '--workspace', self.workspace, '--preview-id', preview['preview_id'])
+
+    def test_current_cli_requires_full_report_confirmation_and_keeps_incremental_import(self):
+        full = self.base / 'full report.tsv'
+        full.write_text('Seller SKU\tChild ASIN\nME42-Red-S\tSYNTH00001\n', encoding='utf8')
+        pointer = self.workspace / 'catalog-current.json'
+        args = (f'--workspace={self.workspace}', 'catalog', '--source', full)
+        rejected = self.cli(*args, expect=2)
+        self.assertIn('report-preview', rejected['error'])
+        self.assertIn('report-apply', rejected['error'])
+        self.assertFalse(pointer.exists())
+        self.assertFalse(list((self.workspace / 'catalogs').glob('*/catalog.json')))
+
+        preview = self.cli('report-preview', '--workspace', self.workspace, '--source', full)
+        self.assertFalse(pointer.exists())
+        applied = self.cli('report-apply', '--workspace', self.workspace, '--preview-id', preview['preview_id'])
+        self.assertEqual(applied['version'], preview['version'])
+        before = pointer.read_bytes()
+
+        extra = self.base / 'extra.tsv'
+        extra.write_text('Seller SKU\tChild ASIN\nME42-Blue-S\tSYNTH00002\n', encoding='utf8')
+        self.cli('catalog', '--workspace', self.workspace, '--source', extra, expect=2)
+        self.assertEqual(pointer.read_bytes(), before)
+        updated = self.cli('--workspace', self.workspace, 'catalog', '--incremental', '--source', extra)
+        catalog = self.sessions.catalog(updated['version'])
+        self.assertEqual(catalog['products']['ME42']['colors'], {'Red': ['SYNTH00001'], 'Blue': ['SYNTH00002']})
+
+        legacy_workspace = self.base / 'legacy workspace'
+        direct = self.cli('catalog', '--workspace', legacy_workspace, '--source', full, script='workflow.py')
+        self.assertEqual(Sessions(legacy_workspace).catalog()['version'], direct['version'])
+
     def test_legacy_unbound_order_resolves_report_seller_sku_with_temporary_excel(self):
         from openpyxl import Workbook
 
         report = self.base / 'report.tsv'
         report.write_text('seller-sku\tasin1\nME42-Red-M\tB000000091\n', encoding='utf8')
-        first = self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        first = self.activate_report(report)
         manifest = self.base / 'legacy.json'
         name = self.original.name
         manifest.write_text(json.dumps({
@@ -190,7 +223,7 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         conflict = self.base / 'conflict.tsv'
         conflict.write_text('seller-sku\tasin1\nME42-Red-M\tB000000091\nME42-Red-M\tB000000093\n'
                             'ME70-Green-S\tB000000097\n', encoding='utf8')
-        self.cli('catalog', '--workspace', self.workspace, '--source', conflict)
+        self.activate_report(conflict)
         jobs = set((self.workspace / 'tasks').iterdir())
         error = self.cli(*command, '--sku', 'ME42-Red-M', '--mapping', workbook, expect=2)['error']
         self.assertIn('冲突', error)
@@ -372,7 +405,7 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         report = self.base / 'two-colors.tsv'
         report.write_text('seller-sku\tasin1\nME42-Red-S\tB000000091\nME42-Blue-S\tB000000092\n',
                           encoding='utf8')
-        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        self.activate_report(report)
         for version in ('31', '32', '33', '34'):
             with self.subTest(version=version):
                 script = 'workflow_v' + version + '.py'
@@ -405,7 +438,7 @@ class CommandRoutingAndUndoTests(unittest.TestCase):
         report = self.base / 'two-products.tsv'
         report.write_text('seller-sku\tasin1\nME42-Red-M\tB000000091\nME43-Red-M\tB000000092\n',
                           encoding='utf8')
-        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        self.activate_report(report)
         for version in ('31', '32', '33', '34'):
             with self.subTest(version=version):
                 script = 'workflow_v' + version + '.py'
@@ -870,13 +903,35 @@ with patch.object(rename_files, sys.argv.pop(1), side_effect=lambda *args: os._e
         # Pass empty-valued Git settings explicitly after Windows environment mocks.
         git_env = dict(os.environ)
         subprocess.run(['git', 'init', '-q', str(checkout)], env=git_env, check=True)
-        self.cli('open', *options, '--root', self.photos, script=program.with_name('workflow_v34.py'))
+        modern = program.with_name('workflow_v34.py')
+        draft = self.cli('open', *options, '--root', self.photos, script=modern)
         (workspace / 'notes.md').write_text('synthetic user notes', encoding='utf-8')
         visible = subprocess.check_output(
             ['git', '-C', str(checkout), '-c', 'core.excludesFile=' + os.devnull, 'ls-files',
              '--others', '--exclude-standard', '--', workspace.name],
             env=git_env, text=True, encoding='utf-8')
         self.assertEqual(visible.splitlines(), [workspace.name + '/notes.md'])
+
+        unsafe = checkout / 'unignored' / '本批排图.html'
+        result = self.cli('page', *options, '--output', unsafe, script=program, expect=2)
+        self.assertIn('.image-orderer.html', result['error'])
+        self.assertFalse(unsafe.parent.exists())
+        protected = checkout / '本批排图.image-orderer.html'
+        self.assertEqual(self.cli('page', *options, '--output', protected, script=program)['page'], str(protected))
+        self.assertIn(asin.encode(), protected.read_bytes())
+        subprocess.run(['git', '-C', str(checkout), '-c', 'core.excludesFile=' + os.devnull, 'check-ignore',
+                        '--quiet', '--', protected.name], env=git_env, check=True)
+
+        unsafe_draft = checkout / 'draft.json'
+        draft_args = ('export', *options, '--session', draft['session_id'])
+        rejection = self.cli(*draft_args, '--output', unsafe_draft, script=modern, expect=2)
+        self.assertIn('.image-orderer-draft.json', rejection['error'])
+        self.assertFalse(unsafe_draft.exists())
+        protected_draft = checkout / 'review.image-orderer-draft.json'
+        self.cli(*draft_args, '--output', protected_draft, script=modern)
+        self.assertEqual(json.loads(protected_draft.read_bytes())['task_id'], draft['session_id'])
+        subprocess.run(['git', '-C', str(checkout), '-c', 'core.excludesFile=' + os.devnull, 'check-ignore',
+                        '--quiet', '--', protected_draft.name], env=git_env, check=True)
 
         # An occupied default path still goes through the regular export checks.
         path.write_bytes(b'unrelated local HTML')
@@ -890,7 +945,7 @@ with patch.object(rename_files, sys.argv.pop(1), side_effect=lambda *args: os._e
     def test_package_cli_keeps_the_first_organize_record_error_and_batch_id(self):
         report = self.base / 'report.tsv'
         report.write_text('seller-sku\tasin1\nME42-Red-M\tSYNTH00001\n', encoding='utf8')
-        self.cli('catalog', '--workspace', self.workspace, '--source', report)
+        self.activate_report(report)
         output = self.base / 'out'
         output.mkdir()
         invoke = """
@@ -1306,18 +1361,31 @@ runpy.run_path(str(entry), run_name='__main__')
         (broken / 'task.json').write_text('{invalid JSON', encoding='utf8')
         (broken_prep / 'task.json').write_text('[]', encoding='utf8')
 
-        for args in ([], ['--session', sid]):
-            with self.subTest(scope=args):
-                view = self.cli('--workspace', self.workspace, 'status', *args)
-                self.assertEqual([row['task_id'] for row in view['recent_tasks']], [valid['task_id']])
-                self.assertEqual([row['task_id'] for row in view['recent_preparations']], [valid_prep['task_id']])
-                warnings = {row['task_id']: row['error'] for row in view['status_warnings']}
-                self.assertEqual(warnings.keys(), {broken.name, broken_prep.name})
-                self.assertTrue(all('无法读取批次记录' in error for error in warnings.values()))
-                if args:
-                    links = view['session_batches']
-                    self.assertEqual(links['visible_job'], valid['task_id'])
-                    self.assertIn(broken.name, links['batch_status_warnings'])
+        view = self.cli('--workspace', self.workspace, 'status')
+        self.assertEqual([row['task_id'] for row in view['recent_tasks']], [valid['task_id']])
+        self.assertEqual([row['task_id'] for row in view['recent_preparations']], [valid_prep['task_id']])
+        warnings = {row['task_id']: row['error'] for row in view['status_warnings']}
+        self.assertEqual(warnings.keys(), {broken.name, broken_prep.name})
+        self.assertTrue(all('无法读取批次记录' in error for error in warnings.values()))
+        (broken / 'plan-v3.json').write_text(json.dumps({'job_id': broken.name, 'session_id': sid}), encoding='utf8')
+        unrelated = self.base / 'ME999 photos'
+        unrelated.mkdir()
+        (unrelated / self.original.name).write_bytes((self.photos / 'Red-1-.png').read_bytes())
+        other = self.sessions.open_root(unrelated)
+        report = self.base / 'other-products.tsv'
+        report.write_text('SKU\tChild ASIN\nME999-Red-S\tB012345678\n', encoding='utf8')
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+
+        scoped = self.cli('--workspace', self.workspace, 'status', '--session', sid)
+        self.assertEqual(set(scoped), {'session', 'catalog', 'session_batches', 'recent_tasks'})
+        self.assertEqual(scoped['session']['session_id'], sid)
+        self.assertEqual(scoped['catalog'], {'version': None})
+        self.assertEqual(scoped['session_batches']['visible_job'], valid['task_id'])
+        self.assertEqual(scoped['session_batches']['batch_status_warnings'], [broken.name])
+        self.assertEqual([task['task_id'] for task in scoped['recent_tasks']], [valid['task_id']])
+        self.assertNotIn(other['session_id'], json.dumps(scoped))
+        self.assertNotIn('B012345678', json.dumps(scoped))
 
     def test_retained_status_preserves_healthy_batches_beside_damaged_logs(self):
         state = self.sessions.open_root(self.photos)

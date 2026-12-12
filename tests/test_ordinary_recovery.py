@@ -1,6 +1,7 @@
 """Recover interrupted normal/reviewed output and naming undo using synthetic PNGs."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +19,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', PROJECT / 'app/scripts')).resolve()
 sys.path.insert(0, str(SCRIPTS))
 
+import archive_stage
 from archive_stage import ArchiveStage, DESCRIPTOR_BYTES, OWNER, PAYLOAD, cleanup_claim, split_entries
 from catalog_v31 import Reports
 import image_zip
@@ -252,11 +254,21 @@ class OrdinaryRecoveryTests(unittest.TestCase):
                 if child is None:
                     continue
                 try:
-                    _, error = child.communicate(timeout=15)
+                    output, error = child.communicate(timeout=15)
                 except subprocess.TimeoutExpired:
                     child.kill()
-                    _, error = child.communicate()
-                self.assertEqual(child.returncode, 0, error)
+                    output, error = child.communicate()
+                if child is writer and flow == 'start':
+                    result = json.loads(output)
+                    self.assertEqual(result['task_id'], job_id)
+                    status = result['status']
+                    if status == 'packaged':
+                        self.assertEqual(child.returncode, 0, error)
+                    else:
+                        self.assertIn(status, {'queued', 'running', 'organized'})
+                        self.assertEqual(child.returncode, 2, error)
+                else:
+                    self.assertEqual(child.returncode, 0, error)
         published = load_json(self.pipeline.task_path(job_id) / 'task.json')
         self.assert_zip(published)
         return published
@@ -726,6 +738,15 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         self.assertEqual((job / 'input-order-v3.json').read_bytes(), captured.read_bytes())
         session = self.sessions.load(self.sid)
         self.assertEqual(session['history'], [job_id])
+        replay = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), 'run',
+             '--workspace', str(self.workspace), '--preview-id', plan['preview_id']],
+            capture_output=True, encoding='utf-8', timeout=15, check=False,
+        )
+        self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+        result = json.loads(replay.stdout)
+        self.assertEqual((result['task_id'], result['status']), (job_id, 'packaged'))
+        self.assertEqual((job / 'input-order-v3.json').read_bytes(), captured.read_bytes())
 
     def test_completed_cleanup_adopts_historical_owner_marker_without_a_checkpoint(self):
         plan = self.plan()
@@ -1022,17 +1043,18 @@ class OrdinaryRecoveryTests(unittest.TestCase):
         before = archive.stat().st_ino, archive.stat().st_mtime_ns, sha256(archive)
         original_receipt = receipt.read_bytes()
         pending = journal.read_bytes()
-        read = Path.open
         other = Pipeline(Sessions(self.workspace))
 
-        for locked in (archive, receipt):
+        for locked, owner, opener in ((archive, archive_stage, 'open_stable_reader'), (receipt, Path, 'open')):
             with self.subTest(locked=locked.name):
+                read = getattr(owner, opener)
+
                 def deny_read(path, *args, **kwargs):
                     if path == locked:
                         raise PermissionError('synthetic review sharing violation')
                     return read(path, *args, **kwargs)
 
-                with patch.object(Path, 'open', deny_read):
+                with patch.object(owner, opener, deny_read):
                     status = other.task(job_id)
                     self.assertEqual((status['status'], status['stage']), ('running', 'reviewed-packaging'))
                     self.assertEqual(status['pack_preview_id'], token)

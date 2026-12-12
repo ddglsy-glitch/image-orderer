@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import catalog_data
 import image_zip
 import scope_v32 as scopes
 from image_zip import InputError, load_json, require
@@ -11,7 +12,7 @@ from session_v3 import DraftUnavailable, identity, read_draft_record, require_ou
 from session_v33 import Sessions as ProvenanceSessions
 
 
-OUTPUT_PREVIEW_REVISION = 15
+OUTPUT_PREVIEW_REVISION = 17
 RETAINED_OUTPUT_VERSIONS = {'3.1.0', '3.2.1'}
 
 
@@ -88,7 +89,7 @@ def validate_reviewed_mapping(pipeline, task):
         mapping_state = state
         if slot_export:
             pinned = pipeline.sessions.workspace / 'catalogs' / str(task['catalog_version']) / 'catalog.json'
-            if local_input_path(plan['catalog_file']) != pinned.resolve():
+            if local_input_path(plan['catalog_file']) != local_input_path(pinned):
                 # Old slot plans did not record exact-product evidence. The
                 # original draft revision can still supply it if it exists.
                 try:
@@ -137,6 +138,13 @@ def reviewed_product_state(pipeline, task, plan, slot_export, frozen):
     return state, selected_ids
 
 
+def check_temporary_json_asins(sessions, state, path, mapping):
+    if Path(path).suffix.lower() == '.json' and state['product']:
+        catalog_data.require_json_asin_ownership(
+            sessions.catalog(state['catalog_version']), state['product'],
+            (asin for values in mapping.values() for asin in values))
+
+
 def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):
     if current_output_preview(pipeline, plan):
         return
@@ -154,7 +162,8 @@ def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):
         path = local_input_path(plan['catalog_file'])
         require(image_zip.local_input_digest(path) == plan['mapping_sha256'], '映射数据发生变化')
         pinned = sessions.workspace / 'catalogs' / str(version) / 'catalog.json'
-        if path == pinned.resolve():
+        is_pinned_report = path == local_input_path(pinned)
+        if is_pinned_report:
             mapping = scopes.mapping_for(sessions.catalog(version), product, scope, colors)
             source = '商品报告'
         elif path.suffix.lower() == '.xlsx':
@@ -178,6 +187,8 @@ def validate_previous_mapping(pipeline, plan, state, *, exact_excel=False):
         groups = [{'label': color, 'order': [row['id'] for row in rows if row['color'] == color]} for color in colors]
         approved = scopes.normalize_mapping(plan['mapping'], groups, scope)
         rechecked = scopes.normalize_mapping(mapping, groups, scope)
+        if not is_pinned_report:
+            check_temporary_json_asins(sessions, {'product': product, 'catalog_version': version}, path, rechecked)
         require({c: set(asins) for c, asins in approved.items()} == {c: set(asins) for c, asins in rechecked.items()},
                 '原批次的 ASIN 与重新核对结果不同')
     except (OSError, ValueError, KeyError, TypeError) as exc:

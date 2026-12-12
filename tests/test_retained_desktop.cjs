@@ -17,14 +17,18 @@ function fixture(version, api, usePageGuard=false) {
     if (!elements.has(id)) elements.set(id, {hidden: true,
       addEventListener(name, handler) { this[name] = handler; },
       cancelControl:{disabled:false},
-      querySelector() { return this.cancelControl; },
+      querySelector(selector) {
+        return selector === '.recent-refresh-warning' ? this.recentWarning : this.cancelControl;
+      },
+      append(warning) { this.recentWarning = warning; },
     });
     return elements.get(id);
   };
   const draft = {session_id: 'draft', revision: 3, product: 'ME123'};
   const S = {session: draft, files: [{id:'photo', color:'Red', position:3}], extra: [], history: [],
     saved: 0, dirty: 0, job: {task_id:'batch', status:'package-failed', session_id:draft.session_id}};
-  const view = {$, S, api, esc:String, window:{confirm() {return false;}}, document:{addEventListener() {}},
+  const view = {$, S, api, esc:String, window:{confirm() {return false;}},
+  document:{addEventListener() {}, createElement() { return {}; }},
   guarded: fn => fn, render() {}, renderResult() {}, recent: async () => {}, remember() {
     S.history.push({product:S.session.product, files:S.files.map(file=>({...file})), extra:[...S.extra], active:S.active});
   }, changed() { S.dirty++; S.preview = null; }, busy(value) { $('busy').hidden = !value; },
@@ -45,12 +49,67 @@ function fixture(version, api, usePageGuard=false) {
     section("$('recent').onclick", "document.querySelectorAll('[data-close]')"),
     version==='v31' ? 'let packPreview=null,packInspecting=false;\n'+source.slice(source.indexOf('async function inspectOutput(')) : '',
   ].join('\n'), view);
-  return {S, $, view, openRecent: session => $('recent').onclick({target:{closest:()=>({dataset:{session}})}}),
+  return {S, $, view, evaluate: code => vm.runInNewContext(code, view), section,
+    startup: source.split(/\r?\n/).find(line => line.startsWith("(async()=>{busy(true,'正在载入本机工具…')")),
+    openRecent: session => $('recent').onclick({target:{closest:()=>({dataset:{session}})}}),
     action: jobAction => $('result').onclick({target:{closest: () => ({dataset:{jobAction}})}})};
 }
 
 for (const version of ['v3','v31']) {
   const stale = version==='v3' ? '页面数据已过期，请刷新任务后重试' : '页面数据已过期，请重新载入任务';
+  test(`${version} reopens the last draft before the optional recent list replies`, async () => {
+    let reply;
+    const draft = {session_id:'last', revision:4, files:[{id:'photo',position:3,color:'Red'}]};
+    const h = fixture(version, async route => {
+      if (route === '/api/recent') return new Promise(resolve => { reply = resolve; });
+      if (route === '/api/settings') return {};
+      if (route === '/api/catalog') return {products:{}};
+      if (route === '/api/session/last') return draft;
+      assert.fail(route);
+    });
+    h.S.session = null;
+    h.view.window.desktopDraft = {last: () => draft.session_id};
+    h.view.BOOT = {};
+    h.view.history = {replaceState() {}};
+    h.view.location = {pathname:'/'};
+    h.evaluate(h.section('async function recent(', 'async function syncCatalog('));
+    const startup = h.evaluate(h.startup);
+    await new Promise(resolve => setImmediate(resolve));
+    const restored = h.S.session;
+    const released = h.$('busy').hidden;
+    reply([]);
+    await startup;
+    assert.equal(restored, draft);
+    assert.equal(released, true);
+  });
+
+  test(`${version} preserves a completed undo while its recent list is delayed and fails`, async () => {
+    let rejectList;
+    const notes = [];
+    const restored = {session_id:'draft', revision:4, files:[{id:'photo',position:4,color:'Red'}]};
+    const h = fixture(version, async route => {
+      if (route === '/api/undo') return restored;
+      if (route === '/api/task/batch') return {task_id:'batch', status:'undone', session_id:'draft'};
+      if (route === '/api/recent') return new Promise((resolve, reject) => { rejectList = reject; });
+      assert.fail(route);
+    });
+    h.view.notice = message => notes.push(message);
+    h.evaluate(h.section('async function recent(', 'async function syncCatalog('));
+    const undo = h.action('undo');
+    const outcome = undo.catch(error => error);
+    await new Promise(resolve => setImmediate(resolve));
+    const working = h.S.working;
+    const busy = h.$('busy').hidden;
+    rejectList(Error('synthetic history failure'));
+    assert.equal(await outcome, undefined);
+    assert.equal(h.S.session, restored);
+    assert.equal(h.S.job.status, 'undone');
+    assert.equal(working, false);
+    assert.equal(busy, true);
+    assert.deepEqual(notes, []);
+    assert.match(h.$('recent').recentWarning.textContent, /synthetic history failure/);
+  });
+
   test(`${version} submits an ambiguous SKU unchanged and keeps the currently saved product`, async () => {
     const requests = [];
     const h = fixture(version, async (route, body) => {

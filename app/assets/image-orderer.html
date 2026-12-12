@@ -39,7 +39,7 @@ const key=s=>caseFold(s.normalize("NFKC")).replace(/[^\p{L}\p{N}]/gu,"");
 const photoExtension=file=>{const dot=file.name.lastIndexOf(".");return dot>0?file.name.slice(dot+1).toLowerCase():""};
 const legacyExtension=file=>file.name.split(".").pop().toLowerCase();
 const spelling=s=>caseFold(s.normalize("NFKC")).replace(/[\p{White_Space}\u001c-\u001f]/gu,"");
-const natural=(a,b)=>a.localeCompare(b,"zh-CN",{numeric:true,sensitivity:"base"});
+const natural=(a,b)=>a.localeCompare(b,"zh-CN",{numeric:true,sensitivity:"base"})||(a<b?-1:a>b?1:0);
 const state={folder:"",files:new Map(),legacyFiles:new Map(),groups:[],active:null,view:"number",history:[],busy:false,dirty:false,assignPath:null};
 let noticeTimer;
 function notice(text,error=false){$("notice").textContent=text;$("notice").className="notice"+(error?" error":"");$("notice").hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$("notice").hidden=true,error?11000:4500)}
@@ -57,7 +57,39 @@ function invalidate(g){if(g){g.confirmed=false;g.confirmed_at=null}}
 function undo(){if(state.busy)return;if(!state.history.length)return;const old=state.history.pop();state.files=old.files;state.groups=old.groups;for(const [p,g] of old.membership)state.files.get(p).group=g;for(const g of state.groups)invalidate(g);if(!active())state.active=state.groups[0]?.id;state.dirty=true;render();notice("已撤销。请重新确认排序。");}
 function createGroup(label,parent=""){let n=1;while(state.groups.some(g=>g.id===`g${n}`))n++;const g={id:`g${n}`,label,parent,order:[],excluded:[],confirmed:false,confirmed_at:null};state.groups.push(g);return g}
 function getUrl(f){if(!f.url)f.url=URL.createObjectURL(f.file);return f.url}
-async function decode(f){if(!f.supported){f.valid=false;f.problem="暂不支持预览\n请处理或明确排除";return}const img=new Image();try{await new Promise((res,rej)=>{img.onload=res;img.onerror=()=>rej(new Error("decode"));img.src=getUrl(f)});f.valid=true}catch{f.valid=false;f.problem="图片读取失败\n请检查原文件或明确排除"}finally{img.src=""}}
+async function matchesImageFormat(file, extension) {
+  const prefix = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+  if (extension === "jpg" || extension === "jpeg")
+    return prefix[0] === 0xff && prefix[1] === 0xd8 && prefix[2] === 0xff;
+  if (extension === "png")
+    return [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((byte, i) => byte === prefix[i]);
+  return extension === "bmp" && prefix[0] === 0x42 && prefix[1] === 0x4d;
+}
+async function decode(f) {
+  f.valid = false;
+  if (!f.supported) {
+    f.problem = "暂不支持预览\n请处理或明确排除";
+    return;
+  }
+  const img = new Image();
+  try {
+    const extension = f.legacy ? legacyExtension(f.file) : photoExtension(f.file);
+    if (!await matchesImageFormat(f.file, extension)) {
+      f.problem = "图片格式与扩展名不一致\n请检查原文件或明确排除";
+      return;
+    }
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = getUrl(f);
+    });
+    f.valid = true;
+  } catch {
+    f.problem = "图片读取失败\n请检查原文件或明确排除";
+  } finally {
+    img.src = "";
+  }
+}
 async function hash(f){if(!f.sha256){if(!crypto.subtle)throw new Error("当前浏览器无法计算文件校验值，请用新版 Edge 或 Chrome 打开本地网页。");const bytes=await f.file.arrayBuffer();const digest=await crypto.subtle.digest("SHA-256",bytes);f.sha256=[...new Uint8Array(digest)].map(x=>x.toString(16).padStart(2,"0")).join("")}return f.sha256}
 async function loadFolder(fileList){
  if(state.busy)return;if(state.dirty&&!confirm("当前排序尚未保存，确定切换图片文件夹？"))return;
@@ -131,7 +163,54 @@ function assign(){
 }
 function numberMap(g){const map=new Map(),duplicates=[];for(const f of members(g)){if(!Number.isSafeInteger(f.source_number)||f.source_number<1)return {error:"存在无法识别原编号的图片"};if(map.has(f.source_number))duplicates.push(f.source_number);map.set(f.source_number,f.path)}return duplicates.length?{error:`原编号重复：${duplicates.join("、")}`}:{map}}
 function template(){const g=active();$("template-result").hidden=true;$("template-targets").innerHTML=state.groups.filter(x=>x.id!==g.id).map(x=>`<label class="target-row"><input type="checkbox" value="${esc(x.id)}">${esc(x.label)} <small>（${members(x).length} 张${x.confirmed?"，已确认":""}）</small></label>`).join("")||"没有其他颜色可套用。";$("template-dialog").showModal()}
-function applyTemplate(){const source=active(),s=numberMap(source),chosen=[...$("template-targets").querySelectorAll("input:checked")].map(x=>state.groups.find(g=>g.id===x.value));if(!chosen.length){notice("请先勾选目标颜色。",true);return}if(s.error){$("template-result").textContent=`${source.label}：${s.error}，未套用。`;$("template-result").hidden=false;return}const result=[],eligible=[];for(const target of chosen){const t=numberMap(target);if(t.error){result.push(`${target.label}：${t.error}，未修改。`);continue}const missing=[...s.map.keys()].filter(n=>!t.map.has(n)),extra=[...t.map.keys()].filter(n=>!s.map.has(n));if(missing.length||extra.length){result.push(`${target.label}：缺少编号 ${missing.join("、")||"无"}；多出编号 ${extra.join("、")||"无"}。未修改。`);continue}eligible.push({target,map:t.map})}if(eligible.length){remember();for(const {target,map} of eligible){target.order=source.order.map(p=>map.get(state.files.get(p).source_number));target.excluded=source.excluded.map(p=>map.get(state.files.get(p).source_number));invalidate(target);result.push(`${target.label}：已套用顺序和排除项，请单独检查并确认。`)}}$("template-result").textContent=result.join("\n");$("template-result").hidden=false;render()}
+function applyTemplate() {
+  const source = active(), sourceNumbers = numberMap(source);
+  const chosen = [...$("template-targets").querySelectorAll("input:checked")]
+    .map(input => state.groups.find(group => group.id === input.value));
+  if (!chosen.length) {
+    notice("请先勾选目标颜色。",true);
+    return;
+  }
+  const result = [], eligible = [];
+  if (sourceNumbers.error) {
+    result.push(source.label + "：" + sourceNumbers.error + "，未套用。");
+  } else {
+    for (const target of chosen) {
+      const targetNumbers = numberMap(target);
+      if (targetNumbers.error) {
+        result.push(target.label + "：" + targetNumbers.error + "，未修改。");
+        continue;
+      }
+      const missing = [...sourceNumbers.map.keys()].filter(n => !targetNumbers.map.has(n));
+      const extra = [...targetNumbers.map.keys()].filter(n => !sourceNumbers.map.has(n));
+      if (missing.length || extra.length) {
+        result.push(target.label + "：缺少编号 " + (missing.join("、") || "无")
+          + "；多出编号 " + (extra.join("、") || "无") + "。未修改。");
+        continue;
+      }
+      const targetPath = path => targetNumbers.map.get(state.files.get(path).source_number);
+      const order = source.order.map(targetPath);
+      const unusable = order.filter(path => !state.files.get(path).valid);
+      if (unusable.length) {
+        result.push(target.label + "：图片无法预览 " + unusable.join("、") + "。未修改。");
+        continue;
+      }
+      eligible.push({target, order, excluded: source.excluded.map(targetPath)});
+    }
+  }
+  if (eligible.length) {
+    remember();
+    for (const {target, order, excluded} of eligible) {
+      target.order = order;
+      target.excluded = excluded;
+      invalidate(target);
+      result.push(target.label + "：已套用顺序和排除项，请单独检查并确认。");
+    }
+    render();
+  }
+  $("template-result").textContent = result.join("\n");
+  $("template-result").hidden = false;
+}
 function command(name){const g=active();if(name==="undo"){undo();return}if(!g)return;if(name==="number"||name==="preview"){state.view=name;render();return}if(name==="append"){const list=pending(g);if(list.some(f=>!f.valid)){notice("待处理图片中有无法预览的文件，请先检查或明确排除。",true);return}remember();invalidate(g);list.sort((a,b)=>(a.source_number??Infinity)-(b.source_number??Infinity)||natural(a.path,b.path));g.order.push(...list.map(f=>f.path));render()}else if(name==="reset"){if(!confirm("清空这个颜色的全部编号和排除标记？"))return;remember();g.order=[];g.excluded=[];invalidate(g);render()}else if(name==="confirm"){if(pending(g).length||g.order.some(p=>!state.files.get(p).valid)){notice("还有图片待处理或无法预览。",true);return}if(g.order.length>100){notice("整套最多支持 MAIN 加 PT01–PT99，请调整图片数量。",true);return}g.confirmed=true;g.confirmed_at=new Date().toISOString();state.dirty=true;render();notice(`${g.label} 已确认。可以切换下一个颜色。`)}else if(name==="template")template()}
 async function makeManifest(kind){
  const photos=new Map([...state.files].filter(([,f])=>!f.legacy));

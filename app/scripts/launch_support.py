@@ -16,7 +16,7 @@ from pathlib import Path
 from image_zip import InputError, require
 from picture_move import open_stable_reader, remove_file_verified
 from path_identity import local_input_path, location_key
-from project_paths import DEFAULT_RUNTIME, DEFAULT_WORKSPACE, PROJECT_ROOT
+from project_paths import DEFAULT_RUNTIME, DEFAULT_WORKSPACE, PROJECT_ROOT, require_private_output
 
 
 SAFE_EXIT_PROTOCOL = "guarded-tasks-downloads-and-windows-v3"
@@ -362,10 +362,15 @@ def startup_lock(workspace):
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def require_private_registration(path):
+    require_private_output(local_input_path(path), '服务登记文件', '.image-orderer-runtime.json')
+
+
 def ensure_service(workspace, runtime_directory, version, *, replace_outdated=None):
     workspace, runtime_directory = local_input_path(workspace), local_input_path(runtime_directory)
-    runtime_directory.mkdir(parents=True, exist_ok=True)
     runtime = runtime_directory / "server.json"
+    require_private_registration(runtime)
+    runtime_directory.mkdir(parents=True, exist_ok=True)
     fingerprint = source_fingerprint()
     active = read_runtime(runtime, workspace, retire_exited=True)
     if active:

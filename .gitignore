@@ -17,6 +17,11 @@ sessions-v3/
 **/tasks/v3-*/
 **/tasks/[0-9]*-[0-9]*-*/
 **/exports/legacy-page.html
+*.image-orderer.html
+*.image-orderer-draft.json
+*.image-orderer-runtime.json
+# Standalone legacy image_zip.py build deliveries.
+image-zip-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/
 .task-journal.lock
 .launcher.lock
 .json-*.writing

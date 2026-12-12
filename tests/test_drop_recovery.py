@@ -1,4 +1,5 @@
 """Synthetic process interruptions and safe replay for external image supplements."""
+from contextlib import contextmanager
 import json
 from os import environ
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +18,7 @@ SCRIPTS = Path(environ.get('IMAGE_ORDERER_TEST_SCRIPTS') or
 sys.path.insert(0, str(SCRIPTS))
 
 from archive_stage import partial_file_identity
+import drops_v34
 from drops_v34 import Drops
 from image_zip import InputError, load_json, sha256
 from pipeline_v32 import copy_temporary_name, copy_verified
@@ -1107,6 +1110,94 @@ session.persist = stop_persist
         self.assert_reopen_and_reapply()
         self.assertEqual((identity(incoming), sha256(incoming)), (incoming_id, self.source_hash))
 
+    def test_published_copy_stays_open_through_draft_save_and_closes_before_recovery(self):
+        final_copy = self.final / self.source.name
+        original_open = drops_v34.open_stable_reader
+        original_persist = self.sessions.persist
+        original_recover = drops_v34.recover_pending
+        held = {}
+        saves, recoveries = [], []
+
+        @contextmanager
+        def track_reader(path):
+            with original_open(path) as stream:
+                held[path] = stream
+                try:
+                    yield stream
+                finally:
+                    del held[path]
+
+        def persist(state):
+            self.assertEqual(set(held), {final_copy})
+            self.assertEqual(identity(final_copy), state['files'][-1]['file_id'])
+            self.assertFalse(held[final_copy].closed)
+            saves.append(state['revision'])
+            return original_persist(state)
+
+        def recover(*args, **kwargs):
+            self.assertFalse(held)
+            recoveries.append(self.final.exists())
+            return original_recover(*args, **kwargs)
+
+        with (patch('drops_v34.open_stable_reader', side_effect=track_reader),
+              patch.object(self.sessions, 'persist', side_effect=persist),
+              patch('drops_v34.recover_pending', side_effect=recover)):
+            result = self.drops.apply(self.token)
+        self.assertEqual(saves, [self.state['revision'] + 1])
+        self.assertIn(True, recoveries)
+        self.assertFalse(self.journal.exists())
+        self.assertEqual(result['session']['files'][-1]['file_id'], identity(final_copy))
+        self.assertEqual(sha256(final_copy), self.source_hash)
+
+    def test_opened_copy_identity_mismatch_leaves_the_previous_draft(self):
+        draft = self.sessions.file(self.sid)
+        previous = draft.read_bytes()
+        original = self.original.read_bytes()
+
+        def other_identity(fd):
+            info = os.fstat(fd)
+            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1, st_size=info.st_size,
+                                   st_mode=info.st_mode, st_birthtime_ns=getattr(info, 'st_birthtime_ns', None))
+
+        with (patch('drops_v34.fstat', side_effect=other_identity),
+              self.assertRaisesRegex(InputError, '归属无法确认')):
+            self.drops.apply(self.token)
+        self.assertEqual(draft.read_bytes(), previous)
+        self.assertEqual(self.original.read_bytes(), original)
+        self.assertEqual(sha256(self.source), self.source_hash)
+        self.assertFalse(self.final.exists())
+        self.assertFalse(self.journal.exists())
+
+    def test_copy_replaced_by_sync_at_publication_is_not_registered_in_the_draft(self):
+        draft = self.sessions.file(self.sid)
+        previous = draft.read_bytes()
+        copied = self.final / self.source.name
+        approved = self.external.parent / 'original-copy-held-for-test'
+        incoming = self.external.parent / 'incoming-copy-held-for-test'
+        incoming.write_bytes(self.source.read_bytes())
+        incoming_id = identity(incoming)
+        rename = Path.rename
+
+        def publish_with_concurrent_sync(path, destination):
+            result = rename(path, destination)
+            if path == self.stage and destination == self.final:
+                rename(copied, approved)
+                rename(incoming, copied)
+            return result
+
+        with (patch.object(Path, 'rename', publish_with_concurrent_sync),
+              self.assertRaisesRegex(InputError, '归属无法确认')):
+            self.drops.apply(self.token)
+        self.assertEqual(draft.read_bytes(), previous)
+        self.assertEqual(identity(copied), incoming_id)
+        self.assertEqual(sha256(copied), self.source_hash)
+        self.assertTrue(self.journal.is_file())
+
+        copied.rename(incoming)
+        approved.rename(copied)
+        self.assert_reopen_and_reapply()
+        self.assertEqual(identity(incoming), incoming_id)
+
     def test_other_workspace_cannot_use_published_but_uncommitted_supplement(self):
         from pipeline_v34 import Pipeline
         self.enterContext(patch.dict(environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.workspace.parent / 'drop-locks')))
@@ -1168,8 +1259,8 @@ session.persist = stop_after_persist
         self.enterContext(patch.dict(environ, IMAGE_ORDERER_TEST_STATE_ROOT=str(self.workspace.parent / 'drop-locks')))
         self.interrupt("""
 track_drop = drops_v34.track_drop
-def stop_after_releasing_workspace(*args, finished=False):
-    track_drop(*args, finished=finished)
+def stop_after_releasing_workspace(*args, finished=False, **kwargs):
+    track_drop(*args, finished=finished, **kwargs)
     if finished:
         os._exit(72)
 drops_v34.track_drop = stop_after_releasing_workspace

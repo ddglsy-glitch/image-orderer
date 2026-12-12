@@ -55,7 +55,24 @@ async function flush(product=null){
   });
   return saveQueue;
 }
-async function recent(){const values=await api('/api/recent');$('recent').innerHTML=values.map(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`).join('')||'<small>尚无任务，先选择目录。</small>';}
+async function recent(){
+  const request = ++recentRequest, list = $('recent');
+  try {
+    const values = await api('/api/recent');
+    if (request !== recentRequest) return;
+    list.innerHTML=values.map(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`).join('')||'<small>尚无任务，先选择目录。</small>';
+  } catch (error) {
+    if (request !== recentRequest) return;
+    let warning = list.querySelector('.recent-refresh-warning');
+    if (!warning) {
+      warning = document.createElement('small');
+      warning.className = 'recent-refresh-warning';
+      list.append(warning);
+    }
+    warning.textContent = '最近任务暂未刷新：' + error.message;
+  }
+}
+let recentRequest = 0;
 async function syncCatalog(state,current=()=>true){const catalog=await api('/api/catalog'+(state.catalog_version?'?version='+encodeURIComponent(state.catalog_version):'')).catch(unavailableCatalog);if(!current())return;S.catalog=catalog;$('products').innerHTML=Object.keys(catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');}
 function setSession(state){
   if(S.job&&S.job.session_id!==state.session_id){S.job=null;renderResult();}
@@ -91,7 +108,7 @@ async function showSessionBatch(state){
   S.job=job;renderResult();
   if(batchRunning(job))await pollJob(jobId,state);
 }
-async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();await recent();notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
+async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();void recent();notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
 let thumbnailRetry=0;
 function thumbnailSource(f){
   return `/api/image/${encodeURIComponent(S.session.session_id)}/${encodeURIComponent(f.id)}?v=${encodeURIComponent(f.sha256||f.id)}`;
@@ -203,13 +220,19 @@ function zipDownloadUrl(job, index){
   return version ? target + '?version=' + encodeURIComponent(version) : target;
 }
 
+function zipDownloadWarning(job, index) {
+  const unverified = job.zip_unverified?.includes(index) ??
+    !(job.packages?.length || job.ordinary_receipt_version || job.pack_receipt_version ||
+      job.pack_preview_id || job.operation === 'export-only');
+  return unverified ? ' · 历史 ZIP 未校验' : '';
+}
 function renderResult(){
  const el=$('result'),job=S.job;if(!job){el.hidden=true;return;}el.hidden=false;
  const running=batchRunning(job),failed=job.status.endsWith('failed');el.className='result'+(failed?' error':'');
  let text=running?'正在处理并校验文件…':job.status==='packaged'?`图包已生成：${job.image_count} 张图片。`:job.status==='images-ready'?`ASIN 图片已生成：${job.image_count} 张，可先打开文件夹检查。`:job.status==='organized'?'原图整理完成。':job.status==='undone'?'旧批次已恢复。':`本批未完成：${job.error||job.status}`;
  if(job.naming_undo_status==='undone')text+=' 本批命名已撤销，成品保留。';
  if(job.warning)text+=' '+job.warning;
- el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${!running&&['organized','packaged','images-ready','package-failed'].includes(job.status)&&job.naming_undo_status!=='undone'?'<button data-job-action="undo">撤销本批命名</button>':''}${job.status==='package-failed'&&!job.images_dir?'<button data-job-action="retry">只重试输出</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
+ el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载${zipDownloadWarning(job,i)}</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${!running&&['organized','packaged','images-ready','package-failed'].includes(job.status)&&job.naming_undo_status!=='undone'?'<button data-job-action="undo">撤销本批命名</button>':''}${job.status==='package-failed'&&!job.images_dir?'<button data-job-action="retry">只重试输出</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
 }
 
 async function preview(action,advanced=false){const session=S.session;if(!session)return;requireOutputProduct(action);if(action!=='organize'&&!S.output_root){if(!await chooseOutput())return;}if(!advanced&&S.files.some(f=>f.position!==null&&S.failed.has(f.id)))throw Error('有入槽图片无法预览，请移到额外区或检查原文件');await flush();if(S.session!==session)throw Error('页面数据已过期，请重新载入任务');const body={session_id:session.session_id,revision:session.revision,action};if(advanced){const ids=[...S.checked];if(!ids.length)throw Error('请先勾选图片');const find=$('find-text').value;if(!find)throw Error('查找内容不能为空');const isRegex=$('replace-mode').value==='regex',source=isRegex?find:find.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),regex=new RegExp(source,'g'+($('ignore-case').checked?'i':''));const replacement=$('replace-text').value;body.operation='rename-only';body.targets=S.files.filter(f=>ids.includes(f.id)).map(f=>{const name=titleOf(f),dot=name.lastIndexOf('.'),stem=name.slice(0,dot),ext=name.slice(dot);return {id:f.id,name:stem.replace(regex,isRegex?replacement:()=>replacement)+ext};});}busy(true,'正在预检文件名、位置和 ASIN…');try{requireOutputProduct(action);const plan=await api('/api/preview',body);if(S.session!==session||session.revision!==body.revision)throw Error('页面数据已过期，请重新载入任务');S.preview=plan;$('preview-title').textContent=advanced?'检查高级改名':action==='package'?'检查整理与 ASIN 图包':action==='images'?'检查整理与 ASIN 图片':'检查本次整理';$('preview-root').textContent=S.preview.root+(S.preview.delivery_root?'\n输出：'+S.preview.delivery_root:'');const selected=S.preview.summary.filter(r=>!r.extra).length,extras=S.preview.summary.filter(r=>r.extra).length;$('preview-summary').textContent=`${selected} 张处理，${extras} 张保留原名归档。${action!=='organize'?`预计 ${S.preview.asin_count} 个 ASIN、${S.preview.output_count} 张上传图片。`:'本次不生成 ZIP。'}`;$('preview-rows').innerHTML=S.preview.summary.map(r=>`<tr><td>${esc(r.old)}</td><td>${esc(r.new)}</td><td>${esc(r.color||'未指定')} ${r.extra?'额外 / 不改名':esc(r.slot||'文字替换')}</td></tr>`).join('');$('execute').textContent=action==='package'?'确认整理并生成 ZIP':action==='images'?'确认整理并生成 ASIN 图片':'确认执行整理';$('preview-dialog').showModal();}finally{busy(false);}}
@@ -230,7 +253,7 @@ async function pollJob(id,session=S.session){
     const state=await api('/api/session/'+session.session_id);
     if(S.session!==session)return;
     if(state.session_id!==session.session_id)throw Error('批次状态与当前草稿不一致');
-    setSession(state);S.job=task;renderResult();await recent();
+    setSession(state);S.job=task;renderResult();void recent();
     if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
   }finally{S.working=false;render();}
 }
@@ -349,12 +372,12 @@ $('result').onclick=guarded(async e=>{
       if(state.session_id!==session.session_id||latest.session_id!==session.session_id||latest.task_id!==job.task_id)
         throw Error('批次状态与当前草稿不一致');
       setSession(state);
-      S.job=latest;renderResult();await recent();
+      S.job=latest;renderResult();void recent();
     }
   }finally{S.working=false;busy(false);render();}
 });
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'&&!document.querySelector('dialog[open]')&&!/INPUT|TEXTAREA/.test(e.target.tagName)){e.preventDefault();$('undo-layout').click();}});window.addEventListener('beforeunload',e=>{if(S.dirty!==S.saved||S.working){e.preventDefault();e.returnValue='';}});
-(async()=>{busy(true,'正在载入本机工具…');try{history.replaceState(null,'',location.pathname);S.output_root=(await api('/api/settings')).output_root;S.latestCatalog=await api('/api/catalog').catch(unavailableCatalog);S.catalog=S.latestCatalog;await recent();let last=null;try{last = window.desktopDraft ? window.desktopDraft.last('glassbox-v31-last') : localStorage.getItem('glassbox-v31-last');}catch{}if(last)await loadSession(last);render();if(BOOT.resumeWarning)notice(BOOT.resumeWarning,true);}finally{busy(false);}})().catch(e=>notice(e.message,true));
+(async()=>{busy(true,'正在载入本机工具…');try{history.replaceState(null,'',location.pathname);S.output_root=(await api('/api/settings')).output_root;S.latestCatalog=await api('/api/catalog').catch(unavailableCatalog);S.catalog=S.latestCatalog;void recent();let last=null;try{last = window.desktopDraft ? window.desktopDraft.last('glassbox-v31-last') : localStorage.getItem('glassbox-v31-last');}catch{}if(last)await loadSession(last);render();if(BOOT.resumeWarning)notice(BOOT.resumeWarning,true);}finally{busy(false);}})().catch(e=>notice(e.message,true));
 
 $('boards').addEventListener('error',e=>{
   if(e.target.tagName!=='IMG')return;
@@ -371,7 +394,7 @@ $('boards').addEventListener('error',e=>{
 let switchPreview=null,packPreview=null,packInspecting=false;
 async function chooseOutput(){const chosen=await api('/api/select',{kind:'output'});if(!chosen.path)return false;S.output_root=(await api('/api/output-root',{path:chosen.path})).output_root;S.preview=null;render();return true;}
 $('choose-output').onclick=guarded(chooseOutput);
-$('open-path').onclick=guarded(async()=>{if(S.working)return;await flush();busy(true,'正在读取图片目录…');try{const state=await api('/api/open-path',{path:$('input-path').value});await syncCatalog(state);setSession(state);S.job=null;renderResult();await recent();}finally{busy(false);}});
+$('open-path').onclick=guarded(async()=>{if(S.working)return;await flush();busy(true,'正在读取图片目录…');try{const state=await api('/api/open-path',{path:$('input-path').value});await syncCatalog(state);setSession(state);S.job=null;renderResult();void recent();}finally{busy(false);}});
 $('input-path').onkeydown=e=>{if(e.key==='Enter')$('open-path').click();};
 $('drag-behavior').onchange=e=>{remember();S.drag_behavior=e.target.value;changed();render();};
 $('generate-images').onclick=guarded(()=>preview('images'));

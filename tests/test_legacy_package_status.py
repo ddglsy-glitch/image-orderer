@@ -98,6 +98,27 @@ class LegacyPackageStatusTests(unittest.TestCase):
             durable_json(manifest, order)
             self.run_command('image_zip.py', 'check', *flags, '--workspace', self.workspace)
 
+    def test_standalone_legacy_delivery_artifacts_are_ignored_inside_a_checkout(self):
+        photo, order, mapping = self.inputs(2)
+        checkout = self.base / 'checkout'
+        checkout.mkdir()
+        shutil.copyfile(Path(__file__).resolve().parents[1] / '.gitignore', checkout / '.gitignore')
+        git_env = dict(os.environ)
+        subprocess.run(['git', 'init', '-q', str(checkout)], check=True, env=git_env)
+        output = checkout / 'delivery'
+        output.mkdir()
+        (output / 'image-zip-notes.md').write_text('ordinary notes', encoding='utf8')
+        result = self.run_command('image_zip.py', 'build', '--workspace', self.workspace, '--root', photo.parent,
+                                  '--order', order, '--mapping', mapping, '--output', output)
+        job = Path(result['output'])
+        self.assertTrue(job.is_relative_to(output))
+        self.assertTrue({'order.json', 'mapping.json', 'plan.json'} <= {entry.name for entry in job.iterdir()})
+        visible = subprocess.check_output(
+            ['git', '-C', str(checkout), '-c', 'core.excludesFile=' + os.devnull, 'ls-files',
+             '--others', '--exclude-standard', '--', 'delivery'],
+            env=git_env, text=True, encoding='utf8')
+        self.assertEqual(visible.splitlines(), ['delivery/image-zip-notes.md'])
+
     def test_legacy_package_records_the_selected_temporary_workbook_sheet(self):
         from image_zip import recover_legacy_package
 
@@ -129,7 +150,7 @@ class LegacyPackageStatusTests(unittest.TestCase):
 
         report = self.base / 'products.tsv'
         report.write_text('seller-sku\tasin1\nME42-Red-S\tSYNTH00001\n', encoding='utf8')
-        self.run_command('workflow_v34.py', 'catalog', '--workspace', self.workspace, '--source', report)
+        self.run_command('workflow.py', 'catalog', '--workspace', self.workspace, '--source', report)
         for version in (1, 2):
             with self.subTest(version=version):
                 photo, manifest, mapping = self.inputs(version)
@@ -435,7 +456,7 @@ class LegacyPackageStatusTests(unittest.TestCase):
         sessions = Sessions(self.workspace)
         state = sessions.open_root(red.parent)
         self.activate_product_report()
-        durable_json(mapping, {'Red': ['SYNTH00001'], 'Blue': ['SYNTH00002']})
+        durable_json(mapping, {'Red': ['SYNTH00001'], 'Blue': ['SYNTH00003']})
         flags = ('--workspace', self.workspace, '--root', red.parent, '--order', manifest, '--mapping', mapping)
         override = self.base / 'override.json'
         durable_json(override, {'Red': {red.name: 'MAIN'}, 'Blue': {blue.name: 'PT03'}})
@@ -450,8 +471,8 @@ class LegacyPackageStatusTests(unittest.TestCase):
                 self.assertIn('--slots', self.run_command('workflow_v34.py', 'package', *flags, expect=2)['error'])
                 with self.assertRaisesRegex(ValueError, '槽位'):
                     sessions.restore_order(state['session_id'], wrong, state['revision'])
-        for options, names in ((('--slots', override), {'SYNTH00001.MAIN.png', 'SYNTH00002.PT03.png'}),
-                               ((), {'SYNTH00001.PT01.png', 'SYNTH00002.MAIN.png'})):
+        for options, names in ((('--slots', override), {'SYNTH00001.MAIN.png', 'SYNTH00003.PT03.png'}),
+                               ((), {'SYNTH00001.PT01.png', 'SYNTH00003.MAIN.png'})):
             if not options:
                 durable_json(manifest, order)
             packed = self.run_command('workflow_v34.py', 'package', *flags, *options)

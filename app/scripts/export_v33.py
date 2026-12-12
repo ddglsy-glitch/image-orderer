@@ -21,7 +21,8 @@ import task_journal
 import scope_v32 as scopes
 from image_zip import color_key, load_json, require, sha256
 from image_validation import require_image
-from output_mapping import confirmed_output_id, hold_output_directory, output_directory_id, preview_output_id
+from output_mapping import (check_temporary_json_asins, confirmed_output_id, hold_output_directory,
+                            output_directory_id, preview_output_id)
 from picture_move import remove_empty_directory_verified, remove_file_verified
 from rename_files import durable_json, valid_name
 from session_v3 import check_file, existing_directory, identity, now, path_key, position, require_output_outside_sources, slot
@@ -86,7 +87,7 @@ class SlotExport:
 
     def prepare(self, session_id, action='package', *, colors=None, slots=None, output_root=None,
                 mapping_override=None, mapping_path=None, expected_mapping_sha256=None, mapping_sheet=None,
-                expected_output_id=None):
+                expected_output_id=None, approved_plan=None):
         require(action in {'images', 'package'}, '按位置生成只支持 ASIN 图片或 ZIP')
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, '任务正在执行')
@@ -113,6 +114,8 @@ class SlotExport:
             self.sessions.check_mapping_colors(state, mapping, participating, '商品报告' if mapping_override is None else '临时映射')
             normalized = scopes.normalize_mapping(mapping, [{'label': c, 'order': [r['id'] for r in rows if r['color'] == c]}
                                                             for c in participating], scope)
+            if mapping_override is not None:
+                check_temporary_json_asins(self.sessions, state, catalog_file, normalized)
             entries, targets = [], set()
             for row in rows:
                 for asin in normalized[color_key(row['color'])]:
@@ -154,6 +157,12 @@ class SlotExport:
             else:
                 fields = ('product_proof', 'exact_product_catalog_version', 'drop_product_conflicts')
                 plan['review_product_evidence'] = {key: copy.deepcopy(state[key]) for key in fields if key in state}
+            if approved_plan is not None:
+                require(plan['signature'] == approved_plan['signature'],
+                        '确认清单与当前所选图片不一致，请重新预览')
+                expected = {(row['id'], row['target']) for row in approved_plan['entries']}
+                actual = {(row['id'], row['target']) for row in plan['entries']}
+                require(actual == expected, '确认单的 ASIN 名称与当前校验结果不同，请重新预览并确认')
             durable_json(self.pipeline.previews / (plan['preview_id'] + '.json'), plan)
             return plan
 
@@ -210,19 +219,14 @@ class SlotExport:
                          or original.get('output_preview_revision') != getattr(self.pipeline, 'output_preview_revision', None))
         if older_preview:
             pinned = self.sessions.workspace / 'catalogs' / str(original['catalog_version']) / 'catalog.json'
-            require(local_input_path(original['catalog_file']) == pinned.resolve(),
+            require(local_input_path(original['catalog_file']) == local_input_path(pinned),
                     '旧版确认单使用临时映射，请用当前版本重新预览并核对 ASIN')
-        plan = self.prepare(data['task_id'], data['action'], colors=data['colors'], slots=data['slots'],
+        return self.prepare(data['task_id'], data['action'], colors=data['colors'], slots=data['slots'],
                             output_root=output_root or original['output_root'],
                             mapping_override=None if older_preview else original['mapping'],
                             mapping_path=original['catalog_file'], expected_mapping_sha256=original['mapping_sha256'],
-                            mapping_sheet=original.get('mapping_sheet'), expected_output_id=confirmed_output_id(original, output_root))
-        require(plan['signature'] == data['selection_signature'], '确认清单与当前所选图片不一致，请重新预览')
-        if older_preview:
-            expected = {(row['id'], row['target']) for row in original['entries']}
-            actual = {(row['id'], row['target']) for row in plan['entries']}
-            require(actual == expected, '旧版确认单的 ASIN 名称与当前校验结果不同，请重新预览并确认')
-        return plan
+                            mapping_sheet=original.get('mapping_sheet'),
+                            expected_output_id=confirmed_output_id(original, output_root), approved_plan=original)
 
     def start(self, preview_id, *, background=True):
         with self.pipeline.guard, self.sessions.lock:
@@ -635,16 +639,6 @@ class SlotExport:
     def _package_names(plan, batches):
         return [f"{plan['product']}_ASIN_{i:02d}.zip" for i in range(1, len(batches) + 1)]
 
-    @staticmethod
-    def _verify_zip(path, batch):
-        require(archive_stage.output_entry(path).is_file() and path.stat().st_size < image_zip.MAX_BYTES, '已有 ZIP 不存在或超出大小限制')
-        with zipfile.ZipFile(path) as archive:
-            require(archive.namelist() == [e['target'] for e in batch], '已有 ZIP 位置与本批不同')
-            for entry in batch:
-                require(archive.getinfo(entry['target']).file_size == entry['size'], '已有 ZIP 图片大小已变化')
-                with archive.open(entry['target']) as stream:
-                    require(hashlib.file_digest(stream, 'sha256').hexdigest() == entry['sha256'], '已有 ZIP 图片已变化')
-
     def _finish(self, plan, task):
         task['stage'] = 'done'
         journal = self.pipeline.task_path(plan['job_id']) / 'task.json'
@@ -766,9 +760,6 @@ class SlotExport:
             batches = self._zip_batches(plan)
             names = self._package_names(plan, batches)
             require(names_on_disk == set(names), '已有 ZIP 清单与本批不同')
-            packages = []
-            for name,batch in zip(names,batches):
-                path = candidate / name
-                self._verify_zip(path, batch)
-                packages.append({'name':name,'images':len(batch),'bytes':path.stat().st_size,'sha256':sha256(path)})
+            packages = [archive_stage.verify_zip(candidate / name, batch, report=True, stored=False)
+                        for name, batch in zip(names, batches)]
             task.update(status='packaged', zip_output=str(final), zip_files=[str(final/n) for n in names], packages=packages)

@@ -1,7 +1,8 @@
 """Synthetic stale-worker and retry discovery tests for the shared batch state."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from http.client import HTTPConnection
-from io import BytesIO
+from io import BytesIO, StringIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,6 +94,85 @@ class BatchDiscoveryTests(unittest.TestCase):
             return value
         finally:
             connection.close()
+
+    def test_natural_sort_ties_keep_the_same_slots_in_cli_and_desktop_previews(self):
+        from source_scan import recursive_files
+        from workflow_v34 import main
+
+        source = self.folder.parent / 'ME62 leading zero'
+        source.mkdir()
+        short, padded = source / 'Red-1.jpg', source / 'Red-01.jpg'
+        Image.new('RGB', (3, 4), 'red').save(short)
+        Image.new('RGB', (3, 4), 'pink').save(padded)
+        self.initial.sessions.set_output(self.output)
+        expected = [('SYNTH00001.MAIN.jpg', padded.name, sha256(padded)),
+                    ('SYNTH00001.PT01.jpg', short.name, sha256(short))]
+
+        def scan(folder, extensions=None, **options):
+            paths = recursive_files(folder, extensions, **options)
+            if folder == source:
+                return iter(sorted(paths, key=lambda path: path.name, reverse=reverse))
+            return paths
+
+        def cli(*args):
+            stdout = StringIO()
+            with patch.object(sys, 'argv', ['workflow_v34.py', '--workspace', str(self.workspace), *args]):
+                with redirect_stdout(stdout):
+                    self.assertEqual(main(), 0, stdout.getvalue())
+            return json.loads(stdout.getvalue())
+
+        def check_preview(plan, entries):
+            actual = [(row['target'], Path(row['source']).name, row['sha256']) for row in plan['entries']]
+            self.assertCountEqual(actual, entries)
+
+        def check_zip(task, entries):
+            self.assertEqual(task['status'], 'packaged', task)
+            with ZipFile(task['zip_files'][0]) as archive:
+                self.assertEqual(archive.namelist(), [name for name, _, _ in entries])
+                for name, _, digest in entries:
+                    self.assertEqual(hashlib.sha256(archive.read(name)).hexdigest(), digest)
+
+        slots = ['MAIN', 'PT01']
+        with self.restarted() as server:
+            for reverse in (True, False):
+                with self.subTest(entry='CLI', reverse=reverse):
+                    with patch('session_v3.recursive_files', side_effect=scan):
+                        opened = cli('open', '--root', str(source))
+                    args = ('--session', opened['session_id'], '--slot', 'MAIN', '--slot', 'PT01')
+                    preview = cli('slot-preview', *args)
+                    check_preview(preview, expected)
+                    check_zip(cli('slot-run', '--preview-id', preview['preview_id']), expected)
+
+                with self.subTest(entry='desktop', reverse=reverse):
+                    order = [str(short), str(padded)] if reverse else [str(padded), str(short)]
+                    picked = self.request(server, '/api/drop/preview', {'paths': order})
+                    selected = self.request(server, '/api/drop/apply', {'preview_id': picked['preview_id']})['session']
+                    params = {'session_id': selected['session_id'], 'revision': selected['revision'], 'slots': slots}
+                    preview = self.request(server, '/api/slot-preview', params)
+                    check_preview(preview, expected)
+                    run = self.request(server, '/api/run', {'preview_id': preview['preview_id']})
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        if run['status'] not in {'queued', 'running'}:
+                            # The task journal can settle before the worker releases the source.
+                            with server.sessions.lock_root(source, required=False) as idle:
+                                if idle:
+                                    break
+                        time.sleep(.02)
+                        run = self.request(server, '/api/task/' + preview['job_id'])
+                    else:
+                        self.fail(f'Desktop export did not finish and release the source directory ({run})')
+                    check_zip(run, expected)
+
+            saved = server.sessions.update(selected['session_id'], {'revision': selected['revision'], 'layout': [
+                {**row, 'position': 3 - row['position']} for row in selected['files']
+            ]})
+            reopened = self.request(server, '/api/session/' + selected['session_id'])
+            self.assertEqual(reopened['revision'], saved['revision'])
+            swapped = [(target, other[1], other[2]) for (target, _, _), other in zip(expected, reversed(expected))]
+            preview = self.request(server, '/api/slot-preview',
+                                   {'session_id': reopened['session_id'], 'revision': reopened['revision'], 'slots': slots})
+            check_preview(preview, swapped)
 
     def test_resume_and_cli_find_interrupted_output_then_retry_exact_batch(self):
         pipeline = self.initial.pipeline

@@ -21,6 +21,10 @@ namespace GlassBox.ImageOrderer
         private readonly SafeFileHandle windowRegistration;
         private readonly WebView2 view = new WebView2();
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
+        // Keep the installer check in setup.ps1 in sync with this host requirement.
+        // https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/sdk/1-0-1823-32
+        private const string MinimumWebViewRuntime = "114.0.1823.32";
+        private const string WebViewRuntimeDownload = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
         private const int CloseReplyTimeout = 10000;
         private const int CloseSaveTimeout = 20000;
         private enum ClosePhase { Acknowledgement, Save, Choice }
@@ -259,7 +263,7 @@ namespace GlassBox.ImageOrderer
                     if (saveUnconfirmed)
                         warning.Add("页面暂时没有响应。关闭窗口可能丢失尚未保存的排图。");
                     if (HasOutstandingZipDownload())
-                        warning.Add("本窗口有 ZIP 正在下载或等待校验。关闭窗口可能中断下载。");
+                        warning.Add("本窗口有 ZIP 正在下载、暂停或等待校验。关闭窗口可能中断下载。");
                     if (warning.Count > 0 && MessageBox.Show(this, String.Join("\n", warning) + "\n\n仍要关闭窗口吗？",
                             "图序窗口", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
                             MessageBoxDefaultButton.Button2) != DialogResult.Yes)
@@ -319,14 +323,19 @@ namespace GlassBox.ImageOrderer
             if (id != null) requestedZipDownloads.Remove(id);
             EventHandler<object> update = null;
             update = (operation, eventArgs) => {
-                if (download.State == CoreWebView2DownloadState.InProgress ||
-                    (download.State == CoreWebView2DownloadState.Interrupted && download.CanResume))
+                if (CanContinueZipDownload(download))
                     return;
                 download.StateChanged -= update;
                 zipDownloads.Remove(download);
             };
             download.StateChanged += update;
             update(download, null);
+        }
+
+        private static bool CanContinueZipDownload(CoreWebView2DownloadOperation download)
+        {
+            return download.State == CoreWebView2DownloadState.InProgress ||
+                (download.State == CoreWebView2DownloadState.Interrupted && download.CanResume);
         }
 
         private Uri LocalZipUri(string address)
@@ -377,7 +386,7 @@ namespace GlassBox.ImageOrderer
             if (requestedZipDownloads.Count > 0 || (closePageUnavailable && zipDownloads.Count > 0))
                 return true;
             foreach (var download in zipDownloads)
-                if (download.State == CoreWebView2DownloadState.InProgress)
+                if (CanContinueZipDownload(download))
                     return true;
             return false;
         }
@@ -388,6 +397,10 @@ namespace GlassBox.ImageOrderer
             {
                 var options = new CoreWebView2EnvironmentOptions("--disable-background-networking");
                 var environment = await CoreWebView2Environment.CreateAsync(null, profile, options);
+                string runtimeVersion = environment.BrowserVersionString;
+                if (CoreWebView2Environment.CompareBrowserVersions(runtimeVersion, MinimumWebViewRuntime) < 0)
+                    throw new NotSupportedException("Microsoft Edge WebView2 Evergreen Runtime 版本过低（当前 " + runtimeVersion +
+                        "）。请更新至 " + MinimumWebViewRuntime + " 或更高版本后重启图序。\n" + WebViewRuntimeDownload);
                 await view.EnsureCoreWebView2Async(environment);
                 var core = view.CoreWebView2;
                 mainCore = core;
@@ -434,7 +447,11 @@ namespace GlassBox.ImageOrderer
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "图序窗口启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                string detail = ex is WebView2RuntimeNotFoundException
+                    ? "未检测到 Microsoft Edge WebView2 Evergreen Runtime。请安装 " + MinimumWebViewRuntime +
+                      " 或更高版本后重启图序。\n" + WebViewRuntimeDownload
+                    : ex.Message;
+                MessageBox.Show(this, detail, "图序窗口启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 closeApproved = true;
                 Close();
             }

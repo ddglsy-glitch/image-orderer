@@ -34,11 +34,12 @@ def pinned_catalog(workspace, order, *, optional=False):
     if version:
         require(isinstance(version, str) and len(version) == 16 and all(c in "0123456789abcdef" for c in version), "无效的目录版本")
         path = Path(workspace) / "catalogs" / version / "catalog.json"
+        local_input_path(path)
         if optional and not path.exists():
             return None, None, None
         require(path.is_file(), "排序单使用的历史商品数据找不到，请提供对应目录或明确的新映射")
     else:
-        if optional and not (Path(workspace) / "catalog-current.json").exists():
+        if optional and not local_input_path(Path(workspace) / "catalog-current.json").exists():
             return None, None, None
         _, path = catalog_data.current_catalog(workspace)
     data, digest = image_zip.read_verified_input(path, catalog_data.read_catalog_version, path.parent.name)
@@ -501,13 +502,25 @@ def start_retained_preview(parser, args, pipeline, versions):
     return pipeline.start(args.preview_id, background=False)
 
 
+def print_execution_result(result, command):
+    status = result.get('status') or ''
+    running = False
+    if status and command in {'run', 'slot-run', 'merge-run', 'suffix-run', 'retry', 'output-package'}:
+        from pipeline_v3 import batch_is_running
+        running = batch_is_running(result)
+    if running:
+        result = {**result, 'message': '本批仍在运行，请稍后查询批次状态。'}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 2 if running or status.endswith('failed') else 0
+
+
 def require_mapping_sheet_option(args, report_command, mapping_commands):
     if args.sheet is not None and args.command != report_command:
         require(args.command in mapping_commands and args.sheet and args.mapping
                 and Path(args.mapping).suffix.lower() == '.xlsx', '--sheet 仅用于报告或指定临时 XLSX 映射的工作表')
 
 
-def main(argv=None):
+def main(argv=None, *, allow_direct_catalog=True):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["catalog", "page", "check", "rename", "undo", "package", "status", "serve", "preview", "run", "retry", "export"])
     parser.add_argument("--workspace", default=str(DEFAULT_WORKSPACE))
@@ -550,17 +563,14 @@ def main(argv=None):
             pipeline = Pipeline(sessions)
             plan = retained_prepare(sessions, pipeline, args, order_versions={3})
             result = pipeline.start(plan["preview_id"], background=False) if args.command == "run" else plan
-            if args.command == "run" and result["status"].endswith("failed"):
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-                return 2
+            if args.command == "run":
+                return print_execution_result(result, args.command)
         elif args.command == "retry":
             from session_v3 import Sessions
             from pipeline_v3 import Pipeline
             require(args.task, "retry 需要 --task 批次 ID")
             result = Pipeline(Sessions(workspace)).retry_package(args.task, background=False)
-            if result["status"].endswith("failed"):
-                print(json.dumps(result, ensure_ascii=False, indent=2))
-                return 2
+            return print_execution_result(result, args.command)
         elif args.command == "export":
             from rename_files import export_draft
             from session_v3 import Sessions
@@ -569,6 +579,9 @@ def main(argv=None):
             export_draft(sessions, args.session, args.output)
             result = {"status": "passed", "order": str(Path(args.output).resolve())}
         elif args.command == "catalog":
+            require(args.incremental or allow_direct_catalog,
+                    "更新完整商品报告请先用 report-preview --source 预览，再用 report-apply --preview-id 确认。"
+                    "仅在明确追加或更新部分 SKU 时使用 catalog --incremental。")
             require(args.source, "catalog 需要 --source 商品报告路径")
             data, directory, changes = catalog_data.update_catalog(
                 args.source, workspace, incremental=args.incremental, sheet=args.sheet,
@@ -667,6 +680,7 @@ def main(argv=None):
                 slots, slots_sha256 = image_zip.read_verified_input(args.slots, load_json) if args.slots else (None, None)
                 digests = {"order": order_sha256, "mapping": mapping_sha256, "slots": slots_sha256}
                 plan = image_zip.make_plan(args.root, order, mapping, args.mode, slots)
+                image_zip.check_legacy_json_asins(workspace, order, plan, args.mapping)
                 job, task = new_task(workspace, args.root, order)
                 journal = job / 'task.json'
                 with worker_claim(journal, 'legacy-package') as claimed:

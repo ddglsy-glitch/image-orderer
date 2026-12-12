@@ -11,6 +11,36 @@ function image(id, color, position) {
   return {id, color, position, supported:true};
 }
 
+for (const version of ['v3', 'v31', 'v32']) {
+  const retained = require(path.join(assets, 'order-model-' + version + '.js'));
+  test(version + ' swaps a colored extra into an occupied slot and returns its occupant to the source color', () => {
+    const scope = {mode: 'colors', colors: ['Red', 'Blue']};
+    const files = [image('extra', 'Red', null), image('at-slot', 'Blue', 2), image('other', 'Green', 1)];
+    assert.deepEqual(retained.drop(files, 'extra', 'Blue', 2, 'swap', scope), [
+      image('extra', 'Blue', 2), image('at-slot', 'Red', null), files[2],
+    ]);
+    assert.deepEqual(files[0], image('extra', 'Red', null));
+    assert.deepEqual(files[1], image('at-slot', 'Blue', 2));
+
+    for (const color of [null, '']) {
+      const unassigned = [image('extra', color, null), files[1]];
+      assert.deepEqual(retained.drop(unassigned, 'extra', 'Blue', 2, 'swap'), [
+        image('extra', 'Blue', 2), image('at-slot', 'Blue', null),
+      ]);
+    }
+  });
+}
+
+test('moving a colored extra across boards requires both colors in scope and preserves insert behavior', () => {
+  const files = [image('extra', 'Red', null), image('at-slot', 'Blue', 2)];
+  for (const color of ['Red', 'Blue']) {
+    assert.throws(() => model.drop(files, 'extra', 'Blue', 2, 'swap', {mode: 'colors', colors: [color]}), /范围/);
+  }
+  assert.deepEqual(model.drop(files, 'extra', 'Blue', 2), [
+    image('extra', 'Blue', 2), image('at-slot', 'Blue', 3),
+  ]);
+});
+
 test('case, width and whitespace are equivalent spellings', () => {
   assert.equal(model.sameColor('Ｇｒｅｙ Purple', 'Greypurple'), true);
   assert.equal(model.sameColor('Grey\u0085Purple', 'Greypurple'), true);

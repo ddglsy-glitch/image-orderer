@@ -19,10 +19,11 @@ import archive_stage
 import catalog_data
 import image_zip
 import scope_v32
+from draft_moves import require_latest_rename
 from image_validation import require_image
 from image_zip import InputError, color_key, load_json, require, sha256, write_json
 from launch_support import registered_process_exited, windows_process_state
-from output_mapping import hold_output_directory, validate_previous_mapping
+from output_mapping import check_temporary_json_asins, hold_output_directory, validate_previous_mapping
 from picture_move import locate_transaction_pictures, move_picture_verified
 from rename_files import durable_json, require_movable_picture, valid_name
 from session_v3 import (Sessions, check_file, draft_root_id, hold_draft_root, identity, new_archive_root, now, path_key, require_color_confirmation,
@@ -243,8 +244,13 @@ def transition(record, record_path, destination, *, fault_after=None):
 
     def preflight(locations):
         moving = {path_key(current) for _, current in locations}
+        approved_suffix = (destination == 'new' and record.get('format') == 'glassbox-suffix-record'
+                           and record['status'] == 'prepared')
         for entry, current in locations:
             desired = Path(entry[destination])
+            if approved_suffix:
+                require(str(local_input_path(current)) == entry['old'],
+                        '源图片或目录的名称大小写已变化，请重新预览：' + str(current))
             if destination == 'old' and record['status'] == 'applied':
                 require(str(current) == entry['new'], f'图片已有后续改名，请先撤销较新批次：{current}')
             check_scope(entry, current, desired)
@@ -252,6 +258,9 @@ def transition(record, record_path, destination, *, fault_after=None):
                     f"目标名称已被其他文件占用：{desired}")
 
     recovering = destination == 'old' and record['status'] in {'moving', 'needs-recovery'}
+    if record['status'] in {'moving', 'needs-recovery', 'undoing'}:
+        from root_journal import register_rename_recovery
+        register_rename_recovery(record_path, record)
     directories = {}
     locations = locate_transaction_pictures(entries, lambda entry: locate(entry, directories), preflight,
                                              restore=move_to_destination if recovering else None)
@@ -267,8 +276,8 @@ def transition(record, record_path, destination, *, fault_after=None):
     if staging:
         # Every future location is durable before the first move. Recovery
         # finds each original by identity at its old, staged or final name.
+        durable_json(record_path, {**record, "status": "moving"})
         record["status"] = "moving"
-        durable_json(record_path, record)
     for count, (entry, current, temporary) in enumerate(staging, 1):
         require(not (temporary.exists() or temporary.is_symlink()), "临时文件名已存在")
         move_picture_verified(current, temporary, entry)
@@ -427,21 +436,7 @@ class Pipeline:
         if task.get('output_root') or task.get('action') != 'package':
             return None
         try:
-            plan = load_json(job / 'plan-v3.json')
-            require(plan['job_id'] == task['task_id'] == job.name and plan['session_id'] == task['session_id']
-                    and plan['root'] == task['root'] and plan['action'] == 'package'
-                    and plan['before']['product'] == task['product'] and str(job) == task['output']
-                    and job.resolve() == job, '内部 ZIP 与本批不一致')
-            order_path = job / 'package-order-v2.json'
-            require(order_path.resolve() == order_path, '内部 ZIP 清单路径越界')
-            order_digest = sha256(order_path)
-            order = load_json(order_path)
-            require(order['product'] == task['product'] and order['catalog_version'] == task['catalog_version'],
-                    '内部 ZIP 的排序清单与本批不一致')
-            root = Path(plan['root'])
-            _, files, groups = image_zip._order_inputs(root, order, verify_files=False)
-            expected = image_zip._assemble_plan(root, files, groups, order, plan['mapping'], 'full', None, 'sequential',
-                                                legacy_color_match=True)
+            plan, order, order_digest, expected = self._legacy_ordinary_zip_plan(job, task)
             storage = job / 'packages'
             require(storage.resolve() == storage, '内部 ZIP 路径越界')
         except (OSError, ValueError, KeyError, TypeError):
@@ -457,7 +452,33 @@ class Pipeline:
         return None
 
     @staticmethod
-    def _verify_legacy_ordinary_zip(folder, plan, order, order_digest, common):
+    def _legacy_ordinary_zip_plan(job, task):
+        plan = load_json(job / 'plan-v3.json')
+        require(plan['job_id'] == task['task_id'] == job.name and plan['session_id'] == task['session_id']
+                and plan['root'] == task['root'] and plan['action'] == 'package'
+                and plan['before']['product'] == task['product'] and str(job) == task['output']
+                and job.resolve() == job, '内部 ZIP 与本批不一致')
+        order_path = job / 'package-order-v2.json'
+        require(order_path.resolve() == order_path, '内部 ZIP 清单路径越界')
+        order_digest = sha256(order_path)
+        order = load_json(order_path)
+        require(order['product'] == task['product'] and order['catalog_version'] == task['catalog_version'],
+                '内部 ZIP 的排序清单与本批不一致')
+        root = Path(plan['root'])
+        _, files, groups = image_zip._order_inputs(root, order, verify_files=False)
+        expected = image_zip._assemble_plan(root, files, groups, order, plan['mapping'], 'full', None, 'sequential',
+                                            legacy_color_match=True)
+        return plan, order, order_digest, expected
+
+    @classmethod
+    def verify_historical_zip(cls, job, task, path, index):
+        packages = cls._verify_legacy_ordinary_zip(path.parent, *cls._legacy_ordinary_zip_plan(job, task),
+                                                    allow_undigested=True)
+        require(0 <= index < len(packages) and packages[index]['name'] == path.name, '内部 ZIP 与本批下载编号不一致')
+        return packages[index]
+
+    @staticmethod
+    def _verify_legacy_ordinary_zip(folder, plan, order, order_digest, common, *, allow_undigested=False):
         members = {path.name for path in archive_stage.direct_children(folder)}
         report = load_json(folder / 'report.json')
         require(report['status'] == 'passed' and report['input_sha256'] == {
@@ -478,10 +499,16 @@ class Pipeline:
             name = next(iter(existing))
             archive = folder / name
             before = archive_stage.file_fingerprint(archive)
-            require(before[2] == item['bytes'] and sha256(archive) == item['sha256'], '内部 ZIP 与回执摘要不一致')
-            archive_stage.verify_zip(archive, batch)
+            if allow_undigested and not {'bytes', 'sha256'}.issubset(item):
+                package = archive_stage.verify_zip(archive, batch, report=True)
+                require(all(key not in item or package[key] == item[key] for key in ('bytes', 'sha256')),
+                        '内部 ZIP 与回执摘要不一致')
+            else:
+                require(before[2] == item['bytes'] and sha256(archive) == item['sha256'], '内部 ZIP 与回执摘要不一致')
+                archive_stage.verify_zip(archive, batch)
+                package = {'name': name, 'images': item['images'], 'bytes': item['bytes'], 'sha256': item['sha256']}
             require(archive_stage.file_fingerprint(archive) == before, '核验期间 ZIP 文件发生变化')
-            packages.append({'name': name, 'images': item['images'], 'bytes': item['bytes'], 'sha256': item['sha256']})
+            packages.append(package)
         require(members == {'mapping.json', 'order.json', 'plan.json', 'report.json', *(item['name'] for item in packages)},
                 '内部 ZIP 目录不完整或包含其他文件')
         return packages
@@ -547,7 +574,7 @@ class Pipeline:
         created_at = task.get('created_at')
         return created_at if isinstance(created_at, str) else ''
 
-    def session_batch_links(self, session_id):
+    def session_batch_links(self, session_id, *, recent_tasks=None):
         """Expose recovery, output and undo actions independently."""
         pending = None
         newest = None
@@ -557,6 +584,8 @@ class Pipeline:
         naming_batches = {}
         unreadable = []
         for task in self.session_batches(session_id, unreadable=unreadable):
+            if recent_tasks is not None and len(recent_tasks) < 20:
+                recent_tasks.append(task)
             if pending is None and batch_blocks_edits(task):
                 pending = task["task_id"]
             started = self.output_started_at(task)
@@ -624,7 +653,11 @@ class Pipeline:
                 job_id, record = self._latest_naming_batch(state)
                 if job_id not in candidates:
                     return None
-                if candidates[job_id].get("version") == "3.0.0":
+                full_restore = candidates[job_id].get("version") == "3.0.0"
+                require_latest_rename(self.workspace, Path(state['root']), job_id,
+                                      record.get('created_at') or candidates[job_id].get('created_at'), record['entries'],
+                                      names_only=not full_restore)
+                if full_restore:
                     paths = {row["id"]: row["source_path"] for row in state["files"]}
                     if (not self._undo_is_in_order(state, job_id, names_only=False)
                             or not record["entries"]
@@ -749,6 +782,8 @@ class Pipeline:
                 groups = [{"label": c, "order": [r["id"] for r in selected if r["color"] == c]}
                           for c in dict.fromkeys(f["color"] for f in selected)]
                 normalized = scope_v32.normalize_mapping(mapping, groups, scope_v32.ALL)
+                if mapping_override is not None:
+                    check_temporary_json_asins(self.sessions, state, mapping_path, normalized)
                 asin_count = len({a for values in normalized.values() for a in values})
                 estimates = []
                 for row in selected:
@@ -1274,6 +1309,9 @@ class Pipeline:
                         "请先撤销较新的整理批次")
             if record["status"] == "applied":
                 self.sessions.require_recovered_sources(record['allowed_roots'], excluding=job_id)
+                require_latest_rename(self.workspace, Path(state['root']), job_id,
+                                      record.get('created_at') or task.get('created_at'), record['entries'],
+                                      names_only=False)
                 require(not state.get('drop_recovery_warning'), state.get('drop_recovery_warning'))
                 self.sessions.verify_recorded_files(state)
                 by_id = {row['id']: row for row in state['files']}

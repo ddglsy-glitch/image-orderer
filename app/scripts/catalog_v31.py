@@ -11,6 +11,7 @@ from pathlib import Path
 import catalog_data as base
 import task_journal
 from image_zip import REPORT_EXT, InputError, confirmed_preview, load_json, require
+from path_identity import local_input_path
 from rename_files import durable_json
 
 
@@ -80,7 +81,6 @@ class Reports:
         self.staging = self.workspace / "report-previews-v31"
 
     def preview(self, source, *, sheet=None, sku_column=None, asin_column=None):
-        from path_identity import local_input_path
         source = local_input_path(str(source).strip().strip('"'))
         require(source.is_file() and source.suffix.lower() in REPORT_EXT, "请选择 TXT、TSV、CSV 或 XLSX 商品报告")
         _require_workbook_sheet(source, sheet)
@@ -118,7 +118,8 @@ class Reports:
                 message = (f"工作表「{info['sheet']}」：{exc}。请调整列或更换工作表后重新预览。"
                            if sheets else f"{exc}。请选择对应的 SKU 和子 ASIN 列后重新预览。")
                 return {**info, "needs_columns": True, "message": message}
-        self.staging.mkdir(parents=True, exist_ok=True)
+        staging = base.catalog_record_path(self.staging)
+        staging.mkdir(parents=True, exist_ok=True)
         preview_id = uuid.uuid4().hex
         require(base.report_digest(source) == source_hash, "报告读取期间发生变化，请重新预览")
         for row in records:
@@ -140,15 +141,16 @@ class Reports:
                   "change_details": {k: v[:50] for k, v in changes.items()},
                   "conflict_details": conflicts,
                   "issue_details": issues[:50]}
-        durable_json(self.staging / (preview_id + ".json"), {"public": public, "data": data, "changes": changes,
+        durable_json(base.catalog_record_path(staging / (preview_id + ".json")), {"public": public, "data": data, "changes": changes,
                      "previous_version": old["version"]})
         return public
 
     def apply(self, preview_id):
         require(isinstance(preview_id, str) and re.fullmatch(r"[0-9a-f]{32}", preview_id), "报告预览标识无效")
-        with self.sessions.lock, task_journal.transaction(self.workspace / 'catalog-current.json'):
+        pointer = base.catalog_record_path(self.workspace / 'catalog-current.json')
+        with self.sessions.lock, task_journal.transaction(pointer):
             require(not self.sessions.busy, "请等待当前文件操作完成后更新报告")
-            saved = load_json(self.staging / (preview_id + ".json"))
+            saved = load_json(local_input_path(self.staging / (preview_id + ".json")))
             confirmed_preview(saved.get('public') if isinstance(saved, dict) else None, preview_id)
             public, data = saved["public"], saved["data"]
             source = _confirmed_report_source(public, data)
@@ -177,17 +179,19 @@ class Reports:
                     # Early native previews presented conflicts separately from SKU changes.
                     expected = {key: expected[key] for key in changes}
                 require(changes == expected, '报告预览的差异与当前报告不一致，请重新预览')
-            directory = self.workspace / "catalogs" / data["version"]
+            directory = base.catalog_record_path(self.workspace / "catalogs" / data["version"])
             directory.mkdir(parents=True, exist_ok=True)
-            snapshot = directory / "catalog.json"
+            snapshot = base.catalog_record_path(directory / "catalog.json")
             if not snapshot.exists():
                 durable_json(snapshot, data)
-            with base.verified_snapshot(snapshot, data):
+            with base.verified_snapshot(snapshot, data) as verified:
                 documents = {"changes.json": saved["changes"], "issues.json": data["issues"],
                              "mapping-conflicts.json": conflicts}
                 for name, document in documents.items():
-                    if not (directory / name).exists():
-                        durable_json(directory / name, document)
-                durable_json(self.workspace / "catalog-current.json", {"version": data["version"], "catalog": str(snapshot), "activated_at": base.now()})
+                    output = base.catalog_record_path(directory / name)
+                    if not output.exists():
+                        durable_json(output, document)
+                base.ensure_catalog_csv(directory, verified['records'])
+                durable_json(pointer, {"version": data["version"], "catalog": str(snapshot), "activated_at": base.now()})
             return {**saved["public"], "usable_mappings": usable_mappings,
                     "conflicts": len(conflicts), "conflict_details": conflicts}

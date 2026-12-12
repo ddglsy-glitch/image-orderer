@@ -15,7 +15,10 @@ SCRIPTS = Path(os.environ.get('IMAGE_ORDERER_TEST_SCRIPTS', DEFAULT_SCRIPTS)).re
 sys.path.insert(0, str(SCRIPTS))
 
 import picture_move
+from catalog_v31 import Reports
 from image_zip import InputError, load_json, sha256
+from pipeline_v3 import Pipeline as OriginalPipeline
+from pipeline_v31 import Pipeline as RetainedPipeline
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
 from rename_files import apply_plan, undo
@@ -41,6 +44,128 @@ class OriginalMoveIdentityTests(unittest.TestCase):
         Image.new('RGB', (3, 4), 'red').save(red)
         Image.new('RGB', (3, 4), 'blue').save(blue)
         return root, (red, blue)
+
+    def legacy_manifest(self, root, photos):
+        return {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                'operation': 'rename-only', 'folder_name': root.name,
+                'files': [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                          for path in photos],
+                'renames': [{'source': path.name, 'target': 'renamed-' + path.name} for path in photos]}
+
+    @staticmethod
+    def fat_volume():
+        def get_volume_info(*args):
+            args[-2].value = 'FAT32'
+            return True
+
+        return patch('picture_move._get_volume_info', side_effect=get_volume_info, create=True)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows volume metadata')
+    def test_file_system_guard_applies_only_when_moving_originals(self):
+        root, photos = self.photos('ME42 photos')
+        other, _ = self.photos('ME42 alternate')
+        output = self.home / 'output'
+        output.mkdir()
+        self.sessions.set_output(output)
+        report = self.home / 'synthetic.tsv'
+        report.write_text('seller-sku\tasin1\nME42-Red-M\tSYNTH00001\nME42-Blue-M\tSYNTH00002\n', encoding='utf-8')
+        reports = Reports(self.sessions)
+        reports.apply(reports.preview(report)['preview_id'])
+        originals = {photo: identity(photo) for photo in photos}
+        preparation = Preparation(self.sessions, self.pipeline)
+
+        with self.fat_volume() as filesystem:
+            draft = self.sessions.open_root(root)
+            sid = draft['session_id']
+            plan = self.pipeline.exports.prepare(sid, 'package', slots=['MAIN'])
+            packaged = self.pipeline.start(plan['preview_id'], background=False)
+            self.assertEqual(packaged['status'], 'packaged', packaged)
+            merge = preparation.prepare('merge', sources=[root, other], output_root=output)
+            merged = preparation.start(merge['preview_id'], background=False)
+            self.assertEqual(merged['status'], 'merge-ready', merged)
+            self.assertEqual(len(list(Path(merged['destination']).iterdir())), 4)
+            filesystem.assert_not_called()
+
+            for engine_type in (OriginalPipeline, RetainedPipeline, Pipeline):
+                with self.subTest(engine=engine_type.__module__), self.assertRaisesRegex(InputError, 'FAT32'):
+                    engine_type(self.sessions).prepare(sid, 'organize')
+            with self.assertRaisesRegex(InputError, 'FAT32'):
+                preparation.prepare('suffix', root=root, suffix='-test')
+            with self.assertRaisesRegex(InputError, 'FAT32'):
+                apply_plan(root, self.legacy_manifest(root, photos), self.home / 'legacy-job')
+            self.assertTrue(filesystem.called)
+        self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, originals)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows volume metadata')
+    def test_file_system_guard_is_rechecked_on_frozen_execution_and_undo(self):
+        root, photos = self.photos('frozen-volume')
+        draft = self.sessions.open_root(root)
+        sid = draft['session_id']
+        originals = {photo: identity(photo) for photo in photos}
+        preparation = Preparation(self.sessions, self.pipeline)
+        ordinary = self.pipeline.prepare(sid, 'organize')
+        suffix_root, suffix_photos = self.photos('frozen-suffix-volume')
+        suffix_originals = {photo: identity(photo) for photo in suffix_photos}
+        suffix = preparation.prepare('suffix', root=suffix_root, suffix='-test')
+
+        with self.fat_volume():
+            for engine, plan, status in ((self.pipeline, ordinary, 'organize-failed'),
+                                         (preparation, suffix, 'prepare-failed')):
+                with self.subTest(status=status):
+                    task = engine.start(plan['preview_id'], background=False)
+                    self.assertEqual(task['status'], status, task)
+                    self.assertIn('FAT32', task['error'])
+        self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, originals)
+        self.assertEqual({photo: identity(photo) for photo in suffix_root.iterdir()}, suffix_originals)
+
+        for mode in ('ordinary', 'suffix', 'legacy'):
+            with self.subTest(mode=mode):
+                if mode == 'ordinary':
+                    plan = self.pipeline.prepare(sid, 'organize')
+                    result = self.pipeline.start(plan['preview_id'], background=False)
+                    self.assertEqual(result['status'], 'organized', result)
+                    restore = self.pipeline.undo
+                    undo_arg = result['task_id']
+                elif mode == 'suffix':
+                    plan = preparation.prepare('suffix', root=root, suffix='-test')
+                    result = preparation.start(plan['preview_id'], background=False)
+                    self.assertEqual(result['status'], 'renamed', result)
+                    restore = preparation.undo
+                    undo_arg = result['task_id']
+                else:
+                    restore = undo
+                    undo_arg, _ = apply_plan(root, self.legacy_manifest(root, photos), self.home / 'legacy-job')
+                current = {photo: identity(photo) for photo in root.iterdir()}
+                self.assertNotEqual(current.keys(), originals.keys())
+                with self.fat_volume(), self.assertRaisesRegex(InputError, 'FAT32'):
+                    restore(undo_arg)
+                self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, current)
+                restore(undo_arg)
+                self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, originals)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows volume metadata')
+    def test_incomplete_move_waits_to_restore_originals_on_a_supported_volume(self):
+        root, photos = self.photos('recover-volume')
+        originals = {photo: identity(photo) for photo in photos}
+        sid = self.sessions.open_root(root)['session_id']
+        plan = self.pipeline.prepare(sid, 'organize')
+
+        def stop_after_stage(source, destination, entry):
+            picture_move.move_picture_verified(source, destination, entry)
+            raise SystemExit(73)
+
+        with patch('pipeline_v3.move_picture_verified', side_effect=stop_after_stage):
+            with self.assertRaises(SystemExit):
+                self.pipeline.start(plan['preview_id'], background=False)
+        staged = {photo: identity(photo) for photo in root.iterdir()}
+        self.assertNotEqual(staged.keys(), originals.keys())
+        self.assertEqual(set(map(tuple, staged.values())), set(map(tuple, originals.values())))
+
+        with self.fat_volume(), self.assertRaisesRegex(InputError, 'FAT32'):
+            self.pipeline.undo(plan['job_id'])
+        self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, staged)
+        self.pipeline.undo(plan['job_id'])
+        self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, originals)
 
     def external_edit(self, statement, *paths):
         command = ['from pathlib import Path', 'from shutil import copyfile', 'import sys',
@@ -95,6 +220,87 @@ class OriginalMoveIdentityTests(unittest.TestCase):
         self.assertEqual(undo(second)['status'], 'undone')
         self.assertEqual(undo(first)['status'], 'undone')
         self.assertEqual(set(root.iterdir()), set(photos))
+
+    def test_ordinary_undo_tracks_newer_renames_from_a_different_draft(self):
+        for engine in (OriginalPipeline, RetainedPipeline, Pipeline):
+            with self.subTest(engine=engine.__module__):
+                root, photos = self.photos(engine.__module__)
+                initial = {photo: identity(photo) for photo in photos}
+                first_draft = self.sessions.open_root(root)
+                first_engine = engine(self.sessions)
+                first = first_engine.start(
+                    first_engine.prepare(first_draft['session_id'], 'organize')['preview_id'],
+                    background=False)
+                self.assertEqual(first['status'], 'organized')
+                prep = Preparation(self.sessions, self.pipeline)
+                suffix = prep.start(prep.prepare('suffix', root=root, suffix='-')['preview_id'],
+                                    background=False)
+                self.assertEqual(suffix['status'], 'renamed')
+                second_draft = self.sessions.open_root(root)
+                second = self.pipeline.start(
+                    self.pipeline.prepare(second_draft['session_id'], 'organize')['preview_id'],
+                    background=False)
+                self.assertEqual(second['status'], 'organized')
+                restored_spelling = {photo: identity(photo) for photo in root.iterdir()}
+                self.assertEqual(set(restored_spelling), {root / 'Red-1.png', root / 'Blue-1.png'})
+
+                self.assertIsNone(self.pipeline.session_batch_links(first_draft['session_id'])['undo_job'])
+                with self.assertRaisesRegex(InputError, '请先撤销较新'):
+                    self.pipeline.undo(first['task_id'])
+                self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, restored_spelling)
+                self.assertEqual(self.pipeline.task(first['task_id'])['status'], 'organized')
+                self.assertEqual(self.pipeline.session_batch_links(second_draft['session_id'])['undo_job'],
+                                 second['task_id'])
+
+                self.pipeline.undo(second['task_id'])
+                prep.undo(suffix['task_id'])
+                self.assertEqual(self.pipeline.session_batch_links(first_draft['session_id'])['undo_job'],
+                                 first['task_id'])
+                self.pipeline.undo(first['task_id'])
+                self.assertEqual({photo: identity(photo) for photo in root.iterdir()}, initial)
+
+    def test_legacy_archive_undo_waits_for_newer_batches_that_restore_its_name(self):
+        root, (original, _) = self.photos('legacy-archive-history')
+        original = original.rename(root / 'Red-1.png')
+        expected_id = identity(original)
+        draft = self.sessions.open_root(root)
+        sid = draft['session_id']
+        self.sessions.update(sid, {'revision': draft['revision'], 'layout': [
+            {**row, 'position': None} if row['source_path'] == str(original) else row for row in draft['files']
+        ]})
+
+        legacy_engine = OriginalPipeline(self.sessions)
+        legacy_plan = legacy_engine.prepare(sid, 'organize')
+        legacy = legacy_engine.start(legacy_plan['preview_id'], background=False)
+        self.assertEqual(legacy['status'], 'organized', legacy)
+        archived = Path(next(row['new'] for row in legacy_plan['entries'] if row['old'] == str(original)))
+        self.assertEqual(archived.name, original.name)
+        self.assertEqual(identity(archived), expected_id)
+
+        prep = Preparation(self.sessions, self.pipeline)
+        suffix_plan = prep.prepare('suffix', root=archived.parent, suffix='-')
+        suffix = prep.start(suffix_plan['preview_id'], background=False)
+        self.assertEqual(suffix['status'], 'renamed', suffix)
+        newer_draft = self.sessions.open_root(archived.parent)
+        newer_plan = self.pipeline.prepare(newer_draft['session_id'], 'organize')
+        newer = self.pipeline.start(newer_plan['preview_id'], background=False)
+        self.assertEqual(newer['status'], 'organized', newer)
+        self.assertEqual(identity(archived), expected_id)
+
+        job_id = legacy['task_id']
+        with self.assertRaisesRegex(InputError, '请先撤销较新'):
+            self.pipeline.undo(job_id)
+        self.assertIsNone(self.pipeline.session_batch_links(sid)['undo_job'])
+        self.assertFalse(original.exists())
+        self.assertEqual(identity(archived), expected_id)
+        self.assertEqual(self.pipeline.task(job_id)['status'], 'organized')
+
+        self.pipeline.undo(newer['task_id'])
+        prep.undo(suffix['task_id'])
+        self.assertEqual(self.pipeline.session_batch_links(sid)['undo_job'], job_id)
+        self.pipeline.undo(job_id)
+        self.assertEqual(identity(original), expected_id)
+        self.assertFalse(archived.exists())
 
     def displace(self, source, held):
         expected = identity(source)

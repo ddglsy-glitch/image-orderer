@@ -40,7 +40,7 @@ function caseFold(text){
 }
 const key=s=>caseFold(s.normalize("NFKC")).replace(/[^\p{L}\p{N}]/gu,"");
 const spelling=s=>caseFold(s.normalize("NFKC")).replace(/[\p{White_Space}\u001c-\u001f]/gu,"");
-const natural=(a,b)=>a.localeCompare(b,"zh-CN",{numeric:true,sensitivity:"base"});
+const natural=(a,b)=>a.localeCompare(b,"zh-CN",{numeric:true,sensitivity:"base"})||(a<b?-1:a>b?1:0);
 const slot=n=>n===1?"MAIN":`PT${String(n-1).padStart(2,"0")}`;
 const position=s=>s==="MAIN"?1:Number(s.slice(2))+1;
 const catalog=$("catalog-data")?JSON.parse($("catalog-data").textContent):{version:null,source:{},products:{},sku_lookup:{},all_colors:[]};
@@ -58,8 +58,36 @@ function palette(){return [...new Set([...Object.keys(state.colors),...state.ext
 function hue(color){let h=0;for(const c of color)h=(h*31+c.codePointAt(0))>>>0;return `hsl(${h%360} 47% 39%)`}
 function marked(color){return [...state.marks].filter(([p,m])=>m.color===color).sort((a,b)=>a[1].position-b[1].position)}
 function next(color){return Math.max(0,...marked(color).map(([p,m])=>m.position))+1}
-function remember(includeChecked=false){state.history.push({marks:structuredClone([...state.marks]),checked:includeChecked?[...state.checked]:null,files:includeChecked?state.files:null,fileIds:state.fileIds,extra:[...state.extra],product:state.product,colors:structuredClone(state.colors),catalogVersion:state.catalogVersion,pin:structuredClone(state.pin),active:state.active,display:state.display});if(state.history.length>50)state.history.shift();state.dirty=true;state.preview=null}
-function undo(){if(state.busy)return;const old=state.history.pop();if(!old)return;state.marks=new Map(old.marks);if(old.checked){state.checked=new Set(old.checked);state.files=old.files;state.fileIds=old.fileIds;}for(const field of ["extra","product","colors","catalogVersion","pin","active","display"])state[field]=old[field];$("sku-input").value=state.product;$("display-mode").value=state.display;state.dirty=true;state.preview=null;render();notice("已撤销上一次标记操作。")}
+function remember(restoreImport=false) {
+  const previous = {marks: structuredClone([...state.marks])};
+  if (restoreImport) {
+    previous.imported = {
+      checked: [...state.checked], files: state.files, fileIds: state.fileIds, display: state.display,
+      extra: [...state.extra], product: state.product, colors: structuredClone(state.colors),
+      catalogVersion: state.catalogVersion, pin: structuredClone(state.pin), active: state.active
+    };
+  }
+  state.history.push(previous);
+  if (state.history.length > 50) state.history.shift();
+  state.dirty = true;
+  state.preview = null;
+}
+function undo() {
+  if (state.busy) return;
+  const previous = state.history.pop();
+  if (!previous) return;
+  state.marks = new Map(previous.marks);
+  if (previous.imported) {
+    const {checked, ...draft} = previous.imported;
+    Object.assign(state, draft, {checked: new Set(checked)});
+    $("display-mode").value = state.display;
+    $("sku-input").value = state.product;
+  }
+  state.dirty = true;
+  state.preview = null;
+  render();
+  notice("已撤销上一次标记操作。");
+}
 function resolve(raw) {
   if (Object.hasOwn(catalog.products, raw)) return raw;
   if (blockedSkuExact.has(raw)) return null;
@@ -84,6 +112,7 @@ function applyProduct(showError=true){
     notice("已有标记，商品未切换。请先保存当前草稿并清空标记，再输入新款号。",true);
     return;
   }
+  state.history = state.history.filter(previous => previous.imported);
   state.product=product;state.colors=catalog.products[product].colors;
   state.catalogVersion=catalog.version;
   state.pin={version:state.catalogVersion,source:catalog.source,product,colors:structuredClone(state.colors)};
@@ -96,10 +125,64 @@ function requireCurrentProduct(){
   if(raw!==state.product&&!(state.product&&resolve(raw)===state.product))
     throw Error("输入的款号尚未绑定。请先点「查找颜色」核对当前商品。");
 }
-function addColor(label){label=label.trim();if(!key(label)){notice("请输入颜色名称。",true);return}const existing=palette().find(c=>spelling(c)===spelling(label));if(existing)state.active=existing;else{state.extra.push(label);state.active=label;state.dirty=true}render();$("color-dialog").close()}
+function setDraftPreference(name, value) {
+  if (state.busy || state[name] === value) return;
+  state[name] = value;
+  if (state.files.size) state.dirty = true;
+  render();
+}
+function addColor(label) {
+  label = label.trim();
+  if (!key(label)) {
+    notice("请输入颜色名称。", true);
+    return;
+  }
+  const existing = palette().find(c => spelling(c) === spelling(label));
+  if (existing) {
+    setDraftPreference("active", existing);
+  } else {
+    state.extra.push(label);
+    state.active = label;
+    if (state.files.size) state.dirty = true;
+    render();
+  }
+  $("color-dialog").close();
+}
 function library(){const search=$("color-search").value.trim().toLowerCase(),names=[...new Set([...basics.map(c=>c[0]),...catalog.all_colors])];const hits=names.filter(name=>name.toLowerCase().includes(search)||(basics.find(c=>c[0]===name)?.[1]||"").includes(search));$("color-library").innerHTML=hits.slice(0,120).map(name=>`<button data-color="${esc(name)}">${esc(name)}${basics.find(c=>c[0]===name)?.[1]?` <small>${esc(basics.find(c=>c[0]===name)[1])}</small>`:""}</button>`).join("")||"没有匹配项，可直接使用输入的新名称。"}
 function url(f){return f.url||(f.url=URL.createObjectURL(f.file))}
-async function decode(f){if(!f.supported){f.valid=false;f.problem="暂不支持预览\n未标记时保持原样";return}const image=new Image();try{await new Promise((yes,no)=>{image.onload=yes;image.onerror=no;image.src=url(f)});f.valid=true}catch{f.valid=false;f.problem="图片读取失败\n请检查原文件"}finally{image.src=""}}
+async function matchesImageFormat(file, extension) {
+  const prefix = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+  if (extension === "jpg" || extension === "jpeg")
+    return prefix[0] === 0xff && prefix[1] === 0xd8 && prefix[2] === 0xff;
+  if (extension === "png")
+    return [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a].every((byte, i) => byte === prefix[i]);
+  return extension === "bmp" && prefix[0] === 0x42 && prefix[1] === 0x4d;
+}
+async function decode(f) {
+  f.valid = false;
+  if (!f.supported) {
+    f.problem = "暂不支持预览\n未标记时保持原样";
+    return;
+  }
+  const image = new Image();
+  try {
+    const extension = f.legacy ? legacyExtension(f.file) : photoExtension(f.file);
+    if (!await matchesImageFormat(f.file, extension)) {
+      f.problem = "图片格式与扩展名不一致\n请检查原文件";
+      return;
+    }
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = reject;
+      image.src = url(f);
+    });
+    f.valid = true;
+  } catch {
+    f.problem = "图片读取失败\n请检查原文件";
+  } finally {
+    image.src = "";
+  }
+}
 async function hash(f){if(!f.sha256){if(!crypto.subtle)throw Error("请用新版 Edge 或 Chrome 打开本地网页。");const digest=await crypto.subtle.digest("SHA-256",await f.file.arrayBuffer());f.sha256=[...new Uint8Array(digest)].map(n=>n.toString(16).padStart(2,"0")).join("")}return f.sha256}
 async function sameFolderSelection(folder, selected){
   // The directory picker provides relative paths, without the parent path.
@@ -414,7 +497,8 @@ async function importFile(file){
 }
 $("products").innerHTML=Object.keys(catalog.products).sort(natural).map(p=>`<option value="${esc(p)}"></option>`).join("");$("fixed-slot").innerHTML=Array.from({length:100},(_,i)=>`<option value="${slot(i+1)}">${slot(i+1)}</option>`).join("");
 $("sku-input").addEventListener("input",()=>{clearTimeout(skuTimer);skuTimer=setTimeout(()=>applyProduct(false),350)});$("sku-input").addEventListener("keydown",e=>{if(e.key==="Enter")applyProduct()});$("sku-button").onclick=()=>applyProduct();
-$("folder-input").onchange=e=>{const files=[...e.target.files];e.target.value="";return loadFolder(files);};$("colors").onclick=e=>{const b=e.target.closest("[data-color]");if(b){state.active=b.dataset.color;render()}};
+$("folder-input").onchange=e=>{const files=[...e.target.files];e.target.value="";return loadFolder(files);};
+$("colors").onclick=e=>{const b=e.target.closest("[data-color]");if(b)setDraftPreference("active",b.dataset.color);};
 $("add-color").onclick=()=>{$("color-search").value="";library();$("color-dialog").showModal();$("color-search").focus()};$("color-search").oninput=library;$("manual-color").onclick=()=>addColor($("color-search").value);$("color-search").onkeydown=e=>{if(e.key==="Enter")addColor($("color-search").value)};$("color-library").onclick=e=>{const b=e.target.closest("[data-color]");if(b)addColor(b.dataset.color)};
 function setChecked(paths,on){
   let changed=false;
@@ -425,7 +509,9 @@ function setChecked(paths,on){
   if(changed){state.dirty=true;state.preview=null;render();}
 }
 $("grid").addEventListener("change",e=>{const p=e.target.dataset.check;if(p)setChecked([p],e.target.checked)});$("grid").onclick=e=>{const b=e.target.closest("[data-action]");if(!b||state.busy)return;const p=b.dataset.path;if(b.dataset.action==="mark")toggle(p);else if(b.dataset.action==="zoom")zoom(p);else{remember();removeMark(p);render()}};
-$("check-all").onchange=e=>setChecked(state.files.keys(),e.target.checked);$("clear-checks").onclick=()=>setChecked(state.checked,false);$("apply-fixed").onclick=applyFixed;$("display-mode").onchange=e=>{state.display=e.target.value;render()};$("undo-button").onclick=undo;
+$("check-all").onchange=e=>setChecked(state.files.keys(),e.target.checked);$("clear-checks").onclick=()=>setChecked(state.checked,false);$("apply-fixed").onclick=applyFixed;
+$("display-mode").onchange=e=>setDraftPreference("display",e.target.value);
+$("undo-button").onclick=undo;
 $("clear-color").onclick=()=>{if(!state.active)return;remember();for(const [p,m] of state.marks)if(m.color===state.active)state.marks.delete(p);render()};$("clear-all").onclick=()=>{if(!confirm("清空全部标记？原图片不会改变。"))return;remember();state.marks.clear();render()};
 $("preview-button").onclick=()=>preview();$("replace-preview").onclick=()=>preview(true);$("draft-button").onclick=()=>exportFile("draft");$("confirmed-export").onclick=()=>exportFile("confirmed");$("import-button").onclick=()=>state.files.size||state.legacyFiles.size?$("import-input").click():notice("先选择原图片文件夹。",true);$("import-input").onchange=e=>{const file=e.target.files[0];e.target.value="";return importFile(file);};$("help-button").onclick=()=>$("help-dialog").showModal();
 document.querySelectorAll("[data-close]").forEach(b=>b.onclick=()=>b.closest("dialog").close());document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="z"&&!document.querySelector("dialog[open]")&&!/INPUT|TEXTAREA/.test(e.target.tagName)){e.preventDefault();undo()}});window.addEventListener("beforeunload",e=>{if(state.dirty){e.preventDefault();e.returnValue=""}});render();

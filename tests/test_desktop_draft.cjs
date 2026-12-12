@@ -75,8 +75,8 @@ test('retained 3.1, 3.2 and slot results link to the ZIP version displayed by ea
     const displayed = {session_id:'draft', task_id:'old-job', status:'packaged',
       operation, image_count:1, colors:['Red'], slots:['MAIN'],
       zip_files:['C:/synthetic/old-name.zip']};
-    const render = version => {
-      h.S.job = {...displayed, zip_output:version};
+    const render = (version, unverified = []) => {
+      h.S.job = {...displayed, zip_output:version, zip_unverified:unverified};
       h.context.renderResult();
       const markup = h.$('result').innerHTML;
       assert.match(markup, /old-name\.zip · 下载/);
@@ -87,6 +87,9 @@ test('retained 3.1, 3.2 and slot results link to the ZIP version displayed by ea
     assert.equal(render('C:/synthetic/ZIP-abcdef012345'), '/api/download/old-job/0?version=ZIP-abcdef012345');
     assert.equal(render('C:\\synthetic\\ZIP-恢复 &保留#1'), '/api/download/old-job/0?version=' + encodeURIComponent('ZIP-恢复 &保留#1'));
     assert.equal(render(undefined), '/api/download/old-job/0');
+    assert.doesNotMatch(h.$('result').innerHTML, /历史 ZIP 未校验/);
+    render(undefined, [0]);
+    assert.match(h.$('result').innerHTML, /old-name\.zip · 下载 · 历史 ZIP 未校验<\/a>/);
   }
 });
 
@@ -199,6 +202,51 @@ const draft = (id = 'draft', revision = 1) => ({
     source_path: 'C:/synthetic/Red.png', sha256: 'synthetic'}],
 });
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test('current desktop saves and restores the result of swapping a colored extra across boards', async () => {
+  const original = {
+    ...draft(),
+    drag_behavior: 'swap',
+    files: [
+      {id: 'extra', color: 'Red', position: null, supported: true},
+      {id: 'at-slot', color: 'Blue', position: 2, supported: true},
+    ],
+    scope: {mode: 'colors', colors: ['Red', 'Blue']},
+  };
+  let restored;
+  const h = fixture(async (route, data) => {
+    assert.equal(route, '/api/save');
+    assert.equal(data.revision, 1);
+    assert.equal(data.drag_behavior, 'swap');
+    assert.deepEqual(Array.from(data.layout, row => ({...row})), [
+      {id: 'extra', color: 'Blue', position: 2},
+      {id: 'at-slot', color: 'Red', position: null},
+    ]);
+    restored = {...original, revision: 2, files: original.files.map((row, index) => ({...row, ...data.layout[index]}))};
+    return restored;
+  });
+  h.context.M = require('../app/assets/order-model-v32.js');
+  vm.runInContext(section('function remember()', 'let retryStatusEpoch') +
+    section("$('boards').addEventListener('dragstart'", "document.addEventListener('dragend'"), h.context);
+  h.context.setSession(original);
+  let accepted = false;
+  h.$('boards').handlers.get('drop')({
+    target: {closest: () => ({dataset: {color: 'Blue', position: '2'}})},
+    dataTransfer: {getData: () => 'extra'},
+    preventDefault() { accepted = true; },
+  });
+  assert.equal(accepted, true);
+  h.timers.find(timer => timer.delay === 0).run();
+  assert.equal(h.S.dirty, 1);
+  await h.flush();
+  assert.equal(h.$('save-state').textContent, '草稿已保存到本机');
+
+  h.context.setSession(restored);
+  assert.equal(h.S.drag_behavior, 'swap');
+  assert.equal(h.S.history.length, 0);
+  assert.equal(h.S.files.find(row => row.id === 'at-slot').color, 'Red');
+  assert.equal(h.S.files.find(row => row.id === 'at-slot').position, null);
+});
 
 test('selected empty colors stay available for editing without appearing in export colors', () => {
   const h = fixture(async () => assert.fail('rendering the scope should not make a request'));
@@ -393,6 +441,36 @@ test('ending a saved draft releases navigation even while the recent list is una
   assert.equal(list.innerHTML, 'existing drafts');
   assert.match(warning.textContent, /最近任务暂未刷新.*temporary list failure/);
   assert.match(h.notes.at(-1), /本次已保存/);
+});
+
+test('a completed batch unlocks the draft and keeps its own failure while the recent list is unavailable', async () => {
+  let rejectRecent, warning;
+  const latest = draft();
+  const h = fixture(async route => {
+    if (route === '/api/session/draft') return latest;
+    if (route === '/api/recent?details=1') return new Promise((_, reject) => { rejectRecent = reject; });
+    assert.fail('Unexpected request ' + route);
+  });
+  h.$('recent').innerHTML = 'previous drafts';
+  h.$('recent').append = node => { warning = node; };
+  h.context.setSession(draft());
+  vm.runInContext(section('function renderResult()', 'async function preview(') +
+    section('async function finishBatchView(', 'async function flush(') +
+    section('async function pollJob(', 'async function execute('), h.context);
+  h.context.job = {task_id:'failed',session_id:'draft',status:'package-failed',error:'synthetic archive error'};
+  const completion = vm.runInContext('submitBatch(() => Promise.resolve(job))', h.context);
+  const result = completion.then(() => null, error => error.message);
+  await tick();
+  assert.equal(typeof rejectRecent, 'function');
+  const lockedWhileRefreshing = h.S.working;
+  rejectRecent(Error('temporary history error'));
+  const submissionError = await result;
+  await tick();
+  assert.equal(lockedWhileRefreshing, false);
+  assert.equal(submissionError, null);
+  assert.match(h.$('result').innerHTML, /synthetic archive error/);
+  assert.equal(h.$('recent').innerHTML, 'previous drafts');
+  assert.match(warning.textContent, /最近任务暂未刷新.*temporary history error/);
 });
 
 function nativeClose(h) {
@@ -1204,9 +1282,52 @@ test('late startup catalog leaves a newly opened draft and its report selected',
   assert.equal(h.S.catalog,catalog);
 });
 
+test('startup restores the last draft while the recent list is waiting', async () => {
+  const historical = {...draft(),catalog_version:'known'};
+  let deliverRecent;
+  const h = fixture(async route => {
+    if (route === '/api/settings') return {};
+    if (route === '/api/catalog') return {version:'known',products:{}};
+    if (route === '/api/recent?details=1') return new Promise(resolve => { deliverRecent = resolve; });
+    if (route === '/api/session/draft') return historical;
+    assert.fail('Unexpected '+route);
+  });
+  const started = initializeWithLastDraft(h,'draft');
+  await tick();
+  const selected = h.S.session, waiting = !h.$('busy').hidden;
+  deliverRecent([historical]);
+  await started;
+  assert.equal(selected,historical);
+  assert.equal(waiting,false);
+  assert.match(h.$('recent').innerHTML,/data-session="draft"/);
+});
+
+for (const [label, endpoint] of [['directory picker', '/api/open-folder'], ['typed path', '/api/open-path']]) {
+  test(`retained 3.2 and 3.3 ${label} releases the opened draft before the recent list replies`, async () => {
+    let reply;
+    const opened = draft('opened');
+    const h = fixture(async route => {
+      if (route === endpoint) return opened;
+      if (route === '/api/recent?details=1') return new Promise(resolve => { reply = resolve; });
+      assert.fail(route);
+    });
+    vm.runInContext(section('async function openFolder()', 'function cardMeta(') +
+      section("$('open-path').onclick", 'function reportMappingChanges('), h.context);
+    h.$('input-path').value = opened.root;
+    const operation = endpoint === '/api/open-folder' ? h.context.openFolder() : h.$('open-path').onclick();
+    await tick();
+    const released = h.$('busy').hidden;
+    assert.equal(h.S.session, opened);
+    reply([]);
+    await operation;
+    assert.equal(released, true);
+  });
+}
+
 test('a failure to list recent tasks leaves the previous list and independently opens the last draft', async () => {
   const historical={...draft(),catalog_version:'known'};
   const reported={version:'known',products:{}};
+  let warning;
   const h=fixture(async route=>{
     if(route==='/api/settings')return {};
     if(route==='/api/catalog')return reported;
@@ -1215,10 +1336,11 @@ test('a failure to list recent tasks leaves the previous list and independently 
     assert.fail('Unexpected '+route);
   });
   h.$('recent').innerHTML='previous list';
+  h.$('recent').append = node => { warning = node; };
   await initializeWithLastDraft(h,'draft');
   assert.equal(h.$('recent').innerHTML,'previous list');
   assert.equal(h.S.session,historical);
-  assert.match(h.notes.at(-1),/最近任务暂时无法读取/);
+  assert.match(warning.textContent,/最近任务暂未刷新.*synthetic recent list failure/);
 });
 
 function installReportSwitch(h, state) {

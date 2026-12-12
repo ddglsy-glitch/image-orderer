@@ -54,7 +54,24 @@ async function flush(product=null){
   });
   return saveQueue;
 }
-async function recent(){const values=await api('/api/recent');$('recent').innerHTML=values.map(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`).join('')||'<small>尚无任务，先选择目录。</small>';}
+async function recent(){
+  const request = ++recentRequest, list = $('recent');
+  try {
+    const values = await api('/api/recent');
+    if (request !== recentRequest) return;
+    list.innerHTML=values.map(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`).join('')||'<small>尚无任务，先选择目录。</small>';
+  } catch (error) {
+    if (request !== recentRequest) return;
+    let warning = list.querySelector('.recent-refresh-warning');
+    if (!warning) {
+      warning = document.createElement('small');
+      warning.className = 'recent-refresh-warning';
+      list.append(warning);
+    }
+    warning.textContent = '最近任务暂未刷新：' + error.message;
+  }
+}
+let recentRequest = 0;
 async function syncCatalog(state,current=()=>true){const catalog=await api('/api/catalog'+(state.catalog_version?'?version='+encodeURIComponent(state.catalog_version):'')).catch(unavailableCatalog);if(!current())return;S.catalog=catalog;$('products').innerHTML=Object.keys(catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');}
 function setSession(state){
   if(S.job&&S.job.session_id!==state.session_id){S.job=null;renderResult();}
@@ -90,7 +107,7 @@ async function showSessionBatch(state){
   S.job=job;renderResult();
   if(batchRunning(job))await pollJob(jobId,state);
 }
-async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();await recent();notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
+async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();void recent();notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
 let thumbnailRetry=0;
 function thumbnailSource(f){
   return `/api/image/${encodeURIComponent(S.session.session_id)}/${encodeURIComponent(f.id)}?r=${S.session.revision}`;
@@ -124,11 +141,17 @@ function retryThumbnail(button){
 function card(f){const checked=S.checked.has(f.id),n=f.position,label=n===null?'额外':S.display==='numbers'?n:M.slot(n);return `<article class="card ${n!==null?'marked':''} ${checked?'checked':''}" draggable="true" data-file="${esc(f.id)}" style="--paint:${paint(f.color)}"><input class="card-check" type="checkbox" data-check="${esc(f.id)}" aria-label="勾选 ${esc(titleOf(f))}" ${checked?'checked':''}><span class="badge">${esc(label)}</span>${f.supported&&!S.failed.has(f.id)?`<img src="${thumbnailSource(f)}" loading="lazy" draggable="false" alt="${esc(titleOf(f))}">`:`<div class="invalid">${thumbnailProblem(f)}</div>`}<div class="name">${esc(titleOf(f))}</div><div class="meta">${esc(f.color||'待指定颜色')} ${n===null?'· 不改名':`· ${M.slot(n)}`}</div><button class="zoom" data-zoom="${f.id}">放大</button><div style="clear:both"></div></article>`;}
 function board(color){const rows=S.files.filter(f=>f.color===color),extras=rows.filter(f=>f.position===null),count=rows.length-extras.length;return `<section class="board ${color===null?'unknown':''}" id="${boardId(color)}"><div class="board-head"><h3><span class="dot" style="--paint:${paint(color)}"></span>${esc(color||'待指定颜色')}</h3><small>${count} 张入槽 · ${extras.length} 张额外</small></div>${color!==null?`<div class="slot-scroll"><div class="slots">${Array.from({length:9},(_,i)=>{const n=i+1,f=rows.find(f=>f.position===n);return `<div class="slot" data-drop="true" data-color="${esc(color)}" data-position="${n}"><div class="slot-label"><span>${M.slot(n)}</span><small>${n===1?'主图':`附图 ${n-1}`}</small></div>${f?card(f):'<div class="empty-slot">拖图片到这里</div>'}</div>`;}).join('')}</div></div>`:''}<div class="extra" data-drop="true" data-color="${esc(color||'')}" data-position=""><div class="extra-title"><b>${color===null?'待指定颜色 · 不改名、不进包':'额外图片 · 不改名、不进包'}</b><span>执行时移至上一级备用目录</span></div>${extras.length?`<div class="extra-cards">${extras.map(card).join('')}</div>`:'<div class="extra-placeholder">可把不使用的图片拖到这里；不会删除图片。</div>'}</div></section>`;}
 function render(){const state=S.session,loaded=!!state;$('workspace').hidden=!loaded;$('empty').hidden=loaded;$('footer').hidden=!loaded;$('folder-title').textContent=loaded?state.root.split(/[\\/]/).pop():'把图片拖到你想要的位置。';$('root-path').textContent=loaded?state.root:'选目录后自动记录完整路径，无需再手动告诉 Codex。';$('mode-drag').classList.toggle('active',S.mode==='drag');$('mode-click').classList.toggle('active',S.mode==='click');$('undo-layout').disabled=!S.history.length||S.working;const version=state?.catalog_version;$('data-note').textContent=S.catalog.reportError||(version?`商品数据版本：${version}`:'尚未绑定报告，可让 Codex 导入商品数据。');$('colors').innerHTML=palette().map(color=>{const rows=S.files.filter(f=>f.color===color),n=rows.filter(f=>f.position!==null).length;return `<button class="color ${color===S.active?'active':''}" data-color="${esc(color)}"><span class="dot" style="--paint:${paint(color)}"></span><span class="color-info"><b>${esc(color)}</b><small>${n} / 9 个位置 · ${rows.length-n} 张额外</small></span></button>`;}).join('');if(!loaded)return;const selected=S.files.filter(f=>f.position!==null).length;$('counts').textContent=`${selected} 张入槽 · ${S.files.length-selected} 张额外 · ${palette().filter(c=>S.files.some(f=>f.color===c)).length} 个颜色`;$('checked-count').textContent=`已勾选 ${S.checked.size} 张`;$('check-all').checked=S.checked.size===S.files.length;$('check-all').indeterminate=S.checked.size>0&&S.checked.size<S.files.length;const colors=[...new Set(S.files.map(f=>f.color).filter(Boolean))];if(S.active&&!colors.includes(S.active))colors.push(S.active);$('boards').innerHTML=S.mode==='drag'?colors.map(board).join('')+(S.files.some(f=>!f.color)?board(null):''):`<div class="click-grid">${S.files.map(card).join('')}</div>`;for(const id of ['organize-package','organize-only','replace-preview','clear-color','clear-all','apply-batch','import-button','open-folder','mode-drag','mode-click','sku-button','add-color','display-mode','export-draft','check-all','uncheck','batch-slot','batch-color'])$(id).disabled=S.working;}
+function zipDownloadWarning(job, index) {
+  const unverified = job.zip_unverified?.includes(index) ??
+    !(job.packages?.length || job.ordinary_receipt_version || job.pack_receipt_version ||
+      job.pack_preview_id || job.operation === 'export-only');
+  return unverified ? ' · 历史 ZIP 未校验' : '';
+}
 function renderResult(){
   const el=$('result'),job=S.job;if(!job){el.hidden=true;return;}el.hidden=false;
   const running=batchRunning(job),failed=job.status.endsWith('failed');el.className='result'+(failed?' error':'');
   const text=running?(job.stage==='packaging'||job.status==='organized'?'正在匹配 ASIN、写入并校验 ZIP…':'正在整理文件名和备用图片…'):job.status==='packaged'?`图包已生成：${job.image_count} 张上传图片。`:job.status==='organized'?'整理完成：图片已改名，额外图已归档。':job.status==='undone'?'本批已撤销，文件名和位置已恢复。':`执行失败：${job.error||job.status}`;
-  el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}${job.output?`<p class="path">记录与输出：${esc(job.output)}</p>`:''}<div class="actions">${job.status==='packaged'?(job.zip_files||[]).map((p,i)=>`<a href="/api/download/${job.task_id}/${i}">${esc(p.split(/[\\/]/).pop())} · 下载 ZIP</a>`).join(''):''}${!running?`<button data-job-action="open" class="small">打开输出文件夹</button>`:''}${!running&&['organized','packaged','package-failed'].includes(job.status)?'<button data-job-action="undo" class="small">撤销本批整理</button>':''}${job.status==='package-failed'?'<button data-job-action="retry" class="primary">只重试 ZIP</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断的整理</button>':''}</div>`;
+  el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}${job.output?`<p class="path">记录与输出：${esc(job.output)}</p>`:''}<div class="actions">${job.status==='packaged'?(job.zip_files||[]).map((p,i)=>`<a href="/api/download/${job.task_id}/${i}">${esc(p.split(/[\\/]/).pop())} · 下载 ZIP${zipDownloadWarning(job,i)}</a>`).join(''):''}${!running?`<button data-job-action="open" class="small">打开输出文件夹</button>`:''}${!running&&['organized','packaged','package-failed'].includes(job.status)?'<button data-job-action="undo" class="small">撤销本批整理</button>':''}${job.status==='package-failed'?'<button data-job-action="retry" class="primary">只重试 ZIP</button>':''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断的整理</button>':''}</div>`;
 }
 async function preview(action,advanced=false){const session=S.session;if(!session)return;requireOutputProduct(action);if(!advanced&&S.files.some(f=>f.position!==null&&S.failed.has(f.id)))throw Error('有入槽图片无法预览，请移到额外区或检查原文件');await flush();if(S.session!==session)throw Error('页面数据已过期，请重新载入任务');const body={session_id:session.session_id,revision:session.revision,action};if(advanced){const ids=[...S.checked];if(!ids.length)throw Error('请先勾选图片');const find=$('find-text').value;if(!find)throw Error('查找内容不能为空');const isRegex=$('replace-mode').value==='regex',source=isRegex?find:find.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),regex=new RegExp(source,'g'+($('ignore-case').checked?'i':''));const replacement=$('replace-text').value;body.operation='rename-only';body.targets=S.files.filter(f=>ids.includes(f.id)).map(f=>{const name=titleOf(f),dot=name.lastIndexOf('.'),stem=name.slice(0,dot),ext=name.slice(dot);return {id:f.id,name:stem.replace(regex,isRegex?replacement:()=>replacement)+ext};});}busy(true,'正在预检文件名、位置和 ASIN…');try{requireOutputProduct(action);const plan=await api('/api/preview',body);if(S.session!==session||session.revision!==body.revision)throw Error('页面数据已过期，请重新载入任务');S.preview=plan;$('preview-title').textContent=advanced?'检查高级改名':action==='package'?'检查整理与 ASIN 图包':'检查本次整理';$('preview-root').textContent=S.preview.root;const selected=S.preview.summary.filter(r=>!r.extra).length,extras=S.preview.summary.filter(r=>r.extra).length;$('preview-summary').textContent=`${selected} 张处理，${extras} 张保留原名归档。${action==='package'?`预计 ${S.preview.asin_count} 个 ASIN、${S.preview.output_count} 张上传图片。`:'本次不生成 ZIP。'}`;$('preview-rows').innerHTML=S.preview.summary.map(r=>`<tr><td>${esc(r.old)}</td><td>${esc(r.new)}</td><td>${esc(r.color||'未指定')} ${r.extra?'额外 / 不改名':esc(r.slot||'文字替换')}</td></tr>`).join('');$('execute').textContent=action==='package'?'确认整理并生成 ZIP':'确认执行整理';$('preview-dialog').showModal();}finally{busy(false);}}
 async function pollJob(id,session=S.session){
@@ -147,7 +170,7 @@ async function pollJob(id,session=S.session){
     const state=await api('/api/session/'+session.session_id);
     if(S.session!==session)return;
     if(state.session_id!==session.session_id)throw Error('批次状态与当前草稿不一致');
-    setSession(state);S.job=task;renderResult();await recent();
+    setSession(state);S.job=task;renderResult();void recent();
     if(task.status.endsWith('failed'))notice(task.error||'执行失败',true);
   }finally{S.working=false;render();}
 }
@@ -264,12 +287,12 @@ $('result').onclick=guarded(async e=>{
       if(state.session_id!==session.session_id||latest.session_id!==session.session_id||latest.task_id!==job.task_id)
         throw Error('批次状态与当前草稿不一致');
       setSession(state);
-      S.job=latest;renderResult();await recent();
+      S.job=latest;renderResult();void recent();
     }
   }finally{S.working=false;busy(false);render();}
 });
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'&&!document.querySelector('dialog[open]')&&!/INPUT|TEXTAREA/.test(e.target.tagName)){e.preventDefault();$('undo-layout').click();}});window.addEventListener('beforeunload',e=>{if(S.dirty!==S.saved||S.working){e.preventDefault();e.returnValue='';}});
-(async()=>{busy(true,'正在载入本机工具…');try{history.replaceState(null,'',location.pathname);let last=null;try{last = window.desktopDraft ? window.desktopDraft.last('glassbox-v3-last') : localStorage.getItem('glassbox-v3-last');}catch{}S.catalog=await api('/api/catalog').catch(unavailableCatalog);$('products').innerHTML=Object.keys(S.catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');await recent();if(last)await loadSession(last);render();if(BOOT.resumeWarning)notice(BOOT.resumeWarning,true);}finally{busy(false);}})().catch(e=>notice(e.message,true));
+(async()=>{busy(true,'正在载入本机工具…');try{history.replaceState(null,'',location.pathname);let last=null;try{last = window.desktopDraft ? window.desktopDraft.last('glassbox-v3-last') : localStorage.getItem('glassbox-v3-last');}catch{}S.catalog=await api('/api/catalog').catch(unavailableCatalog);$('products').innerHTML=Object.keys(S.catalog.products).map(p=>`<option value="${esc(p)}"></option>`).join('');void recent();if(last)await loadSession(last);render();if(BOOT.resumeWarning)notice(BOOT.resumeWarning,true);}finally{busy(false);}})().catch(e=>notice(e.message,true));
 
 $('boards').addEventListener('error',e=>{
   if(e.target.tagName!=='IMG')return;

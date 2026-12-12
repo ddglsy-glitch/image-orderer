@@ -44,8 +44,8 @@ class Pipeline(PreviousPipeline):
         legacy.retry_mapping_guard = self.validate_previous_mapping
         return legacy
 
-    def session_batch_links(self, session_id):
-        links = super().session_batch_links(session_id)
+    def session_batch_links(self, session_id, *, recent_tasks=None):
+        links = super().session_batch_links(session_id, recent_tasks=recent_tasks)
         job_id = links['retry_job']
         if job_id:
             try:

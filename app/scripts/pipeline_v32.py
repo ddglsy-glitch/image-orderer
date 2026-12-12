@@ -133,15 +133,17 @@ def verify_legacy_output(delivery, job, product, entries):
     indices = {name: index for index, name in enumerate(expected, 1)}
     actual = {path.name: path for path in archive_stage.direct_children(delivery)}
     require(actual, '已有空目录无法确认归属，不能移动或覆盖')
+    complete = actual.keys() == expected.keys()
+    packages = {}
     for name, path in actual.items():
         if name in expected:
-            archive_stage.verify_zip(path, expected[name])
+            packages[name] = archive_stage.verify_zip(path, expected[name], report=complete)
         else:
             base = name.removesuffix('.partial')
             require(name != base and base in expected and path.is_file()
                     and legacy_zip_prefix(path, job, indices[base], expected[base]),
                     '已有输出包含无法确认的文件，已保留：' + str(path))
-    return archive_stage.archive_report(delivery, expected) if actual.keys() == expected.keys() else None
+    return [packages[name] for name in expected] if complete else None
 
 
 class Pipeline(LegacyPipeline):

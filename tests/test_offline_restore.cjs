@@ -28,8 +28,17 @@ function offlinePage(version,catalog=null) {
   return {$,view,downloads,documentEvents,state:vm.runInContext('state',view)};
 }
 
+const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const jpgSignature = [0xff, 0xd8, 0xff, 0xe0];
+const bmpSignature = [0x42, 0x4d];
+const imageSignatures = {png:pngSignature, jpg:jpgSignature, jpeg:jpgSignature, bmp:bmpSignature};
+
 function entry(name, sample=1) {
-  return {name,webkitRelativePath:'ME123/'+name,size:1,lastModified:1,arrayBuffer:async()=>Uint8Array.of(sample).buffer};
+  return {name,webkitRelativePath:'ME123/'+name,size:1,lastModified:1,arrayBuffer:async()=>Uint8Array.of(sample).buffer,
+    slice(start, end) {
+      const signature = imageSignatures[this.name.split('.').at(-1).toLowerCase()] || [];
+      return new Blob([Uint8Array.from(signature).slice(start, end)]);
+    }};
 }
 
 const originals=['Red-1.jpg','Red-2.png'];
@@ -50,6 +59,183 @@ async function legacyExport() {
 function restore(page,order) {
   return page.$('import-input').onchange({target:{files:[{text:async()=>JSON.stringify(order)}]}});
 }
+
+test('offline pages keep a stable file order for equal natural numbers', async () => {
+  const expected = ['Red-01.jpg', 'Red-1.jpg', 'Red-2.jpg', 'Red-10.jpg'];
+  for (const version of [1, 2]) {
+    for (const names of [expected, [...expected].reverse()]) {
+      const page = offlinePage(version);
+      await page.view.loadFolder(names.map(name => entry(name)));
+      assert.deepEqual([...page.state.files.keys()], expected);
+      if (version === 1) {
+        page.view.command('append');
+        assert.deepEqual([...page.state.groups[0].order], expected);
+      }
+    }
+  }
+});
+
+test('offline pages read bounded image headers and allow marking only matching formats', async () => {
+  for (const version of [1, 2]) {
+    const page = offlinePage(version);
+    const inputs = ['Red-1.jpg', 'Red-2.PNG', 'Red-3.BMP', 'Red-4.JPEG', 'Red-5.jpg'];
+    const checked = [];
+    await page.view.loadFolder(inputs.map(name => ({
+      ...entry(name),
+      arrayBuffer() { throw Error('load must not buffer the whole image'); },
+      slice(start, end) {
+        checked.push([name, start, end]);
+        const signature = name === inputs[4] ? pngSignature : imageSignatures[name.split('.').at(-1).toLowerCase()];
+        return new Blob([Uint8Array.from(signature).slice(start, end)]);
+      }
+    })));
+    assert.deepEqual(checked, inputs.map(name => [name, 0, 8]));
+    assert.deepEqual(inputs.map(name => page.state.files.get(name).valid), [true, true, true, true, false]);
+    assert.match(page.state.files.get(inputs[4]).problem, /图片格式与扩展名不一致/);
+    if (version === 2) page.view.addColor('Red');
+    for (const name of inputs) page.view.toggle(name);
+    const selected = version === 1 ? page.state.groups[0].order : page.state.marks.keys();
+    assert.deepEqual([...selected], inputs.slice(0, 4));
+  }
+});
+
+
+test('v1 applies an order template only when the selected target files are usable', async () => {
+  const page = offlinePage(1);
+  const inputs = ['Red-1.jpg', 'Red-2.jpg', 'Blue-1.jpg', 'Blue-2.jpg', 'Green-1.jpg', 'Green-2.jpg'];
+  await page.view.loadFolder(inputs.map(name => {
+    const file = entry(name);
+    if (name === 'Blue-1.jpg' || name === 'Green-2.jpg') {
+      file.slice = () => new Blob([Uint8Array.from(pngSignature)]);
+    }
+    return file;
+  }));
+  const groups = Object.fromEntries(page.state.groups.map(group => [group.label, group]));
+  page.view.toggle('Blue-2.jpg');
+  page.view.toggle('Red-1.jpg');
+  page.view.exclude('Red-2.jpg');
+  page.$('groups').onclick({target:{closest:() => ({dataset:{group:groups.Red.id}})}});
+  page.view.command('template');
+  page.$('template-targets').querySelectorAll = () => [groups.Blue, groups.Green].map(group => ({value:group.id}));
+  page.$('apply-template').onclick();
+
+  assert.deepEqual([...groups.Blue.order], ['Blue-2.jpg']);
+  assert.deepEqual([...groups.Blue.excluded], []);
+  assert.deepEqual([...groups.Green.order], ['Green-1.jpg']);
+  assert.deepEqual([...groups.Green.excluded], ['Green-2.jpg']);
+  assert.match(page.$('template-result').textContent, /Blue.*Blue-1\.jpg.*未修改/);
+  assert.match(page.$('template-result').textContent, /Green.*已套用/);
+});
+
+test('v1 refreshes the confirmed colors and disables export after applying a template', async () => {
+  const page = offlinePage(1);
+  await page.view.loadFolder(['Red-1.jpg', 'Red-2.jpg', 'Blue-1.jpg', 'Blue-2.jpg'].map(name => entry(name)));
+  const colors = Object.fromEntries(page.state.groups.map(group => [group.label, group]));
+  const choose = color => page.$('groups').onclick({target:{closest:() => ({dataset:{group:colors[color].id}})}});
+  choose('Red');
+  page.view.toggle('Red-2.jpg');
+  page.view.toggle('Red-1.jpg');
+  page.view.command('confirm');
+  choose('Blue');
+  page.view.toggle('Blue-1.jpg');
+  page.view.toggle('Blue-2.jpg');
+  page.view.command('confirm');
+  assert.equal(page.$('export-button').disabled, false);
+
+  choose('Red');
+  page.view.command('template');
+  page.$('template-targets').querySelectorAll = () => [{value:colors.Blue.id}];
+  page.$('apply-template').onclick();
+
+  assert.deepEqual([...colors.Blue.order], ['Blue-2.jpg', 'Blue-1.jpg']);
+  assert.equal(colors.Blue.confirmed, false);
+  assert.equal(page.$('export-button').disabled, true);
+  assert.match(page.$('progress').textContent, /1 \/ 2 个颜色已确认/);
+  assert.match(page.$('groups').innerHTML, /待确认/);
+  assert.match(page.$('template-result').textContent, /Blue.*已套用/);
+});
+
+test('v2 accepts a first folder after choosing a manual color', async () => {
+  const page = offlinePage(2);
+  const original = entry('Blue-1.jpg');
+  let prompts = 0;
+  page.view.confirm = () => {prompts++; return false;};
+  page.view.addColor('Blue');
+
+  await page.$('folder-input').onchange({target:{files:[original],value:'original'}});
+  assert.equal(prompts, 0);
+  assert.equal(page.state.active, 'Blue');
+  assert.ok(page.state.files.has(original.name));
+
+  page.view.toggle(original.name);
+  const replacement = {...entry('Blue-2.jpg'),webkitRelativePath:'Other/Blue-2.jpg'};
+  await page.$('folder-input').onchange({target:{files:[replacement],value:'replacement'}});
+  assert.equal(prompts, 1);
+  assert.equal(page.state.marks.get(original.name).color, 'Blue');
+});
+
+test('v2 protects saved active color and slot display without discarding confirmed layout', async () => {
+  const page = offlinePage(2);
+  const image = entry('Red-1.jpg');
+  await page.view.loadFolder([image]);
+  page.view.addColor('Blue');
+  page.view.addColor('Red');
+  page.view.toggle(image.name);
+  page.$('preview-button').onclick();
+  page.$('preview-dialog').close();
+  const preview = page.state.preview;
+  await page.$('draft-button').onclick();
+  assert.equal(page.state.dirty, false);
+
+  const choose = color => page.$('colors').onclick({target:{closest:() => ({dataset:{color}})}});
+  choose('Red');
+  assert.equal(page.state.dirty, false);
+  choose('Blue');
+  assert.equal(page.state.dirty, true);
+  assert.equal(page.state.preview, preview);
+  let prompts = 0;
+  page.view.confirm = () => { prompts++; return false; };
+  await page.view.loadFolder([entry('Red-2.jpg')]);
+  assert.equal(prompts, 1);
+  assert.ok(page.state.files.has(image.name));
+  await page.$('draft-button').onclick();
+
+  page.$('display-mode').onchange({target:{value:'numbers'}});
+  assert.equal(page.state.dirty, false);
+  page.$('display-mode').onchange({target:{value:'slots'}});
+  assert.equal(page.state.dirty, true);
+  assert.equal(page.state.preview, preview);
+  await page.$('draft-button').onclick();
+  const saved = JSON.parse(await page.downloads.at(-1).text());
+  assert.deepEqual([saved.ui.active, saved.ui.display, saved.ui.marks[0][0]], ['Blue', 'slots', image.name]);
+  assert.equal(page.state.dirty, false);
+  page.view.addColor('Red');
+  assert.equal(page.state.dirty, true, 'choosing an existing color in the library also changes the saved preference');
+  assert.equal(page.state.preview, preview);
+});
+
+test('undoing a v2 mark preserves later color and display changes', async () => {
+  const page = offlinePage(2);
+  const image = entry('Red-1.jpg');
+  await page.view.loadFolder([image]);
+  page.view.addColor('Red');
+  page.view.toggle(image.name);
+  page.view.addColor('Blue');
+  const display = page.$('display-mode');
+  display.value = 'slots';
+  display.onchange({target:display});
+  page.$('undo-button').onclick();
+
+  assert.equal(page.state.marks.size, 0);
+  assert.equal(page.state.active, 'Blue');
+  assert.equal(page.state.display, 'slots');
+  assert.equal(page.$('display-mode').value, 'slots');
+  await page.$('draft-button').onclick();
+  const saved = JSON.parse(await page.downloads.at(-1).text());
+  assert.deepEqual(saved.ui.extra, ['Red', 'Blue']);
+  assert.equal(saved.ui.active, 'Blue');
+  assert.equal(saved.ui.display, 'slots');
+});
 
 test('v2 restores an original v1 download and lists v2-only files as untouched in its own export', async () => {
   const order=await legacyExport();
@@ -333,6 +519,44 @@ test('v2 prevents an unresolved or refused SKU from exporting marks under a diff
   const switched=JSON.parse(await p.downloads.at(-1).text());
   assert.equal(switched.product,'ME2');
   assert.deepEqual(switched.catalog_snapshot.colors,{Blue:['B012345672']});
+});
+
+test('v2 only clears ordinary mark undo after a real product switch', async () => {
+  const catalog = {version:'0123456789abcdef', source:{name:'Test'}, all_colors:[],
+    sku_lookup:{'sku-a':{spu:'ME1'}}, products:{
+      ME1:{colors:{Red:['B012345671']}}, ME2:{colors:{Blue:['B012345672']}}
+    }};
+  const page = offlinePage(2,catalog);
+  const file = entry('one.png');
+  await page.view.loadFolder([file]);
+  const choose = product => {
+    page.$('sku-input').value = product;
+    page.$('sku-button').onclick();
+  };
+  choose('ME1');
+  page.view.toggle(file.name);
+  choose('sku-a');
+  page.$('undo-button').onclick();
+  assert.equal(page.state.marks.size, 0);
+  assert.equal(page.state.product, 'ME1');
+
+  page.view.toggle(file.name);
+  await page.$('draft-button').onclick();
+  const redDraft = JSON.parse(await page.downloads.at(-1).text());
+  page.$('clear-all').onclick();
+  choose('ME2');
+  page.$('undo-button').onclick();
+  assert.equal(page.state.product, 'ME2');
+  assert.equal(page.state.marks.size, 0);
+  assert.equal(page.state.active, 'Blue');
+
+  await restore(page,redDraft);
+  assert.equal(page.state.product, 'ME1');
+  assert.equal(page.state.marks.get(file.name).color, 'Red');
+  page.$('undo-button').onclick();
+  assert.equal(page.state.product, 'ME2');
+  assert.equal(page.state.marks.size, 0);
+  assert.equal(page.state.active, 'Blue');
 });
 
 test('undoing a v2 import restores exactly the previous checkbox selection, including an empty selection',async()=>{

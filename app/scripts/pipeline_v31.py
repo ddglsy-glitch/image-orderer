@@ -11,6 +11,7 @@ import archive_stage
 import image_zip
 import task_journal
 from archive_stage import partial_file_identity
+from draft_moves import require_latest_rename
 from image_zip import load_json, require
 from output_mapping import (OUTPUT_PREVIEW_REVISION, preview_output_id, require_current_output_preview,
                             validate_previous_mapping)
@@ -176,6 +177,9 @@ def apply_naming_undo(pipeline, task, state, record, undo_record, save, *, resum
         require(claimed, '本批正在恢复命名')
         for archive_path in sorted({*shared, *shared.values()}):
             leases.enter_context(pipeline.sessions.lock_root(archive_path))
+        if not resume:
+            require_latest_rename(pipeline.workspace, Path(state['root']), job_id,
+                                  record.get('created_at') or task.get('created_at'), record['entries'])
         with task_journal.transaction(journal):
             require(load_json(journal) == task and not undo_work_running(task), '本批状态已变化，请刷新后重试')
             if not resume:

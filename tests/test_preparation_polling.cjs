@@ -8,7 +8,7 @@ const asset = filename => readFileSync(path.join(__dirname, '../app/assets', fil
 const app = asset('app-v32.js');
 const stateSource = app.match(/^const S=\{[\s\S]*?^};/m)[0];
 const changeSource = app.match(/^function change\(fn\).*$/m)[0];
-const recentSource = app.slice(app.indexOf('async function renderRecentDrafts'), app.indexOf('function recent()'));
+const recentSource = app.slice(app.indexOf('let recentRequest'), app.indexOf('function recent('));
 const prepSource = asset('addons-v33.js');
 const desktopSource = asset('addons-v34.js');
 const batchId = 'prep-' + '1'.repeat(24);
@@ -22,6 +22,8 @@ function harness(api, save = state => assert.equal(state.saved, state.dirty)) {
         hidden: true,
         hasAttribute: name => id === 'close' && name === 'data-close',
         addEventListener() {},
+        append() {},
+        querySelector() { return null; },
         querySelectorAll() { return []; },
       });
     }
@@ -53,10 +55,11 @@ function harness(api, save = state => assert.equal(state.saved, state.dirty)) {
     },
     async loadSession(id) { opened.push(id); context.setSession({...drafts.get(id)}); },
     guarded: fn => fn, notice: message => notes.push(message), setTimeout: queueMicrotask,
+    busy(value) { $('busy').hidden = !value; },
     scopeQueue: Promise.resolve(),
     async flush() { await save(vm.runInContext('S', context)); },
     document: {
-      addEventListener() {}, querySelectorAll() { return []; },
+      addEventListener() {}, createElement() { return {}; }, querySelectorAll() { return []; },
       querySelector(selector) { return selector === 'dialog[open]' && dialog.open ? dialog : null; },
     },
     window: {addEventListener() {}},
@@ -153,6 +156,60 @@ test('a history list error leaves the preparation panel available', async () => 
   assert.equal(h.dialog.open, true);
   assert.match(h.$('prep-history').textContent, /synthetic unreadable history/);
   assert.equal(h.$('prep-preview').disabled, false);
+});
+
+test('completed preparation releases the workspace while its two recent lists are still loading', async () => {
+  const delayed = [];
+  const task = {task_id: batchId, status: 'merge-ready', image_count: 2, mode: 'merge'};
+  const h = harness(async route => {
+    if (route === '/api/prep-run') return task;
+    return new Promise((resolve, reject) => delayed.push({route, resolve, reject}));
+  });
+  h.dialog.showModal();
+  h.preview({preview_id: 'confirmed-preview', mode: 'merge'});
+  const preparation = h.$('prep-execute').onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  const working = h.S.working;
+  assert.match(h.$('prep-result').innerHTML, /合并完成/);
+  assert.deepEqual(delayed.map(item => item.route).sort(), ['/api/prep-recent?details=1', '/api/recent?details=1']);
+  for (const request of delayed) {
+    if (request.route === '/api/recent?details=1') request.reject(Error('synthetic recent draft error'));
+    else request.resolve([]);
+  }
+  const error = await preparation.catch(error => error);
+  assert.equal(working, false, 'completed preparation should release controls before either history reply');
+  assert.equal(error, undefined);
+  assert.match(h.$('prep-result').innerHTML, /合并完成/);
+});
+
+test('dropping two folders opens the preparation panel before its history replies', async () => {
+  let releaseHistory;
+  const h = harness(async route => {
+    if (route === '/api/drop/preview') return {kind: 'merge', paths: ['C:/synthetic/one', 'C:/synthetic/two']};
+    assert.equal(route, '/api/prep-recent?details=1');
+    return new Promise(resolve => { releaseHistory = resolve; });
+  });
+  const received = h.context.receivePaths(['C:/synthetic/one', 'C:/synthetic/two']);
+  await new Promise(resolve => setImmediate(resolve));
+  const panelReady = h.dialog.open && h.$('busy').hidden;
+  releaseHistory([]);
+  await received;
+  assert.equal(panelReady, true);
+  assert.equal(h.$('prep-sources').value, 'C:/synthetic/one\nC:/synthetic/two');
+});
+
+test('an older preparation history reply does not replace the completed batch list', async () => {
+  let releaseOlder;
+  const h = harness(async route => {
+    assert.equal(route, '/api/prep-recent?details=1');
+    if (!releaseOlder) return new Promise(resolve => { releaseOlder = resolve; });
+    return [{task_id: batchId, mode: 'merge', status: 'merge-ready', destination: 'C:/synthetic/result'}];
+  });
+  const older = h.context.prepHistory();
+  await h.context.prepHistory();
+  releaseOlder([]);
+  await older;
+  assert.match(h.$('prep-history').innerHTML, new RegExp(batchId));
 });
 
 const draft = (id, revision = 1, filename = 'Red-1.png') => ({

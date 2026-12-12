@@ -317,6 +317,34 @@ class ConfirmedPreviewTests(unittest.TestCase):
         with ZipFile(packaged['zip_files'][0]) as archive:
             self.assertEqual(set(archive.namelist()), {'B012345671.MAIN.jpg', 'B012345672.MAIN.jpg'})
 
+    def test_stale_v5_confirmation_does_not_save_a_preview_of_changed_slots(self):
+        sessions = Sessions(self.workspace)
+        pipeline = Pipeline(sessions)
+        plan = pipeline.exports.prepare(self.session, colors=['Red'], slots=['MAIN', 'PT01'],
+                                        output_root=self.output)
+        manifest = self.root.parent / 'red-slot-confirmation.json'
+        manifest.write_text(json.dumps(pipeline.exports.manifest(plan)), encoding='utf8')
+        state = sessions.load(self.session)
+        layout = [{'id': row['id'], 'color': row['color'],
+                   'position': 2 if row['color'] == 'Red' else row['position']} for row in state['files']]
+        sessions.update(self.session, {'layout': layout, 'revision': state['revision']})
+        original = self.source_inventory()
+        previews = {path.name: path.read_bytes() for path in pipeline.previews.glob('*.json')}
+
+        refused = self.command('slot-run', '--order', manifest, expect=2)
+        self.assertIn('确认清单与当前所选图片不一致', refused['error'])
+        self.assertEqual({path.name: path.read_bytes() for path in pipeline.previews.glob('*.json')}, previews)
+        self.assertFalse(list(self.output.iterdir()))
+        self.assertEqual(self.source_inventory(), original)
+
+        new = self.command('slot-preview', '--session', self.session, '--color', 'Red',
+                           '--slot', 'MAIN', '--slot', 'PT01', '--output-root', self.output)
+        executed = self.command('slot-run', '--preview-id', new['preview_id'])
+        with ZipFile(executed['zip_files'][0]) as archive:
+            self.assertEqual(archive.namelist(), ['B012345671.PT01.jpg'])
+            self.assertEqual(archive.read(archive.namelist()[0]), self.red.read_bytes())
+        self.assertEqual(self.source_inventory(), original)
+
     def test_legacy_commands_use_the_active_catalog_after_workspace_relocation(self):
         old = self.workspace
         pointer = load_json(old / 'catalog-current.json')

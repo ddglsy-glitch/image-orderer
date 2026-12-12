@@ -37,6 +37,25 @@ from workflow_v34 import main as workflow_main
 
 
 class ReportMappingTests(unittest.TestCase):
+    def test_report_confirmation_publishes_csv_and_backfills_an_existing_snapshot(self):
+        source = self.base / 'report.tsv'
+        source.write_text('SKU\tChild ASIN\nME123-Red-S\tB000000091\n@literal-note\tB000000092\n', encoding='utf8')
+        preview = self.command('report-preview', '--source', source)
+        self.command('report-apply', '--preview-id', preview['preview_id'])
+        directory = self.workspace / 'catalogs' / preview['version']
+        output = directory / 'sku-asin.csv'
+        original = output.read_bytes()
+        self.assertTrue(original.startswith(b'\xef\xbb\xbf'))
+        with output.open(encoding='utf-8-sig', newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([row['seller_sku'] for row in rows], ['ME123-Red-S', "'@literal-note"])
+        self.assertEqual([row['asin'] for row in rows], ['B000000091', 'B000000092'])
+        snapshot = (directory / 'catalog.json').read_bytes()
+        output.unlink()  # Simulate a snapshot activated before the CSV was published by this entry point.
+        self.command('report-apply', '--preview-id', preview['preview_id'])
+        self.assertEqual(output.read_bytes(), original)
+        self.assertEqual((directory / 'catalog.json').read_bytes(), snapshot)
+
     def test_preview_streams_long_unselected_columns_and_preserves_the_selected_rows(self):
         reports = Reports(Sessions(self.workspace))
         count, width = 192, 16384
@@ -345,7 +364,7 @@ class ReportMappingTests(unittest.TestCase):
         other.write_text('SKU\tASIN\nME789-Blue-S\tB000000003\n', encoding='utf8')
         def activate(route, path):
             if route == 'catalog':
-                return self.command('catalog', '--source', path)
+                return self.command('catalog', '--source', path, entry='workflow.py')
             plan = self.command('report-preview', '--source', path)
             return self.command('report-apply', '--preview-id', plan['preview_id'])
         for route in ('report-apply', 'catalog'):
@@ -372,7 +391,7 @@ class ReportMappingTests(unittest.TestCase):
                     invalid_bytes = json.dumps({**original, 'all_colors': invalid}).encode()
                     snapshot.write_bytes(invalid_bytes)
                     if route == 'catalog':
-                        error = self.command('catalog', '--source', source, expect=2)
+                        error = self.command('catalog', '--source', source, entry='workflow.py', expect=2)
                     else:
                         preview = self.command('report-preview', '--source', source)
                         error = self.command('report-apply', '--preview-id', preview['preview_id'], expect=2)
@@ -401,7 +420,7 @@ class ReportMappingTests(unittest.TestCase):
         for route in ('catalog', 'report-apply'):
             def activate(source):
                 if route == 'catalog':
-                    return self.command(route, '--source', source)
+                    return self.command(route, '--source', source, entry='workflow.py')
                 preview = self.command('report-preview', '--source', source)
                 return self.command(route, '--preview-id', preview['preview_id'])
             with self.subTest(route=route):
@@ -418,7 +437,8 @@ class ReportMappingTests(unittest.TestCase):
                                 json.dumps({**original, 'records': [dict(original['records'][0], asin='B000000099')]}).encode(),
                                 json.dumps({**original, 'sku_lookup': {}}).encode()):
                     snapshot.write_bytes(damaged)
-                    error = self.command(route, *options, expect=2)
+                    entry = 'workflow.py' if route == 'catalog' else 'workflow_v34.py'
+                    error = self.command(route, *options, entry=entry, expect=2)
                     self.assertIn('快照', error['error'])
                     if route == 'report-apply':
                         status, body = self.reviewed_test_request('/api/report/apply', {'preview_id': options[1]})
@@ -433,7 +453,7 @@ class ReportMappingTests(unittest.TestCase):
         base_report = self.base / 'base.tsv'
         base_report.write_text('SKU\tASIN\nME123-Red-S\tB000000091\nME456-Blue-S\tB000000092\n'
                                'ME123-Green-S\tinvalid\n', encoding='utf8')
-        first = self.command('catalog', '--source', base_report)
+        first = self.command('catalog', '--source', base_report, entry='workflow.py')
         delta = self.base / 'add.tsv'
         delta.write_text('SKU\tASIN\nME123-Red-S\tB000000001\nME456-Blue-S\tB000000001\n'
                          'ME456-Blue-S\tB000000002\nME123-Yellow-S\tB000000004\n', encoding='utf8')
@@ -443,7 +463,7 @@ class ReportMappingTests(unittest.TestCase):
         saved = json.loads(snapshot_bytes)
         self.assertTrue(saved['sku_conflict_asin_claims'])
         self.assertTrue(saved['issues'])
-        self.assertEqual(self.command('catalog', '--source', base_report)['version'], first['version'])
+        self.assertEqual(self.command('catalog', '--source', base_report, entry='workflow.py')['version'], first['version'])
         pointer = self.workspace / 'catalog-current.json'
         before = pointer.read_bytes()
         copy = self.base / 'delta-copy.tsv'
@@ -1153,6 +1173,61 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
                     self.assertEqual(set(archive.namelist()), {asin + '.MAIN.jpg' for asin in expected[label]})
                     self.assertEqual({archive.read(name) for name in archive.namelist()}, {originals[label]})
 
+    def test_fulfillment_suffix_without_size_keeps_all_color_asins_in_report_and_workbook(self):
+        sessions = Sessions(self.workspace)
+        reports = Reports(sessions)
+        pipeline = Pipeline(sessions)
+        source = self.base / 'channels.tsv'
+        rows = [('SKU', 'ASIN'), ('ME123-Red-S', 'B000000091'), ('ME123-Red-FBA', 'B000000092'),
+                ('ME123-Red-fbm', 'B000000093'), ('ME123-Red-50-FBA', 'B000000094'),
+                ('ME123-Blue-S', 'B000000095'), ('ME123-FBA-Blue-S', 'B000000096')]
+        source.write_text(''.join('\t'.join(row) + '\n' for row in rows), encoding='utf8')
+        mapping = source.with_suffix('.xlsx')
+        book = Workbook()
+        try:
+            for row in rows:
+                book.active.append(row)
+            book.save(mapping)
+        finally:
+            book.close()
+
+        def old_color(sku, product):
+            if sku in ('ME123-Red-FBA', 'ME123-Red-fbm'):
+                return sku[len(product) + 1:]
+            return image_zip.sku_color(sku, product)
+
+        with patch.multiple(catalog_data, CLEANER_SCHEMA=14, sku_color=old_color):
+            old = reports.preview(source)
+            reports.apply(old['preview_id'])
+            frozen = self.workspace / 'catalogs' / old['version'] / 'catalog.json'
+            original = frozen.read_bytes()
+            sid = self.open_session('Red', 'Blue')
+            with patch.object(Pipeline, 'output_preview_revision', 15):
+                stale = pipeline.exports.prepare(sid, colors=['Red'], output_root=self.output, mapping_path=mapping,
+                                                 mapping_override={'Red': ['B000000091', 'B000000094']})
+                with patch('export_v33.SlotExport._write_archives', side_effect=OSError('synthetic failure')):
+                    failed = pipeline.start(stale['preview_id'], background=False)
+                self.assertEqual(failed['status'], 'package-failed', failed)
+        args = ('--session', sid, '--output-root', self.output, '--color', 'Red')
+        for command in ('preview', 'slot-preview'):
+            self.assertIn('旧颜色已变化', self.command(command, *args, expect=2)['error'])
+        self.assertIn('重新核对结果不同', self.command('retry', '--task', failed['task_id'], expect=2)['error'])
+        self.assertEqual(self.command('slot-preview', '--session', sid, '--color', 'Blue',
+                                      '--output-root', self.output)['entries'][0]['asin'], 'B000000095')
+
+        current = reports.preview(source)
+        self.assertNotEqual(old['version'], current['version'])
+        reports.apply(current['preview_id'])
+        change = self.command('switch-preview', '--session', sid)
+        self.command('switch-apply', '--session', sid, '--version', change['version'], '--revision', change['revision'])
+        self.assertEqual(image_zip.sku_color('ME123-FBA', 'ME123'), 'FBA')
+        expected = {f'B00000009{n}.MAIN.jpg' for n in range(1, 5)}
+        for route, overrides in [('slot-run', ()), ('run', ('--mapping', mapping))]:
+            result = self.command(route, *args, *overrides)
+            with ZipFile(result['zip_files'][0]) as archive:
+                self.assertEqual(set(archive.namelist()), expected)
+        self.assertEqual(frozen.read_bytes(), original)
+
     def test_old_compound_color_report_and_frozen_workbook_require_fresh_output(self):
         sessions = Sessions(self.workspace)
         reports = Reports(sessions)
@@ -1440,7 +1515,7 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         self.assertEqual(old['asin_column'], 1)
         self.assertIn('重新预览', self.command('report-apply', '--preview-id', old['preview_id'], expect=2)['error'])
         self.assertTrue(self.command('report-preview', '--source', source)['needs_columns'])
-        self.assertIn('report-preview', self.command('catalog', '--source', source, expect=2)['error'])
+        self.assertIn('report-preview', self.command('catalog', '--source', source, entry='workflow.py', expect=2)['error'])
 
         chosen = self.command('report-preview', '--source', source, '--asin-column', 2)
         self.command('report-apply', '--preview-id', chosen['preview_id'])
@@ -1548,13 +1623,14 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
                     content = content.replace(b'</sheetData>', b'<broken>')
                 damaged.writestr(member, content)
 
-        routes = [('report-preview', '--source'), ('catalog', '--source'),
-                  ('preview', '--mapping', '--session', session, '--output-root', self.output),
-                  ('slot-preview', '--mapping', '--session', session, '--output-root', self.output)]
+        routes = [('workflow_v34.py', 'report-preview', '--source'),
+                  ('workflow.py', 'catalog', '--source'),
+                  ('workflow_v34.py', 'preview', '--mapping', '--session', session, '--output-root', self.output),
+                  ('workflow_v34.py', 'slot-preview', '--mapping', '--session', session, '--output-root', self.output)]
         for workbook in (empty_zip, bad_sheet):
-            for route, file_flag, *args in routes:
+            for entry, route, file_flag, *args in routes:
                 with self.subTest(workbook=workbook.name, route=route):
-                    result = self.command(route, file_flag, workbook, *args, expect=2)
+                    result = self.command(route, file_flag, workbook, *args, entry=entry, expect=2)
                     self.assertEqual(result['status'], 'failed')
                     self.assertIn(f'无法读取 XLSX 文件「{workbook.name}」', result['error'])
                     self.assertIn('重新另存', result['error'])
@@ -1800,9 +1876,9 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         before = pointer.read_bytes()
         source = self.base / 'conflict.tsv'
         source.write_text('SKU\tASIN\nME123-Red-S\tB000000001\nME123-Blue-S\tB000000001\n', encoding='utf8')
-        for flags in ((), ('--incremental',)):
-            with self.subTest(flags=flags):
-                failed = self.command('catalog', '--source', source, *flags, expect=2)
+        for entry, flags in (('workflow.py', ()), ('workflow_v34.py', ('--incremental',))):
+            with self.subTest(entry=entry):
+                failed = self.command('catalog', '--source', source, *flags, entry=entry, expect=2)
                 self.assertIn('没有可用的款号颜色映射', failed['error'])
                 self.assertEqual(pointer.read_bytes(), before)
 
@@ -1917,7 +1993,7 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
         source.write_text('SKU,ASIN,ASIN1\nME123-Red-S,B000000001,B000000001\n'
                           'ME123-Blue-S,B000000002,B000000002\nME123-Gold-S,B000000001,B000000002\n',
                           encoding='utf8')
-        self.command('catalog', '--source', source)
+        self.command('catalog', '--source', source, entry='workflow.py')
         sid = self.open_session('Red', 'Blue', 'Gold')
         sessions = Sessions(self.workspace)
         state = sessions.load(sid)
@@ -1935,7 +2011,7 @@ with patch(sys.argv[4], side_effect=OSError('simulated old ZIP transport failure
                 self.assertEqual(package.read(package.namelist()[0]), (self.root / (color + '.jpg')).read_bytes())
         source.write_text('SKU,ASIN,ASIN1\nME123-Red-S,B000000001,B000000001\n'
                           'ME123-Gold-S,B000000001,B000000002\n', encoding='utf8')
-        self.command('catalog', '--source', source)
+        self.command('catalog', '--source', source, entry='workflow.py')
         change = self.command('switch-preview', '--session', sid)
         self.command('switch-apply', '--session', sid, '--version', change['version'], '--revision', change['revision'])
         selected = self.command('preview', *options, '--color', 'Red')
@@ -2296,9 +2372,9 @@ vm.runInContext(app, context);
 const state = vm.runInContext('state', context);
 const fixture = (directory, label=directory) => {
   const source = fs.readFileSync(path.join(base, directory, 'Red.png'));
-  return {name:'Red.png', webkitRelativePath:label+'/Red.png', size:source.length,
-    lastModified:123,
-    arrayBuffer: async () => source.buffer.slice(source.byteOffset, source.byteOffset + source.byteLength)};
+  return Object.assign(new Blob([source]), {
+    name:'Red.png', webkitRelativePath:label+'/Red.png', lastModified:123,
+  });
 };
 const pick = async (...files) => {
   const input = element('folder-input');
@@ -2380,6 +2456,60 @@ const pick = async (...files) => {
                 catalog_data._verify_legacy_asins(str(source), 'digest', None, [])
         self.assertFalse((self.workspace / 'catalog-current.json').exists())
 
+    def test_catalog_checks_workspace_records_before_inspecting_or_creating_them(self):
+        import path_identity
+        import workflow
+        from contextlib import ExitStack
+
+        workspace = self.workspace.resolve()
+        sessions = Sessions(workspace)
+        reports = Reports(sessions)
+        source = self.base / 'report.tsv'
+        source.write_text('SKU\tASIN\nME123-Red-S\tB000000001\n', encoding='utf8')
+        plan = reports.preview(source)
+        reports.apply(plan['preview_id'])
+        original_pointer = (workspace / 'catalog-current.json').read_bytes()
+        blocked = set()
+        real_admission, real_stat, real_mkdir = path_identity.local_input_path, Path.stat, Path.mkdir
+
+        def admit(path, **kwargs):
+            if Path(path) in blocked:
+                raise image_zip.InputError('模拟工作区记录位置不在本地')
+            return real_admission(path, **kwargs)
+
+        def stat(path, *args, **kwargs):
+            self.assertNotIn(path, blocked, 'record was inspected before checking its location')
+            return real_stat(path, *args, **kwargs)
+
+        def mkdir(path, *args, **kwargs):
+            self.assertNotIn(path, blocked, 'record location was created before checking its location')
+            return real_mkdir(path, *args, **kwargs)
+
+        with ExitStack() as stack:
+            for module in ('catalog_data', 'catalog_v31', 'session_v3', 'workflow'):
+                stack.enter_context(patch(module + '.local_input_path', admit, create=True))
+            stack.enter_context(patch.object(Path, 'stat', stat))
+            stack.enter_context(patch.object(Path, 'mkdir', mkdir))
+            snapshot = workspace / 'catalogs' / plan['version'] / 'catalog.json'
+            pointer = workspace / 'catalog-current.json'
+            for path in (pointer, snapshot):
+                blocked = {path}
+                with self.subTest(path=path.name):
+                    operations = [lambda: sessions.catalog(), lambda: catalog_data.current_catalog(workspace)]
+                    if path == pointer:
+                        operations.append(lambda: reports.apply(plan['preview_id']))
+                    else:
+                        operations.append(lambda: workflow.pinned_catalog(workspace, {'catalog_version': plan['version']}))
+                    for operation in operations:
+                        with self.assertRaisesRegex(image_zip.InputError, '记录位置不在本地'):
+                            operation()
+            blocked = {reports.staging}
+            with self.assertRaisesRegex(image_zip.InputError, '记录位置不在本地'):
+                reports.preview(source)
+
+        self.assertEqual((workspace / 'catalog-current.json').read_bytes(), original_pointer)
+        self.assertEqual(sessions.catalog()['version'], plan['version'])
+
     def test_asin_validation_before_unicode_uppercase_and_legacy_recheck(self):
         source = self.base / 'report.tsv'
         malformed, genuine = 'B0000000ß', 'B0000000SS'
@@ -2437,7 +2567,7 @@ const pick = async (...files) => {
             old_data, old_dir = catalog_data.update_catalog(source, self.workspace)
         old_files = {path.name: path.read_bytes() for path in old_dir.iterdir()}
 
-        current = self.command('catalog', '--source', source)
+        current = self.command('catalog', '--source', source, entry='workflow.py')
         self.assertNotEqual(current['version'], old_data['version'])
         directory = Path(current['output'])
         with (directory / 'sku-asin.csv').open(encoding='utf-8-sig', newline='') as stream:
@@ -2447,7 +2577,7 @@ const pick = async (...files) => {
         data = json.loads((directory / 'catalog.json').read_bytes())
         self.assertEqual(data['records'], old_data['records'])
         self.assertEqual(data['issues'], old_data['issues'])
-        self.assertEqual(self.command('catalog', '--source', source)['version'], current['version'])
+        self.assertEqual(self.command('catalog', '--source', source, entry='workflow.py')['version'], current['version'])
         self.assertEqual({path.name: path.read_bytes() for path in old_dir.iterdir()}, old_files)
 
         delta = self.base / 'delta.tsv'
@@ -2467,18 +2597,18 @@ const pick = async (...files) => {
             with path.open('w', encoding='utf8', newline='') as stream:
                 csv.writer(stream, delimiter='\t').writerows([('SKU', 'ASIN'), *rows])
 
-        initial = self.command('catalog', '--source', first)
+        initial = self.command('catalog', '--source', first, entry='workflow.py')
         self.assertEqual(initial['changes'], {'added': 2, 'removed': 0, 'changed': 0})
         snapshot = Path(initial['output'])
         immutable = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in snapshot.iterdir()}
-        switched = self.command('catalog', '--source', second)
+        switched = self.command('catalog', '--source', second, entry='workflow.py')
         self.assertEqual(switched['changes'], {'added': 2, 'removed': 1, 'changed': 1})
 
-        restored = self.command('catalog', '--source', first)
+        restored = self.command('catalog', '--source', first, entry='workflow.py')
         self.assertEqual(restored['version'], initial['version'])
         self.assertEqual(restored['changes'], {'added': 1, 'removed': 2, 'changed': 1})
         self.assertEqual(catalog_data.current_catalog(self.workspace)[0]['version'], initial['version'])
-        repeated = self.command('catalog', '--source', first)
+        repeated = self.command('catalog', '--source', first, entry='workflow.py')
         self.assertEqual(repeated['changes'], {'added': 0, 'removed': 0, 'changed': 0})
         self.assertEqual({path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in snapshot.iterdir()},
                          immutable)
@@ -3394,7 +3524,7 @@ const pick = async (...files) => {
         self.assertTrue(preview['needs_columns'])
         self.assertIsNone(preview['sku_column'])
         self.assertEqual(preview['asin_column'], 2)
-        for entry in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py', 'workflow_v34.py'):
+        for entry in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py', 'workflow_v33.py'):
             result = self.command('catalog', '--source', source, entry=entry, expect=2)
             self.assertIn('无法唯一识别 SKU 列', result['error'])
             self.assertEqual(pointer.read_bytes(), old_pointer)
@@ -4115,6 +4245,53 @@ print(json.dumps(batch))
                 self.assertIn('所选 ASIN 同时对应范围外颜色', rejected['error'])
         self.assertEqual(list(self.output.iterdir()), [])
 
+    def test_scoped_temporary_mapping_keeps_exact_punctuation_colors_separate(self):
+        rows = [('ME123-BlueGreen-S', 'B000000091'), ('ME123-Blue-Green-S', 'B000000092')]
+        report = self.report_preview('exact-punctuation-colors', rows)
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        target, other = self.root / 'selected.png', self.root / 'outside.png'
+        Image.new('RGB', (7, 5), 'blue').save(target)
+        Image.new('RGB', (7, 5), 'green').save(other)
+        target_bytes, other_bytes = target.read_bytes(), other.read_bytes()
+        sid = self.command('open', '--root', self.root)['session_id']
+        sessions = Sessions(self.workspace)
+        state = sessions.load(sid)
+        layout = [{**row, 'color': 'BlueGreen' if Path(row['source_path']) == target else 'Blue-Green', 'position': 1}
+                  for row in state['files']]
+        sessions.update(sid, {'revision': state['revision'], 'layout': layout})
+        options = ('--session', sid, '--output-root', self.output, '--color', 'BlueGreen')
+        workbook, manual = self.base / 'selected.xlsx', self.base / 'selected.json'
+
+        def write_mappings(other_asin):
+            book = Workbook()
+            book.active.append(('Seller SKU', 'Child ASIN'))
+            book.active.append(rows[0])
+            book.active.append((rows[1][0], other_asin))
+            book.save(workbook)
+            book.close()
+            manual.write_text(json.dumps({'BlueGreen': rows[0][1], 'Blue-Green': other_asin}), encoding='utf8')
+
+        write_mappings(rows[1][1])
+        expected = 'B000000091.MAIN.png'
+        for route in ('slot-run', 'run'):
+            for mapping in (workbook, manual):
+                with self.subTest(route=route, mapping=mapping.suffix):
+                    task = self.command(route, *options, '--mapping', mapping)
+                    with ZipFile(task['zip_files'][0]) as package:
+                        self.assertEqual(package.namelist(), [expected])
+                        self.assertEqual(package.read(expected), target_bytes)
+                    self.assertEqual(other.read_bytes(), other_bytes)
+
+        deliveries = set(self.output.iterdir())
+        write_mappings(rows[0][1])
+        for route in ('slot-run', 'run'):
+            for mapping in (workbook, manual):
+                with self.subTest(route=route, mapping=mapping.suffix):
+                    refused = self.command(route, *options, '--mapping', mapping, expect=2)
+                    self.assertIn('范围外颜色', refused['error'])
+        self.assertEqual(set(self.output.iterdir()), deliveries)
+        self.assertEqual(other.read_bytes(), other_bytes)
+
     def test_scoped_report_mapping_cannot_borrow_a_different_color_spelling(self):
         from session_v34 import Sessions
 
@@ -4140,17 +4317,97 @@ print(json.dumps(batch))
             self.assertEqual(archive.namelist(), ['B000000011.MAIN.png'])
             self.assertEqual(archive.read('B000000011.MAIN.png'), Path(exact['source_path']).read_bytes())
 
-    def test_explicit_sku_is_checked_for_temporary_json_mapping_too(self):
-        report = self.report_preview('two-products', [('ME123-Red-S', 'B000000011'), ('ME124-Red-S', 'B000000012')])
+    def test_temporary_json_checks_sku_and_only_the_asins_selected_for_output(self):
+        report = self.report_preview('two-products', [
+            ('ME123-Red-S', 'B000000011'), ('ME124-Red-S', 'B000000012'),
+            ('ME123-Red-M', 'B000000014'), ('ME124-Red-M', 'B000000014'),
+        ])
         self.command('report-apply', '--preview-id', report['preview_id'])
-        sid = self.open_session('Red')
+        photo = self.root / 'Red-1.jpg'
+        Image.new('RGB', (7, 5), 'red').save(photo)
+        sid = self.command('open', '--root', self.root)['session_id']
         mapping = self.base / 'temporary.json'
         mapping.write_text(json.dumps({'Red': ['B000000012']}), encoding='utf8')
+        options = ('--session', sid, '--mapping', mapping)
         for route in ('preview', 'slot-preview'):
-            args = ('--session', sid, '--mapping', mapping, '--output-root', self.output)
+            args = (*options, '--output-root', self.output)
             refused = self.command(route, *args, '--sku', 'ME124', expect=2)
             self.assertIn('临时 JSON 映射的款号与当前草稿不同', refused['error'])
-            self.command(route, *args, '--sku', 'ME123-Red-S')
+            for sku in ((), ('--sku', 'ME123-Red-S')):
+                refused = self.command(route, *args, *sku, expect=2)
+                self.assertIn('ASIN B000000012 已归属其他款号（ME124）', refused['error'])
+        for entry in ('workflow.py', 'workflow_v31.py', 'workflow_v32.py'):
+            args = () if entry == 'workflow.py' else ('--output-root', self.output)
+            refused = self.command('preview', *options, *args, entry=entry, expect=2)
+            self.assertIn('ASIN B000000012 已归属其他款号（ME124）', refused['error'])
+        self.assertFalse(list(self.output.iterdir()))
+        self.assertFalse(list((self.workspace / 'previews-v3').glob('*.json')))
+
+        mapping.write_text(json.dumps({'Red': ['B000000013', 'B000000014'], 'Blue': 'B000000012'}), encoding='utf8')
+        original = (self.root / 'Red-1.jpg').read_bytes()
+        for route in ('slot-run', 'run'):
+            done = self.command(route, *options, '--output-root', self.output, '--sku', 'ME123-Red-S')
+            with ZipFile(done['zip_files'][0]) as archive:
+                self.assertEqual(set(archive.namelist()), {'B000000013.MAIN.jpg', 'B000000014.MAIN.jpg'})
+                self.assertTrue(all(archive.read(name) == original for name in archive.namelist()))
+
+    def test_bound_legacy_package_checks_selected_json_asin_ownership(self):
+        report = self.report_preview('legacy-owners', [
+            ('ME123-Red-S', 'B000000011'), ('ME124-Red-S', 'B000000012'),
+        ])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        photo = self.root / 'Red-1.jpg'
+        Image.new('RGB', (7, 5), 'red').save(photo)
+        order = self.base / 'confirmed-v1.json'
+        order.write_text(json.dumps({
+            'format': 'glassbox-image-order', 'format_version': 1, 'kind': 'confirmed',
+            'folder_name': self.root.name, 'product': 'ME123', 'catalog_version': report['version'],
+            'unassigned': [], 'files': [{'path': photo.name, 'size': photo.stat().st_size, 'sha256': image_zip.sha256(photo)}],
+            'groups': [{'id': 'red', 'label': 'Red', 'order': [photo.name], 'excluded': [],
+                        'confirmed': True, 'confirmed_at': '2026-12-01T00:00:00Z'}],
+        }), encoding='utf8')
+        mapping = self.base / 'legacy-map.json'
+        args = ('--root', self.root, '--order', order, '--mapping', mapping)
+        mapping.write_text(json.dumps({'Red': 'B000000012'}), encoding='utf8')
+        for entry, route, output in (('workflow.py', 'package', ()), ('image_zip.py', 'check', ()),
+                                      ('image_zip.py', 'build', ('--output', self.output))):
+            refused = self.command(route, *args, *output, entry=entry, expect=2)
+            self.assertIn('ASIN B000000012 已归属其他款号（ME124）', refused['error'])
+        self.assertFalse(list(self.output.iterdir()))
+        self.assertFalse(list((self.workspace / 'tasks').glob('*/task.json')))
+
+        mapping.write_text(json.dumps({'Red': 'B000000019', 'Blue': 'B000000012'}), encoding='utf8')
+        done = self.command('package', *args, entry='workflow.py')
+        with ZipFile(Path(done['zip_output']) / done['packages'][0]['name']) as archive:
+            self.assertEqual(archive.namelist(), ['B000000019.MAIN.jpg'])
+            self.assertEqual(archive.read(archive.namelist()[0]), photo.read_bytes())
+
+    def test_json_asin_ownership_is_rechecked_before_retrying_older_failed_outputs(self):
+        report = self.report_preview('frozen-owners', [
+            ('ME123-Red-S', 'B000000011'), ('ME124-Red-S', 'B000000012'),
+        ])
+        self.command('report-apply', '--preview-id', report['preview_id'])
+        photo = self.root / 'Red-1.jpg'
+        Image.new('RGB', (7, 5), 'red').save(photo)
+        sid = self.command('open', '--root', self.root)['session_id']
+        original = photo.read_bytes()
+        for route, writer in (('preview', 'archive_stage.write_batch'), ('slot-preview', 'image_zip.write_archives')):
+            with self.subTest(route=route):
+                for asin, expected in (('B000000012', 2), ('B000000019', 0)):
+                    mapping = self.base / f'{route}-{asin}.json'
+                    mapping.write_text(json.dumps({'Red': asin}), encoding='utf8')
+                    previous = self.command(route, '--session', sid, '--output-root', self.output,
+                                            '--mapping', mapping, scripts=OLD_SCRIPTS)
+                    failed = self.fail_with_old_engine(previous, writer)
+                    retried = self.command('retry', '--task', failed['task_id'], expect=expected)
+                    if expected:
+                        self.assertIn('ASIN B000000012 已归属其他款号（ME124）', retried['error'])
+                        self.assertFalse(Path(previous['delivery_root']).exists())
+                    else:
+                        with ZipFile(retried['zip_files'][0]) as archive:
+                            self.assertEqual(archive.namelist(), ['B000000019.MAIN.jpg'])
+                            self.assertEqual(archive.read(archive.namelist()[0]), original)
+                    self.assertEqual(photo.read_bytes(), original)
 
 
 if __name__ == '__main__':

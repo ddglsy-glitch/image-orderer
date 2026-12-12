@@ -18,6 +18,7 @@ from output_mapping import confirmed_output_id
 from rename_files import export_draft
 from session_v3 import path_key
 from session_v33 import Sessions
+from task_journal import planned_session
 
 
 def context(sessions, args, order=None):
@@ -97,12 +98,28 @@ def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=No
     return image_zip.read_mapping(path), mapping_hash
 
 
-def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
+def session_status(sessions, pipeline, session_id):
+    state = sessions.load(session_id)
+    recent_tasks = []
+    links = pipeline.session_batch_links(session_id, recent_tasks=recent_tasks)
+    if unreadable := links.pop('batch_status_warnings', None):
+        known = {*state['history'], state.get('last_job'), state.get('last_output_job')}
+        related = [job_id for job_id in unreadable
+                   if job_id in known or planned_session(pipeline.tasks / job_id) == session_id]
+        if related:
+            links['batch_status_warnings'] = related
+    fields = ('session_id', 'root', 'product', 'revision', 'updated_at')
+    return {'session': {key: state.get(key) for key in fields},
+            'catalog': {'version': state.get('catalog_version')}, 'session_batches': links,
+            'recent_tasks': recent_tasks}
+
+
+def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, allow_direct_catalog=True):
     commands = {"open", "confirm-product", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve", "merge-preview", "merge-run", "suffix-preview", "suffix-run", "prep-status", "prep-undo", "slot-preview", "slot-run"}
     argv = sys.argv[1:]
     if legacy.uses_legacy_parser(argv):
-        return legacy.main(argv)
+        return legacy.main(argv, allow_direct_catalog=allow_direct_catalog)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=sorted(commands))
     parser.add_argument("--workspace", default=str(legacy.DEFAULT_WORKSPACE))
@@ -251,6 +268,8 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
             result = pipeline.preview_output(args.task)
         elif args.command == "output-package":
             result = pipeline.pack_output(args.preview_id, background=False)
+        elif args.command == "status" and args.session is not None:
+            result = session_status(sessions, pipeline, args.session)
         else:
             warnings = []
             draft_warnings = []
@@ -265,11 +284,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None):
                 result["status_warnings"] = warnings
             if draft_warnings:
                 result['recent_session_warnings'] = draft_warnings
-            if args.session:
-                require(sessions.file(args.session).is_file(), "找不到这个任务，请重新选择目录")
-                result["session_batches"] = pipeline.session_batch_links(args.session)
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 2 if result.get("status", "").endswith("failed") else 0
+        return legacy.print_execution_result(result, args.command)
     except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
         return 2

@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
+import lzma
 from functools import cached_property
 from os import fstat, fsync, link, name as os_name
 from pathlib import Path
@@ -11,6 +12,7 @@ from shutil import copyfileobj
 from tempfile import TemporaryDirectory, mkdtemp
 import uuid
 import zipfile
+import zlib
 
 import image_zip
 from image_zip import load_json, require, sha256
@@ -50,19 +52,26 @@ def split_entries(entries):
     return [[item['row'] for item in batch] for batch in image_zip.split_entries(sized)]
 
 
-def verify_zip(path, entries):
-    require(output_entry(path).is_file() and path.stat().st_size < image_zip.MAX_BYTES,
-            'ZIP 不存在、已越界或超过大小限制：' + str(path))
+def verify_zip(path, entries, *, report=False, stored=True):
+    path = output_entry(path)
+    size_error = 'ZIP 不存在、已越界或超过大小限制：' + str(path)
+    require(path.is_file(), size_error)
     try:
-        with zipfile.ZipFile(path) as archive:
-            require(archive.namelist() == [row['target'] for row in entries], '已有 ZIP 清单与本批不同')
-            for row in entries:
-                info = archive.getinfo(row['target'])
-                require(info.compress_type == zipfile.ZIP_STORED, '已有 ZIP 使用与本批不同的压缩方式')
-                require(info.file_size == row['size'], '已有 ZIP 图片大小已变化')
-                with archive.open(info) as stream:
-                    require(hashlib.file_digest(stream, 'sha256').hexdigest() == row['sha256'], '已有 ZIP 图片已变化')
-    except (zipfile.BadZipFile, EOFError, RuntimeError) as exc:
+        with _verified_file_reader(path) as (contents, info):
+            require(info.st_size < image_zip.MAX_BYTES, size_error)
+            with zipfile.ZipFile(contents) as archive:
+                require(archive.namelist() == [row['target'] for row in entries], '已有 ZIP 清单与本批不同')
+                for row in entries:
+                    member = archive.getinfo(row['target'])
+                    require(not stored or member.compress_type == zipfile.ZIP_STORED, '已有 ZIP 使用与本批不同的压缩方式')
+                    require(member.file_size == row['size'], '已有 ZIP 图片大小已变化')
+                    with archive.open(member) as stream:
+                        require(hashlib.file_digest(stream, 'sha256').hexdigest() == row['sha256'], '已有 ZIP 图片已变化')
+            if report:
+                contents.seek(0)
+                return {'name': path.name, 'images': len(entries), 'bytes': info.st_size,
+                        'sha256': hashlib.file_digest(contents, 'sha256').hexdigest()}
+    except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error, lzma.LZMAError) as exc:
         raise image_zip.InputError('已有 ZIP 无法核验：' + str(path)) from exc
 
 
@@ -270,17 +279,23 @@ def file_fingerprint(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def verified_file_receipt(path, verify):
-    """Bind a cleanup verifier's approval to the opened file and its exact bytes."""
+@contextmanager
+def _verified_file_reader(path):
     with open_stable_reader(output_entry(path)) as stream:
         info = fstat(stream.fileno())
         fingerprint = file_fingerprint(path)
-        error = '核验期间临时文件已变化，已保留：' + str(path)
+        error = '核验期间文件已变化，已保留：' + str(path)
         require(S_ISREG(info.st_mode) and local_input_path(path) == path
                 and fingerprint[:4] == (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), error)
+        yield stream, info
+        require(file_fingerprint(path) == fingerprint, error)
+
+
+def verified_file_receipt(path, verify):
+    """Bind a cleanup verifier's approval to the opened file and its exact bytes."""
+    with _verified_file_reader(path) as (stream, info):
         verify(path)
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-        require(file_fingerprint(path) == fingerprint, error)
         owned = partial_file_identity(info)
         return {'file_id': owned[:2], 'birthtime_ns': owned[2], 'size': info.st_size, 'sha256': digest}
 
@@ -306,9 +321,7 @@ def verified_delivery(folder, expected):
     actual = {path.name for path in direct_children(folder)}
     require(actual, '已有空目录无法确认归属，不能移动或覆盖')
     require(actual == set(expected), '已有 ZIP 清单与本批不同')
-    for name, entries in expected.items():
-        verify_zip(folder / name, entries)
-    return archive_report(folder, expected)
+    return [verify_zip(folder / name, entries, report=True) for name, entries in expected.items()]
 
 
 def archive_report(folder, expected):

@@ -79,6 +79,42 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertEqual(call.returncode, expect, call.stdout + call.stderr)
         return json.loads(call.stdout)
 
+    def test_broken_picture_links_stop_directory_scan_and_merge(self):
+        source = self.sources[0]
+        picture_link = source / 'Missing.PNG'
+        unrelated_link = source / 'missing.tmp'
+        directory_link = source / 'not-a-picture.png'
+        other_folder = self.base / 'unscanned directory'
+        other_folder.mkdir()
+        Image.new('RGB', (2, 3), 'green').save(other_folder / 'Red-3.png')
+        try:
+            picture_link.symlink_to('missing-file')
+            unrelated_link.symlink_to('missing-temp')
+            directory_link.symlink_to(other_folder, target_is_directory=True)
+        except OSError as exc:
+            if os.name == 'nt' and exc.winerror == 1314:
+                self.skipTest('Windows account cannot create test symlinks')
+            raise
+
+        actions = (
+            lambda: self.sessions.open_root(source),
+            lambda: self.preparation.prepare('merge', sources=self.sources, output_root=self.output),
+            lambda: self.preparation.start(self.plan['preview_id'], background=False),
+        )
+        for action in actions:
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(OSError, 'Missing.PNG'):
+                    action()
+        self.assertFalse(self.final.exists())
+        self.assertEqual(picture_link.readlink(), Path('missing-file'))
+
+        picture_link.unlink()
+        done = self.preparation.start(self.plan['preview_id'], background=False)
+        self.assertEqual(done['status'], 'merge-ready', done)
+        self.assertEqual({path.name for path in self.final.iterdir()}, {'Red-1.png', 'Red-2.png'})
+        self.assertTrue(unrelated_link.is_symlink())
+        self.assertTrue(directory_link.is_symlink())
+
     def test_preparation_rejects_blank_paths_without_selecting_the_working_directory(self):
         from contextlib import chdir
 
@@ -613,6 +649,55 @@ class MergeRecoveryTests(unittest.TestCase):
         self.assertEqual(sha256(root / 'Red-1-.png'), edited_sha)
         self.assertEqual(self.command('prep-undo', '--task', fresh['task_id'])['status'], 'undone')
         self.assertEqual(sha256(source), edited_sha)
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows case aliases')
+    def test_suffix_requires_original_relative_case_after_preview(self):
+        for boundary, root in zip(('file', 'subdirectory'), self.sources):
+            with self.subTest(boundary=boundary):
+                source, = root.iterdir()
+                folder = root / 'Camera'
+                folder.mkdir()
+                source = source.rename(folder / source.name)
+                source_id = identity(source)
+                preview = self.preparation.prepare('suffix', root=root)
+                edited = source if boundary == 'file' else folder
+                staged = edited.rename(edited.with_name('case-change-fixture'))
+                changed = staged.rename(edited.with_name(edited.name.swapcase()))
+                actual = changed if boundary == 'file' else changed / source.name
+                self.assertEqual(identity(actual), source_id)
+
+                with self.assertRaisesRegex(InputError, '名称大小写已变化'):
+                    self.preparation.start(preview['preview_id'], background=False)
+                self.assertFalse(self.preparation.task_dir(preview['task_id']).exists())
+
+                fresh = self.preparation.prepare('suffix', root=root)
+                task = self.preparation.start(fresh['preview_id'], background=False)
+                self.assertEqual(task['status'], 'renamed')
+                self.assertEqual(self.preparation.undo(task['task_id'])['status'], 'undone')
+                self.assertEqual([str(path) for path in actual.parent.iterdir()], [str(actual)])
+                self.assertEqual(identity(actual), source_id)
+
+    @unittest.skipUnless(os.name == 'nt', 'requires Windows case aliases')
+    def test_suffix_checks_case_again_before_the_first_file_move(self):
+        root = self.sources[0]
+        source, = root.iterdir()
+        source_id = identity(source)
+        preview = self.preparation.prepare('suffix', root=root)
+        edited = source.with_name(source.name.swapcase())
+
+        def editor_saves_after_the_intent(path, record):
+            durable_json(path, record)
+            if path.name == 'rename-record.json' and record['status'] == 'prepared':
+                stage = source.rename(source.with_name('case-change-fixture'))
+                stage.rename(edited)
+
+        with patch('preparation_v33.durable_json', side_effect=editor_saves_after_the_intent):
+            failed = self.preparation.start(preview['preview_id'], background=False)
+        self.assertEqual(failed['status'], 'prepare-failed')
+        self.assertIn('名称大小写已变化', failed['error'])
+        self.assertNotIn('recovery_status', failed)
+        self.assertEqual([path.name for path in root.iterdir()], [edited.name])
+        self.assertEqual(identity(edited), source_id)
 
     def test_suffix_undo_requires_its_own_frozen_record_in_every_state(self):
         plans = [self.preparation.prepare('suffix', root=root) for root in self.sources]

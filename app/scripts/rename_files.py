@@ -19,10 +19,13 @@ from tempfile import mkdtemp, mkstemp
 from image_zip import (PHOTO_EXT, REPORT_EXT, JSON_IO_LOCK, InputError, color_key, legacy_inventory_only, load_json, require, safe_source,
                        sha256, validate_order, verify_v2_positions, write_json)
 from image_validation import require_image
-from path_identity import windows_reserved_component
-from picture_move import locate_transaction_pictures, move_picture_verified, remove_empty_directory_verified, remove_file_verified
+from path_identity import local_input_path, windows_reserved_component
+from project_paths import require_private_output
+from picture_move import (locate_transaction_pictures, move_picture_verified, remove_empty_directory_verified,
+                          remove_file_verified, require_stable_picture_volume)
 from task_journal import ORIGINAL_FILE_JOURNALS, is_batch_task, require_recovered_sources, transaction
-from root_journal import state_directory, track_rename, transaction as source_transaction
+from root_journal import (register_rename_recovery, reserve_pending_rename, state_directory, track_rename,
+                          transaction as source_transaction)
 from source_scan import recursive_files
 
 
@@ -37,9 +40,12 @@ def durable_json(path, value):
     if is_batch_task(path):
         with transaction(path):
             return _durable_json(path, value)
-    _durable_json(path, value)
     if path.name in ORIGINAL_FILE_JOURNALS:
+        with reserve_pending_rename(path, value):
+            _durable_json(path, value)
         track_rename(path, value)
+    else:
+        _durable_json(path, value)
 
 
 def _file_receipt(stream):
@@ -174,7 +180,6 @@ def _publish_approved_output(source, target, receipt, previous):
 
 @contextmanager
 def protect_output(path, action, *, workspace, approved_digest):
-    from path_identity import local_input_path
     target = Path(path).absolute()
     local_input_path(target)
     with source_transaction(target.parent):
@@ -228,8 +233,10 @@ def protect_output(path, action, *, workspace, approved_digest):
 
 
 def export_draft(sessions, session_id, path):
+    require_private_output(local_input_path(path), '草稿', '.image-orderer-draft.json')
     with sessions.lock, protect_output(path, "导出草稿", workspace=sessions.workspace,
                                        approved_digest=lambda stream: _exported_draft_digest(stream, session_id)) as (target, publish):
+        require_private_output(target, '草稿', '.image-orderer-draft.json')
         value = sessions.export(sessions.load(session_id))
         _durable_json(target, value, publish=publish)
         return value
@@ -271,12 +278,12 @@ def create_owned_json(path, value):
 
 
 @contextmanager
-def atomic_text_writer(path, *, prefix, replacing=True, publish=None):
+def atomic_text_writer(path, *, prefix, replacing=True, publish=None, encoding="utf-8", newline=None):
     fd, temporary_name = mkstemp(dir=path.parent, prefix=prefix, suffix='.writing')
     temporary = Path(temporary_name)
     receipt = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as stream:
             try:
                 yield stream
                 stream.flush()
@@ -317,10 +324,10 @@ def valid_name(name):
 def require_movable_picture(path):
     # A leaf symlink is moved as a link, even though the inventory hashes its target.
     require(not S_ISLNK(path.lstat().st_mode), f"不能移动图片符号链接，请选原文件：{path}")
+    require_stable_picture_volume(path)
 
 
 def inventory(root, manifest):
-    from path_identity import local_input_path
     root = local_input_path(root)
     require(root.is_dir() and manifest.get("folder_name") == root.name, "源图片目录与清单不一致")
     require(manifest.get("kind") == "confirmed", "必须提供预览确认后导出的清单，不能使用草稿")
@@ -452,20 +459,27 @@ def _transition(root, record, record_path, destination, *, fault_after=None):
                     f"无法恢复，目标名被其他文件占用：{desired}")
 
     recovering = destination == 'old' and record['status'] in {'moving', 'needs-recovery', 'undoing'}
+    if recovering:
+        register_rename_recovery(record_path, record)
     locations = locate_transaction_pictures(entries, lambda entry: _locate(root, entry), preflight,
                                              restore=restore if recovering else None)
-    moved = 0
+    staging = []
     for i, (entry, current) in enumerate(locations):
         if current in {entry[destination], entry.get('temporary')}:
             continue
         temporary = str(PurePosixPath(current).with_name(f".__glassbox_{uuid.uuid4().hex}_{i}.tmp"))
         entry["temporary"] = temporary
-        # The durable intent covers a hard exit. In memory, distinguish it from a completed move.
+        staging.append((entry, current, temporary))
+    if staging:
+        # Recovery locates each registered original at its old, temporary or final
+        # name. Commit all new locations before moving any file, including swaps.
         durable_json(record_path, {**record, "status": "moving"})
+    for moved, (entry, current, temporary) in enumerate(staging, 1):
         try:
             _move(root, current, temporary, entry)
         except Exception:
             # Some failures are reported after the filesystem has already moved the original.
+            # Keep the original in-memory status if the first move had no effect.
             try:
                 if _matches(root / temporary, entry):
                     record["status"] = "moving"
@@ -473,8 +487,6 @@ def _transition(root, record, record_path, destination, *, fault_after=None):
                 record["status"] = "moving"  # The intent cannot yet be disproved.
             raise
         record["status"] = "moving"
-        durable_json(record_path, record)
-        moved += 1
         if fault_after == moved:
             raise OSError("Injected rename failure")
     for entry in entries:
@@ -482,7 +494,6 @@ def _transition(root, record, record_path, destination, *, fault_after=None):
         desired = entry[destination]
         if current != desired:
             _move(root, current, desired, entry)
-            durable_json(record_path, record)
     for entry in entries:
         require(_matches(root / entry[destination], entry), f"改名后校验失败：{entry[destination]}")
 

@@ -68,20 +68,21 @@ class Handler(legacy.Handler):
                     parts = url.path.split("/")
                     require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
                     task = self.server.pipeline.task(parts[3])
+                    job = local_input_path(self.server.pipeline.task_path(task["task_id"]))
                     index = int(parts[4])
                     version = parse_qs(url.query).get('version', [None])[0]
                     expected = None
                     if version:
                         folder, receipt = VersionedZipHandler.zip_delivery(self, task, version)
                         if receipt is not None or task.get('packages'):
-                            path, expected = VersionedZipHandler.zip_package(task, folder, receipt, index)
+                            path, expected = VersionedZipHandler.zip_package(task, folder, receipt, index, job)
                             require(local_input_path(path) == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
                     if expected is None:
                         # Old links and historical ordinary jobs can lack a ZIP receipt.
                         require(0 <= index < len(task.get("zip_files", [])), "本批没有该 ZIP")
                         path = local_input_path(task["zip_files"][index])
-                        expected = self.zip_receipt(task, path, index)
-                    roots = [local_input_path(self.server.pipeline.task_path(task["task_id"]))]
+                        expected = self.zip_receipt(task, path, index, job)
+                    roots = [job]
                     if task.get("delivery_root"):
                         roots.append(local_input_path(task["delivery_root"]))
                     require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")

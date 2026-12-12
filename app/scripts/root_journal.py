@@ -1,6 +1,6 @@
 """Cross-process ownership of a source folder while its drafts or files change."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import cache
 from hashlib import sha256
 import json
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import threading
 
+import source_claims
 from image_zip import InputError, load_json, require
 from path_identity import local_input_path, location_key, windows_spellings
 from task_journal import (COMPLETED_RENAME_STATES, ORIGINAL_FILE_JOURNALS, PENDING_RENAME_STATES, file_claim,
@@ -73,17 +74,25 @@ def _registration_markers(directory, journal, suffix):
     return [marker for marker in candidates if marker.is_file()] or candidates[:1]
 
 
-def track_drop(journal, root, preview_id, *, finished=False):
+def track_drop(journal, root, preview_id, *, finished=False, shared=True, stage=None, initial_record=None):
     """Publish a root reservation until drop cleanup or a draft commit is durable."""
     journal = Path(journal).resolve()
     root = Path(root).resolve()
     directory = state_directory() / 'pending-drops-v1'
     if finished and not directory.is_dir():
+        if shared:
+            source_claims.release(journal, receipt=preview_id)
         return
     from rename_files import durable_json
 
     directory.mkdir(parents=True, exist_ok=True)
     reference = {'journal': str(journal), 'root': str(root), 'preview_id': preview_id}
+    roots = [root, stage] if stage is not None else [root]
+    claim = (source_claims.reserve(journal, roots, receipt=preview_id, stage=stage)
+             if shared and not finished else nullcontext())
+    with claim:
+        if initial_record is not None:
+            durable_json(journal, initial_record)
     with registry_transaction(directory / 'index'):
         for marker in _registration_markers(directory, journal, '.drop-pending'):
             if marker.is_file():
@@ -96,6 +105,8 @@ def track_drop(journal, root, preview_id, *, finished=False):
                     marker.unlink()
             elif not finished:
                 durable_json(marker, reference)
+    if shared and finished:
+        source_claims.release(journal, receipt=preview_id)
 
 
 _RETIRED = object()
@@ -116,6 +127,8 @@ def _read_registered_marker(marker):
 
 def registered_drop_stage(path, preview_id):
     """Only a pending drop may reserve its exact scratch directory from source scans."""
+    if source_claims.registered_stage(path, preview_id):
+        return True
     directory = state_directory() / 'pending-drops-v1'
     if not directory.is_dir():
         return False
@@ -177,6 +190,18 @@ def _same_rename_reference(saved, expected):
             and {location_key(root) for root in saved['roots']} == {location_key(root) for root in expected['roots']})
 
 
+def _changes_originals(record):
+    return any(row['old'] != row['new'] for row in record['entries'])
+
+
+def reserve_pending_rename(journal, record):
+    """Check shared admission before updating the private move journal."""
+    if (source_claims.enabled() and record.get('status') in PENDING_RENAME_STATES
+            and _changes_originals(record)):
+        return source_claims.reserve(journal, rename_record_roots(record))
+    return nullcontext()
+
+
 def track_rename(path, record):
     """Register durable write-ahead evidence before source files can move."""
     status = record.get('status')
@@ -193,15 +218,28 @@ def track_rename(path, record):
                     require(_same_rename_reference(load_json(marker), reference), '改名恢复登记与记录不一致：' + str(journal))
                 else:
                     durable_json(marker, reference)
-    elif status in COMPLETED_RENAME_STATES and directory.is_dir():
+    elif status in COMPLETED_RENAME_STATES:
         try:
+            # A recovered legacy batch may have a shared claim only.
+            if source_claims.enabled() and _changes_originals(record):
+                source_claims.release(journal)
+            if not directory.is_dir():
+                return
             with registry_transaction(directory / 'index'):
                 for marker in _registration_markers(directory, journal, '.rename-pending'):
                     if marker.is_file() and _same_rename_reference(load_json(marker), _rename_reference(journal, record)):
                         marker.unlink()
-        except (OSError, ValueError, KeyError, TypeError):
+        except (InputError, OSError, ValueError, KeyError, TypeError):
             # A complete journal remains authoritative if the marker is locked.
             pass
+
+
+def register_rename_recovery(journal, record):
+    # Legacy recovery can move a staged original without writing another
+    # journal entry. Keep local evidence for retrying the shared release.
+    if source_claims.enabled() and _changes_originals(record):
+        with reserve_pending_rename(journal, record):
+            track_rename(journal, record)
 
 
 def require_no_registered_renames(workspace, roots, *, excluding=None):
@@ -209,6 +247,7 @@ def require_no_registered_renames(workspace, roots, *, excluding=None):
     if not directory.is_dir():
         return
     workspace = Path(workspace).resolve() if workspace is not None else None
+    shared_cleanup = []
     with registry_transaction(directory / 'index'):
         for marker in directory.glob('*.rename-pending'):
             try:
@@ -234,10 +273,28 @@ def require_no_registered_renames(workspace, roots, *, excluding=None):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise InputError(message + '。记录暂无法核对，请恢复记录后继续。') from exc
             require(record.get('status') in COMPLETED_RENAME_STATES, message)
-            try:
-                marker.unlink()
-            except OSError:
-                pass
+            if source_claims.enabled() and _changes_originals(record):
+                shared_cleanup.append((marker, journal, reference))
+            else:
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+    # Do not acquire the machine mutex while holding the private registry
+    # lock. Check the journal again before removing a possibly renewed claim.
+    for marker, journal, reference in shared_cleanup:
+        def finished():
+            current = load_json(journal)
+            return (current.get('status') in COMPLETED_RENAME_STATES
+                    and _same_rename_reference(reference, _rename_reference(journal, current)))
+
+        if source_claims.release(journal, confirm=finished):
+            with registry_transaction(directory / 'index'):
+                try:
+                    if marker.is_file() and finished():
+                        marker.unlink()
+                except OSError:
+                    pass
 
 
 def _lock_keys(path):

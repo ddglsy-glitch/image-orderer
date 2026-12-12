@@ -92,12 +92,12 @@ class Handler(legacy.Handler):
         return folder, receipt
 
     @staticmethod
-    def zip_package(task, folder, receipt, index):
+    def zip_package(task, folder, receipt, index, job=None):
         if receipt is None:
             files = task.get('zip_files', [])
             require(0 <= index < len(files), "本批没有该 ZIP")
             path = Path(files[index])
-            expected = legacy.Handler.zip_receipt(task, path, index)
+            expected = legacy.Handler.zip_receipt(task, path, index, job)
             if expected is None:
                 # Completed ordinary batches from before delivery receipts retained only their paths.
                 require(task.get('status') in {'packaged', 'undone'} and task.get('operation') != 'export-only'
@@ -159,11 +159,12 @@ class Handler(legacy.Handler):
                     parts = url.path.split("/")
                     require(len(parts) == 5 and parts[4].isdigit(), "无效下载标识")
                     task = self.server.pipeline.task(parts[3])
+                    job = local_input_path(self.server.pipeline.task_path(task["task_id"]))
                     index = int(parts[4])
                     folder, receipt = self.zip_delivery(task, params.get('version', [None])[0])
-                    path, expected = self.zip_package(task, folder, receipt, index)
+                    path, expected = self.zip_package(task, folder, receipt, index, job)
                     require(local_input_path(path) == path and path.is_file(), "该版本的 ZIP 已缺失或不在原交付位置")
-                    roots = [local_input_path(self.server.pipeline.task_path(task["task_id"]))]
+                    roots = [job]
                     if task.get("delivery_root"):
                         roots.append(local_input_path(task["delivery_root"]))
                     require(any(path.is_relative_to(root) for root in roots), "ZIP 超出登记输出范围")

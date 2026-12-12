@@ -13,7 +13,7 @@ import uuid
 from archive_stage import partial_file_identity
 from image_zip import InputError, PHOTO_EXT, confirmed_preview, load_json, require, sha256
 from path_identity import in_named_tree, inside_any, local_input_path, location_key, named_path, same_named_location
-from picture_move import open_stable_reader, remove_empty_directory_verified, remove_file_verified
+from picture_move import hold_directory, open_stable_reader, remove_empty_directory_verified, remove_file_verified
 from pipeline_v32 import copy_temporary_name, copy_verified
 from rename_files import durable_json
 from root_journal import track_drop
@@ -287,7 +287,7 @@ def _verify_partial_source(path, receipt, row, inputs, handles):
             and prefix.hexdigest() == receipt['sha256'], error)
 
 
-def _verify_copy_members(directory, plan, copy_file_ids, *, marker=None, complete=False):
+def _verify_copy_members(directory, plan, copy_file_ids, *, marker=None, complete=False, publication=None):
     allowed = {Path(row['destination']).name: row for row in plan['rows'] if row['copy']}
     partial_names = {name + '.partial': name for name in allowed}
     partial_names.update({copy_temporary_name(name): name for name in allowed})
@@ -317,7 +317,14 @@ def _verify_copy_members(directory, plan, copy_file_ids, *, marker=None, complet
             recorded = (copy_file_ids or {}).get(name)
             # Older drop receipts predate the creation-time check.
             require(recorded in (actual, actual[:2]), error)
-        digest = sha256(path)
+        if publication is None:
+            digest = sha256(path)
+        else:
+            # Keep the verified copy readable and prevent replacement until its draft is saved.
+            stream = publication.enter_context(open_stable_reader(path))
+            held = fstat(stream.fileno())
+            require(S_ISREG(held.st_mode) and partial_file_identity(held) == actual and held.st_size == stat.st_size, error)
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         if not partial:
             require(stat.st_size == allowed[name]['size'] and digest == allowed[name]['sha256'],
                     '补图临时内容已改变，请检查：' + str(path))
@@ -435,17 +442,20 @@ def _recover_pending(sessions, state, pending):
     journal, plan = _pending_records(sessions, pending)
     require(isinstance(plan, dict) and plan['preview_id'] == journal['preview_id'] and plan['session_id'] == state['session_id']
             and plan['root'] == state['root'], '补图恢复记录不匹配')
+    shared = not plan.get('new_copies')
     if journal.get('cleanup_complete') is True:
-        track_drop(pending, plan['root'], plan['preview_id'], finished=True)
+        track_drop(pending, plan['root'], plan['preview_id'], finished=True, shared=shared)
         pending.unlink()
         return
     lease = hold_draft_root(state, plan.get('folder_file_id')) if plan['kind'] == 'append' else nullcontext()
     with lease:
+        stage, _ = _paths_for_copy(sessions, plan, legacy='stage' not in journal)
+        track_drop(pending, plan['root'], plan['preview_id'], shared=shared, stage=stage)
         _recover_copy(sessions, state, journal, plan)
     # Once another workspace can use this directory, never inspect it again
     # as pending output, even if the process stops before removing this file.
     durable_json(pending, dict(journal, cleanup_complete=True))
-    track_drop(pending, plan['root'], plan['preview_id'], finished=True)
+    track_drop(pending, plan['root'], plan['preview_id'], finished=True, shared=shared)
     pending.unlink()
 
 
@@ -607,7 +617,7 @@ class Drops:
                 photos = _photos(inputs)
             except (FileNotFoundError, NotADirectoryError) as exc:
                 raise InputError('拖入原路径已变化，请重新拖入') from exc
-            require(list(map(str, photos)) == plan['inventory'], '拖入目录内容已变化，请重新拖入')
+            require(sorted(map(str, photos)) == sorted(plan['inventory']), '拖入目录内容已变化，请重新拖入')
             if kind == 'append' or plan.get('new_copies'):
                 if kind == 'append':
                     require(all(row['copy'] == (not in_named_tree(row['source_path'], root)) for row in plan['rows']),
@@ -649,8 +659,8 @@ class Drops:
             require(not stage.exists() and not final.exists(), '本批补图目录已被占用，请重新拖入')
             pending.parent.mkdir(parents=True, exist_ok=True)
             journal = {'preview_id': plan['preview_id'], 'stage': str(stage), 'stage_file_id': None, 'copy_file_ids': {}}
-            durable_json(pending, journal)
-            track_drop(pending, root, plan['preview_id'])
+            track_drop(pending, root, plan['preview_id'], shared=not plan.get('new_copies'), stage=stage,
+                       initial_record=journal)
 
             temporary_names = {copy_temporary_name(Path(row['destination']).name): Path(row['destination']).name
                                for row in rows if row['copy']}
@@ -658,6 +668,8 @@ class Drops:
             def record_copy(temporary, file_id):
                 journal['copy_file_ids'][temporary_names[temporary.name]] = list(file_id)
                 durable_json(pending, journal)
+        publication = ExitStack()
+        published = {}
         try:
             if copied:
                 stage.mkdir()
@@ -674,6 +686,9 @@ class Drops:
                 _verify_skipped_sources(skipped_sources, allowed)
                 require(not final.exists() and not final.is_symlink(), '本批补图目录已被占用，请重新拖入')
                 stage.rename(final)
+                publication.enter_context(hold_directory(final, journal['stage_file_id'], '补图目录归属无法确认'))
+                published = _verify_copy_members(final, plan, journal['copy_file_ids'],
+                                                 complete=True, publication=publication)
             added = []
             for source_row in rows:
                 row = dict(source_row)
@@ -681,7 +696,7 @@ class Drops:
                 if was_copied or state:
                     row['drop_origin'] = {k: row[k] for k in ('source_path', 'size', 'sha256', 'file_id')}
                 if was_copied:
-                    row.update(source_path=str(destination), file_id=identity(destination),
+                    row.update(source_path=str(destination), file_id=published[destination]['file_id'],
                                origin_relative=destination.relative_to(root).as_posix())
                 added.append(row)
             if not state:
@@ -706,6 +721,7 @@ class Drops:
                 state.setdefault('drop_receipts', []).append(plan['preview_id'])
                 s.persist(state)
         finally:
+            publication.close()
             if copied:
                 saved = load_json(s.file(sid)) if s.file(sid).exists() else {'session_id': sid, 'root': str(root)}
                 recover_pending(s, saved)

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 from shutil import copyfile
@@ -10,7 +11,8 @@ import sys
 import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
+import zlib
 
 from PIL import Image
 
@@ -485,6 +487,33 @@ class SlotPublicationTests(unittest.TestCase):
         self.assertEqual(task['status'], 'packaged', task)
         self.assert_zip_matches(task, plan)
 
+    def test_recovery_reports_zip_decoder_errors_and_preserves_deliveries(self):
+        prior_plan = self.plan()
+        prior = self.pipeline.start(prior_plan['preview_id'], background=False)
+        self.assert_zip_matches(prior, prior_plan)
+        prior_archive = Path(prior['zip_files'][0])
+        prior_digest = sha256(prior_archive)
+
+        for decoder_error in (zlib.error, lzma.LZMAError):
+            with self.subTest(decoder=decoder_error.__name__):
+                plan = self.plan()
+                run = self.worker(plan['preview_id'], 'after-publication')
+                self.assertEqual(run.returncode, 73, run.stderr)
+                archive, = Path(plan['delivery_root']).glob('*.zip')
+                before = (archive.stat().st_ino, archive.stat().st_mtime_ns, sha256(archive))
+
+                with patch.object(ZipFile, 'open', side_effect=decoder_error('synthetic ZIP decoder failure')):
+                    failed = self.pipeline.task(plan['job_id'])
+                self.assertEqual(failed['status'], 'package-failed', failed)
+                self.assertIn('已有 ZIP 无法核验', failed['error'])
+                self.assertFalse(failed.get('zip_files'))
+                self.assertEqual((archive.stat().st_ino, archive.stat().st_mtime_ns, sha256(archive)), before)
+                self.assertEqual(sha256(prior_archive), prior_digest)
+
+                recovered = self.pipeline.task(plan['job_id'])
+                self.assertEqual(recovered['status'], 'packaged', recovered)
+                self.assert_zip_matches(recovered, plan)
+
     def test_slot_preview_and_retry_recheck_unsupported_legacy_file_bytes(self):
         source = self.photos / 'Red (1).png'
         Image.new('RGB', (2, 2), 'blue').save(source, format='JPEG')
@@ -519,7 +548,7 @@ class SlotPublicationTests(unittest.TestCase):
         stage = self.stage(plan)
         stage.mkdir()
         old_package = stage / 'ME42_ASIN_01.zip'
-        with ZipFile(old_package, 'x') as archive:
+        with ZipFile(old_package, 'x', compression=ZIP_DEFLATED) as archive:
             for entry in plan['entries']:
                 archive.write(entry['source'], entry['target'])
         digest, mtime = sha256(old_package), old_package.stat().st_mtime_ns
@@ -527,6 +556,7 @@ class SlotPublicationTests(unittest.TestCase):
         self.assertEqual(task['status'], 'packaged', task.get('error'))
         received = Path(task['zip_files'][0])
         self.assertEqual((sha256(received), received.stat().st_mtime_ns), (digest, mtime))
+        self.assertEqual(task['packages'][0]['sha256'], digest)
         self.assertFalse(stage.exists())
         self.assert_zip_matches(task, plan)
 

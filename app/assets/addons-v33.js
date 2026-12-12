@@ -36,19 +36,22 @@ renderResult=function(){
  const running=['queued','running'].includes(job.status),failed=job.status.endsWith('failed'),el=$('result');el.hidden=false;el.className='result'+(failed?' error':'');
  const message=running?'正在只读生成所选图片…':failed?'输出失败：'+job.error:job.status==='images-ready'?'ASIN 图片已生成':'ZIP 已生成';
  const undo=batchUndoAction(job),retry=batchRetryAction(job);
- el.innerHTML=`<b>${esc(message)} · ${job.image_count} 张</b><p>颜色：${esc(job.colors.join('、'))}；位置：${esc(job.slots.join('、'))}。原图和排图未整理。</p>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.delivery_root)}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack">检查本批图片并生成 ZIP</button>':''}${retry?`<button data-job-action="${retry.action}">${retry.label}</button>`:''}${undo?`<button data-job-action="${undo.action}">${undo.label}</button>`:''}</div>`;
+ el.innerHTML=`<b>${esc(message)} · ${job.image_count} 张</b><p>颜色：${esc(job.colors.join('、'))}；位置：${esc(job.slots.join('、'))}。原图和排图未整理。</p>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.delivery_root)}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载${zipDownloadWarning(job,i)}</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack">检查本批图片并生成 ZIP</button>':''}${retry?`<button data-job-action="${retry.action}">${retry.label}</button>`:''}${undo?`<button data-job-action="${undo.action}">${undo.label}</button>`:''}</div>`;
 };
 function invalidatePrep(){T33.prepEpoch=(T33.prepEpoch||0)+1;T33.prepPreview=null;$('prep-execute').disabled=true;}
 function prepMode(){const merge=$('prep-mode').value==='merge';$('prep-merge-fields').hidden=!merge;$('prep-suffix-fields').hidden=merge;invalidatePrep();}
+let prepHistoryRequest = 0;
 async function prepHistory(){
+ const request=++prepHistoryRequest;
  const history=$('prep-history');
  try {
   const response=await api('/api/prep-recent?details=1');
+  if(request!==prepHistoryRequest)return;
   const {tasks,warnings}=Array.isArray(response)?{tasks:response,warnings:[]}:response;
   const list=tasks.map(t=>`<button data-prep-history="${esc(t.task_id)}">${esc(t.mode==='merge'?'合并':'后缀改名')} · ${esc(t.status)} · ${esc(t.destination)}</button>`).join('')||'<small>没有可显示的准备记录。</small>';
   history.innerHTML=list+(warnings?.length?`<p class="muted"><small>${warnings.length} 个准备批次暂时无法读取。</small></p>`:'');
  } catch(error) {
-  history.textContent='暂时无法读取最近准备批次：'+error.message;
+  if(request===prepHistoryRequest)history.textContent='暂时无法读取最近准备批次：'+error.message;
  }
 }
 function preparationRunning(task){return ['queued','running'].includes(task.status);}
@@ -133,7 +136,8 @@ async function followPreparation(pending){
   }
  }
  T33.prepPending=null;T33.prepError=null;markPreparationSync();renderPrepTask();
- await Promise.all([recent(),prepHistory()]);
+ void recent(true);
+ void prepHistory();
 }
 function showPendingPreparation(){
  if(!T33.prepPending)return false;

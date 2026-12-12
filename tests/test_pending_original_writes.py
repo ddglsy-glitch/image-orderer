@@ -18,7 +18,7 @@ from image_validation import LEGACY_ERROR
 from image_zip import InputError, load_json, sha256
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
-from rename_files import _transition as legacy_transition, apply_plan, durable_json
+from rename_files import _move as legacy_move, _transition as legacy_transition, apply_plan, durable_json, undo as legacy_undo
 from root_journal import pending_directory
 from session_v34 import Sessions
 
@@ -95,6 +95,62 @@ class PendingOriginalWriteTests(unittest.TestCase):
         self.assertTrue((self.root / temporary).is_file())
         legacy_transition(self.root, load_json(journal), journal, 'old')
         self.assertEqual(sha256(self.photo), entry['sha256'])
+
+    def test_legacy_cycles_use_one_complete_intent_and_recover_during_publication(self):
+        for interruption in (None, 'stage', 'final'):
+            with self.subTest(interruption=interruption):
+                root = self.home / ('legacy-' + str(interruption))
+                root.mkdir()
+                sources = ('Red.png', 'Blue.png', 'Green.png')
+                targets = ('RED.png', 'Green.png', 'Blue.png')
+                originals = {}
+                for name, color in zip(sources, ('red', 'blue', 'green')):
+                    path = root / name
+                    Image.new('RGB', (5, 4), color).save(path)
+                    stat = path.stat()
+                    originals[name] = (stat.st_dev, stat.st_ino, sha256(path))
+                order = {'format': 'glassbox-image-order', 'format_version': 2, 'kind': 'confirmed',
+                         'operation': 'rename-only', 'folder_name': root.name,
+                         'files': [{'path': path.name, 'size': path.stat().st_size, 'sha256': sha256(path)}
+                                   for path in root.iterdir()],
+                         'renames': [{'source': source, 'target': target} for source, target in zip(sources, targets)]}
+                job = self.home / ('job-' + str(interruption))
+                journal = job / 'rename-record.json'
+                statuses = []
+                first_move = True
+
+                def save_record(path, value):
+                    if path == journal:
+                        statuses.append(value['status'])
+                    durable_json(path, value)
+
+                def inspect_first_record(parent, old, new, entry):
+                    nonlocal first_move
+                    if first_move:
+                        first_move = False
+                        written = load_json(journal)
+                        self.assertEqual(written['status'], 'moving')
+                        self.assertTrue(all(row['temporary'] for row in written['entries']))
+                    legacy_move(parent, old, new, entry)
+                    staged = new.startswith('.__glassbox_')
+                    if interruption == ('stage' if staged else 'final'):
+                        raise SystemExit('interrupted after a completed move')
+
+                with (patch('rename_files.durable_json', side_effect=save_record),
+                      patch('rename_files._move', side_effect=inspect_first_record)):
+                    if interruption:
+                        with self.assertRaisesRegex(SystemExit, 'completed move'):
+                            apply_plan(root, order, job)
+                    else:
+                        apply_plan(root, order, job)
+                self.assertEqual(statuses, ['prepared', 'moving'] if interruption
+                                 else ['prepared', 'moving', 'applied'])
+                if not interruption:
+                    self.assertEqual({p.name: sha256(p) for p in root.iterdir()},
+                                     {target: originals[source][2] for source, target in zip(sources, targets)})
+                self.assertEqual(legacy_undo(journal)['status'], 'undone')
+                self.assertEqual({p.name: (p.stat().st_dev, p.stat().st_ino, sha256(p)) for p in root.iterdir()},
+                                 originals)
 
     def test_interrupted_organize_blocks_new_suffix_and_legacy_and_allows_own_recovery(self):
         sid = self.state['session_id']

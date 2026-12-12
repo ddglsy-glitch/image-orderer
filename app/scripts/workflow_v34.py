@@ -6,7 +6,7 @@ from workflow_v33 import main as run
 
 
 def main():
-    return run(Sessions, Pipeline, serve)
+    return run(Sessions, Pipeline, serve, allow_direct_catalog=False)
 
 
 if __name__ == '__main__':

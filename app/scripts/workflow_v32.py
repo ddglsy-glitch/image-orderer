@@ -85,8 +85,7 @@ def main():
                       "recent_tasks": recent_tasks}
             if warnings:
                 result["status_warnings"] = warnings
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 2 if result.get("status", "").endswith("failed") else 0
+        return legacy.print_execution_result(result, args.command)
     except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
         return 2

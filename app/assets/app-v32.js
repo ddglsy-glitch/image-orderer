@@ -41,6 +41,12 @@ function zipDownloadUrl(job, index) {
   const version = outputVersion(job);
   return version ? target + '?version=' + encodeURIComponent(version) : target;
 }
+function zipDownloadWarning(job, index) {
+  const unverified = job.zip_unverified?.includes(index) ??
+    !(job.packages?.length || job.ordinary_receipt_version || job.pack_receipt_version ||
+      job.pack_preview_id || job.operation === 'export-only');
+  return unverified ? ' · 历史 ZIP 未校验' : '';
+}
 function paint(color){let h=0;for(const c of color||'')h=(31*h+c.codePointAt(0))>>>0;return `hsl(${h%360} 43% 38%)`;}
 function productColors(){return Object.keys(S.catalog.products[S.session?.product]?.colors||{});}
 function distinctColorLabels(labels){
@@ -302,14 +308,31 @@ async function flushBeforeLeaving(){
   }
   return true;
 }
-async function renderRecentDrafts(card, current = () => true){
-  const response = await api('/api/recent?details=1');
-  if (!current()) return;
-  const {drafts, warnings} = Array.isArray(response) ? {drafts:response, warnings:[]} : response;
-  const history = drafts.map(card).join('') || '<small>没有可显示的最近任务。</small>';
-  $('recent').innerHTML = history + (warnings?.length ? `<p class="muted"><small>${warnings.length} 个草稿暂时无法读取。</small></p>` : '');
+let recentRequest = 0;
+async function renderRecentDrafts(card, showListError = false){
+  const request = ++recentRequest;
+  try {
+    const response = await api('/api/recent?details=1');
+    if (request !== recentRequest) return;
+    const {drafts, warnings} = Array.isArray(response) ? {drafts:response, warnings:[]} : response;
+    const history = drafts.map(card).join('') || '<small>没有可显示的最近任务。</small>';
+    $('recent').innerHTML = history + (warnings?.length ? `<p class="muted"><small>${warnings.length} 个草稿暂时无法读取。</small></p>` : '');
+  } catch (error) {
+    if (!showListError) throw error;
+    if (request !== recentRequest) return;
+    const list = $('recent');
+    let warning = list.querySelector('.recent-refresh-warning');
+    if (!warning) {
+      warning = document.createElement('small');
+      warning.className = 'recent-refresh-warning';
+      list.append(warning);
+    }
+    warning.textContent = '最近任务暂未刷新：' + error.message;
+  }
 }
-function recent(){return renderRecentDrafts(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`);}
+function recent(showListError = false) {
+  return renderRecentDrafts(row=>`<button class="recent" data-session="${esc(row.session_id)}"><b>${esc(row.product||row.root.split(/[\\/]/).pop())}</b><br><small>${esc(row.root)}</small></button>`, showListError);
+}
 async function catalogForVersion(version) {
   try { return await api('/api/catalog'+(version ? '?version='+encodeURIComponent(version) : '')); }
   catch (error) { return unavailableCatalog(error); }
@@ -377,7 +400,7 @@ async function loadSession(id, refreshLatest = true){
     if (S.session === previous) await installSession(state, previous, refreshLatest);
   } finally { busy(false); }
 }
-async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();await recent();notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
+async function openFolder(){if(S.working)return;await flush();busy(true,'请选择商品图片目录，正在读取完整路径…');try{const state=await api('/api/open-folder',{});if(state.cancelled)return;await syncCatalog(state);setSession(state);S.job=null;renderResult();void recent(true);notice(`已读取 ${state.files.length} 张图片，默认前九格，额外图片保留在各颜色下方。`);}finally{busy(false);}}
 function cardMeta(f) {
   const candidates = Array.isArray(f.color_candidates) ? f.color_candidates : [];
   const color = f.color || (candidates.length ? `待确认颜色：${candidates.join(' / ')}` : '待指定颜色');
@@ -503,7 +526,7 @@ function renderResult(){
  if(job.warning)text+=' '+job.warning;
  const jobScope=job.scope||{mode:'all',colors:[]};text+=jobScope.mode==='all'?' 本批处理全部颜色。':' 本批颜色：'+jobScope.colors.join('、')+'。';
  const undo = batchUndoAction(job), retry = batchRetryAction(job);
- el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${undo?`<button data-job-action="${undo.action}">${undo.label}</button>`:''}${retry?`<button data-job-action="${retry.action}">${retry.label}</button>`:''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
+ el.innerHTML=`<b>${esc(text)}</b>${running?'<div class="progress-bar"><i></i></div>':''}<p class="path">${esc(job.images_dir||job.zip_output||job.output||'')}</p><div class="actions">${(job.zip_files||[]).map((p,i)=>`<a href="${esc(zipDownloadUrl(job,i))}">${esc(p.split(/[\\/]/).pop())} · 下载${zipDownloadWarning(job,i)}</a>`).join('')}${!running?'<button data-job-action="open">打开输出目录</button>':''}${job.images_dir&&!running?'<button data-job-action="images">打开 ASIN 图片</button><button data-job-action="pack" class="primary">检查本批图片并生成 ZIP</button>':''}${undo?`<button data-job-action="${undo.action}">${undo.label}</button>`:''}${retry?`<button data-job-action="${retry.action}">${retry.label}</button>`:''}${job.recovery_status==='needs-recovery'?'<button data-job-action="undo">恢复中断操作</button>':''}</div>`;
 }
 
 async function preview(action, advanced = false) {
@@ -553,7 +576,7 @@ async function pollJob(task, session = S.session) {
     if (batchRunning(task)) await new Promise(resolve => setTimeout(resolve,400));
   }
   await finishBatchView(task, session);
-  await recent();
+  void recent(true);
   if (S.session?.session_id === task.session_id && task.status.endsWith('failed'))
     notice(task.error || '执行失败',true);
 }
@@ -790,7 +813,7 @@ $('result').onclick=guarded(async e=>{
       applyRetryStatus(state, latest);
       if (undoOrganize) notice('已撤销整理，原图已移回原来的文件夹并恢复原名。');
       else if (undoNaming) notice('已撤销上一次命名。');
-      await recent();
+      void recent(true);
     } finally { busy(false); }
   }
 });
@@ -803,7 +826,8 @@ async function initializePage(){
     history.replaceState(null,'',location.pathname);
     let last = null;
     try { last = window.desktopDraft ? window.desktopDraft.last('glassbox-v32-last') : localStorage.getItem('glassbox-v32-last'); } catch {}
-    const [settings, catalog, drafts] = await Promise.allSettled([api('/api/settings'),api('/api/catalog'),recent()]);
+    void recent(true);
+    const [settings, catalog] = await Promise.allSettled([api('/api/settings'),api('/api/catalog')]);
     if (S.session !== previous) return;
     const warnings = (typeof BOOT !== 'undefined' && BOOT.resumeWarning) ? [BOOT.resumeWarning] : [];
     if (settings.status === 'fulfilled') S.output_root = settings.value.output_root;
@@ -816,7 +840,6 @@ async function initializePage(){
       if (!previous) showCatalog(S.latestCatalog);
       warnings.push('默认商品报告暂时无法读取：'+catalog.reason.message);
     }
-    if (drafts.status === 'rejected') warnings.push('最近任务暂时无法读取：'+drafts.reason.message);
     if (last && !previous) {
       try { await loadSession(last, false); }
       catch (error) { warnings.push('上次草稿暂时无法打开：'+error.message); }
@@ -842,7 +865,7 @@ $('boards').addEventListener('error',e=>{
 let switchPreview=null,packPreview=null,packInspecting=false;
 async function chooseOutput(){const chosen=await api('/api/select',{kind:'output'});if(!chosen.path)return false;S.output_root=(await api('/api/output-root',{path:chosen.path})).output_root;S.preview=null;render();return true;}
 $('choose-output').onclick=guarded(chooseOutput);
-$('open-path').onclick=guarded(async()=>{if(S.working)return;await flush();busy(true,'正在读取图片目录…');try{const state=await api('/api/open-path',{path:$('input-path').value});await syncCatalog(state);setSession(state);S.job=null;renderResult();await recent();}finally{busy(false);}});
+$('open-path').onclick=guarded(async()=>{if(S.working)return;await flush();busy(true,'正在读取图片目录…');try{const state=await api('/api/open-path',{path:$('input-path').value});await syncCatalog(state);setSession(state);S.job=null;renderResult();void recent(true);}finally{busy(false);}});
 $('input-path').onkeydown=e=>{if(e.key==='Enter')$('open-path').click();};
 $('drag-behavior').onchange=e=>{remember();S.drag_behavior=e.target.value;changed();render();};
 $('generate-images').onclick=guarded(()=>preview('images'));
@@ -1022,7 +1045,7 @@ $('switch-apply').onclick=guarded(async()=>{
     await refreshRetryStatus(state);
     if (S.session === state) {
       notice('本任务已切换商品数据，图片位置保持不变。');
-      await recent();
+      void recent(true);
     }
   } finally { $('switch-apply').disabled=false; busy(false); }
 });

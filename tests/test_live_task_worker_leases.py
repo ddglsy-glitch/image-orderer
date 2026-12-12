@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ import pipeline_v3
 import pipeline_v31
 import pipeline_v32
 from pipeline_v34 import Pipeline
+from preparation_v33 import Preparation
 from session_v34 import Sessions
 from task_journal import worker_active
 
@@ -83,6 +85,53 @@ class LiveTaskWorkerLeaseTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         return json.loads(result.stdout)
+
+    def test_synchronous_cli_reports_a_live_batch_and_replays_its_completed_result(self):
+        preparation = Preparation(self.sessions, self.pipeline)
+        for command, owner, make_plan, complete in (
+            ('run', self.pipeline, lambda: self.pipeline.prepare(self.sid, 'organize'), 'organized'),
+            ('slot-run', self.pipeline.exports,
+             lambda: self.pipeline.exports.prepare(self.sid, 'images', output_root=self.output, slots=['MAIN']),
+             'images-ready'),
+            ('suffix-run', preparation,
+             lambda: preparation.prepare('suffix', root=self.original_root, suffix='-review', session_id=self.sid),
+             'renamed'),
+        ):
+            with self.subTest(command=command):
+                plan = make_plan()
+                entered, release, finished = (threading.Event() for _ in range(3))
+                original_execute = owner._execute
+                starts = []
+
+                def hold(*args, **kwargs):
+                    starts.append(True)
+                    entered.set()
+                    try:
+                        if release.wait(15):
+                            return original_execute(*args, **kwargs)
+                    finally:
+                        finished.set()
+
+                job_id = plan.get('job_id', plan.get('task_id'))
+                cli = [sys.executable, '-B', '-X', 'utf8', str(SCRIPTS / 'workflow_v34.py'), command,
+                       '--workspace', str(self.workspace), '--preview-id', plan['preview_id']]
+                with patch.object(owner, '_execute', hold):
+                    task = owner.start(plan['preview_id'])
+                    self.assertEqual(task['task_id'], job_id)
+                    try:
+                        self.assertTrue(entered.wait(10))
+                        duplicate = subprocess.run(cli, capture_output=True, encoding='utf-8', timeout=15, check=False)
+                    finally:
+                        release.set()
+                        self.assertTrue(finished.wait(15))
+                    self.assertEqual(duplicate.returncode, 2, duplicate.stdout + duplicate.stderr)
+                    self.assertEqual(json.loads(duplicate.stdout)['task_id'], job_id)
+                    self.assertEqual(json.loads(duplicate.stdout)['status'], 'queued')
+                self.assertEqual(starts, [True])
+                replay = subprocess.run(cli, capture_output=True, encoding='utf-8', timeout=15, check=False)
+                self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+                self.assertEqual(json.loads(replay.stdout)['task_id'], job_id)
+                self.assertEqual(json.loads(replay.stdout)['status'], complete)
 
     def terminal_lock(self, path, with_handles, module, condition, while_active=None):
         save = module.durable_json

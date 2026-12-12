@@ -304,10 +304,11 @@ def _sku_color_parts(sku, spu):
     if not remainder or remainder[0] not in SKU_SEPARATORS:
         return None, ()  # ME12 must not match ME123.
     segments = [s.strip() for s in remainder.lstrip(SKU_SEPARATORS).split("-") if s.strip()]
+    # The fulfillment suffix does not depend on whether the SKU names a size.
+    if len(segments) > 1 and segments[-1].upper() in {"FBA", "FBM"}:
+        segments.pop()
     if segments:
         size_index = len(segments) - 1
-        if size_index > 0 and segments[size_index].upper() in {"FBA", "FBM"}:
-            size_index -= 1
         token = re.sub(r"[ _#]", "", segments[size_index]).upper()
         single_digit_size = size_index > 0 and re.fullmatch(r"\d", token)
         if single_digit_size or token in SIZES or re.fullmatch(r"(?:X{1,5}[SL]|\d{1,2}(?:X[SL]?|[SL])|\d{2,3})", token):
@@ -579,19 +580,33 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
 
 def normalize_mapping(mapping, groups, *, other="本次未输出的颜色", legacy_color_match=False):
     require(isinstance(mapping, dict), "无效 ASIN 映射")
-    wanted = {color_key(group["label"]) for group in groups if group["order"]}
-    result, source_keys, asin_colors = {}, {}, {}
-    for label, values in mapping.items():
+    wanted = [group["label"] for group in groups if group["order"]]
+    candidates = {color_key(label): [] for label in wanted}
+    for label in mapping:
         key = color_key(label)
-        # Excel can include other colors of the same SPU; only requested colors are expanded.
-        if key not in wanted:
-            continue
-        require(key not in source_keys or source_keys[key] == label, f"映射颜色标准化后冲突：{label}")
-        source_keys[key] = label
+        if key in candidates:
+            candidates[key].append(label)
+
+    selected = {}
+    for label in wanted:
+        key = color_key(label)
+        names = candidates[key]
+        require(names, f"缺少颜色 ASIN：{label}")
+        spelling = color_spelling(label)
+        exact = [name for name in names if color_spelling(name) == spelling]
+        require(exact or legacy_color_match, f"映射颜色与排图颜色存在标点冲突，请按实际名称填写：{label}")
+        matches = exact or names
+        require(len(matches) == 1, f"映射颜色标准化后冲突：{' / '.join(matches)}")
+        require(key not in selected or selected[key] == matches[0], f"所选颜色标准化后冲突：{label}")
+        selected[key] = matches[0]
+
+    result, asin_colors = {}, {}
+    for key, label in selected.items():
+        values = mapping[label]
         if isinstance(values, str):
             values = [values]
         require(isinstance(values, list) and values, f"颜色没有 ASIN：{label}")
-        result.setdefault(key, [])
+        result[key] = []
         for value in values:
             require(isinstance(value, str), f"ASIN 应为文本：{label}")
             asin = asin_text(value)
@@ -600,15 +615,9 @@ def normalize_mapping(mapping, groups, *, other="本次未输出的颜色", lega
             asin_colors[asin] = key
             if asin not in result[key]:
                 result[key].append(asin)
-    for group in groups:
-        if group["order"]:
-            label = group["label"]
-            key = color_key(label)
-            require(key in result, f"缺少颜色 ASIN：{label}")
-            require(legacy_color_match or color_spelling(source_keys[key]) == color_spelling(label),
-                    f"映射颜色与排图颜色存在标点冲突，请按实际名称填写：{label}")
+    selected_names = set(selected.values())
     for label, values in mapping.items():
-        if color_key(label) in wanted:
+        if label in selected_names:
             continue
         if isinstance(values, str):
             values = [values]
@@ -616,7 +625,6 @@ def normalize_mapping(mapping, groups, *, other="本次未输出的颜色", lega
             require(not any(isinstance(value, str) and asin_text(value) in asin_colors for value in values),
                     f"所选 ASIN 同时对应{other}，须先核对冲突")
     return result
-
 
 def verify_v2_positions(order, positions):
     """Check each explicit or inferred slot against independently saved marks and rename targets."""
@@ -821,6 +829,18 @@ def write_archives(entries, directory, resolve_source, *, max_files=MAX_FILES, m
         raise _discard_created_archives(created, exc)
 
 
+def check_legacy_json_asins(workspace, order, plan, mapping_path):
+    product = order.get('product')
+    if product and mapping_path and Path(mapping_path).suffix.lower() == '.json':
+        from catalog_data import require_json_asin_ownership
+        from workflow import pinned_catalog
+
+        catalog, _, _ = pinned_catalog(workspace, order, optional=True)
+        if catalog is not None:
+            asins = (entry['target'].split('.', 1)[0] for entry in plan['entries'])
+            require_json_asin_ownership(catalog, product, asins)
+
+
 def legacy_package_publication(workspace, order, plan):
     product = order.get('product')
     if not product:
@@ -859,6 +879,7 @@ def build(root, order, mapping, output, *, mode="full", slots=None, numbering="s
     verify_inputs(paths, digests)
     plan = make_plan(root, order, mapping, mode, slots, numbering, selected_files=selected_files)
     if legacy_workspace is not None:
+        check_legacy_json_asins(legacy_workspace, order, plan, mapping_path)
         publication = legacy_package_publication(legacy_workspace, order, plan)
     batches = split_entries(plan["entries"], max_files, max_bytes)
     source_root = Path(plan["root"])
@@ -1019,6 +1040,7 @@ def main():
         with source_transaction(args.root):
             if args.command == "check":
                 plan = make_plan(args.root, order, mapping, args.mode, slots, args.numbering)
+                check_legacy_json_asins(args.workspace, order, plan, args.mapping)
                 legacy_package_publication(args.workspace, order, plan)
                 batches = split_entries(plan["entries"], args.max_files, args.max_bytes)
                 verify_inputs(paths, digests)

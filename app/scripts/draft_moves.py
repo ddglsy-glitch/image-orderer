@@ -216,11 +216,17 @@ def _parent_archive_path(root, path, *, include_container=False):
     return False
 
 
-def require_latest_rename(workspace, root, job_id, started, entries):
-    """A later batch may have brought the same original back to an earlier spelling."""
+def require_latest_rename(workspace, root, job_id, started, entries, *, names_only=True):
+    """Reject undo of an original changed by a later applied batch."""
     if workspace is None or not started:
         return
-    affected = {_fingerprint(row) for row in entries if Path(row['old']).name != Path(row['new']).name}
+
+    def changes_file(row):
+        if names_only:
+            return Path(row['old']).name != Path(row['new']).name
+        return row['old'] != row['new']
+
+    affected = {_fingerprint(row) for row in entries if changes_file(row)}
     if not affected:
         return
     for _, record in _committed_records(workspace, root):
@@ -231,11 +237,11 @@ def require_latest_rename(workspace, root, job_id, started, entries):
             continue
         for row in record['entries']:
             try:
-                tracked = _fingerprint(row) in affected and Path(row['old']).name != Path(row['new']).name
+                tracked = _fingerprint(row) in affected and changes_file(row)
             except (KeyError, TypeError, ValueError):
                 continue
             if tracked:
-                raise InputError(f"图片已有后续改名，请先撤销较新批次：{other or row['new']}")
+                raise InputError(f"图片已有后续移动或改名，请先撤销较新批次：{other or row['new']}")
 
 
 def _move_index(sessions, root, fingerprints):
