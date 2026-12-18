@@ -35,7 +35,7 @@ internal static class NativeDropProbe
     [DllImport("shell32.dll")] static extern IntPtr ILFindLastID(IntPtr pidl);
     [DllImport("shell32.dll")] static extern int SHCreateDataObject(IntPtr parent, uint count, IntPtr[] children, IntPtr inner, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out OleData data);
 
-    private static async Task SendShellSelection(IOleWebView target, string[] paths)
+    private static async Task SendShellSelection(IOleWebView target, string[] paths, Point point)
     {
         string parent = Path.GetDirectoryName(paths[0]);
         if (paths.Any(p => Path.GetDirectoryName(p) != parent)) throw new ArgumentException("Use sibling paths for one Shell selection");
@@ -53,7 +53,6 @@ internal static class NativeDropProbe
             Guid iid = typeof(OleData).GUID;
             Marshal.ThrowExceptionForHR(SHCreateDataObject(pidls[0], (uint)children.Length, children, IntPtr.Zero, ref iid, out data));
             uint effect = 1;
-            var point = new Point(440, 280);
             target.DragEnter(data, 1, point, ref effect);
             for (int i = 0; i < 6; i++)
             {
@@ -79,21 +78,35 @@ internal static class NativeDropProbe
             await Task.Delay(100);
         }
         string state = await core.ExecuteScriptAsync(
-            "JSON.stringify({events:window.probeEvents,errors:window.errors,notice:document.getElementById('notice')?.textContent," +
-            "dialog:document.querySelector('dialog[open]')?.id,status:typeof S==='object'?{hasSession:!!S.session,dirty:S.dirty,saved:S.saved}:null})");
+            "JSON.stringify({events:window.probeEvents,errors:window.probeError,notice:document.getElementById('notice')?.textContent," +
+            "dialog:document.querySelector('dialog[open]')?.id,status:typeof S==='object'?{hasSession:!!S.session,dirty:S.dirty,saved:S.saved}:null," +
+            "liquidation:document.getElementById('liquidation-dialog')?.open?{input:document.getElementById('liquidation-input')?.value," +
+            "error:document.getElementById('liquidation-error')?.textContent,issues:document.getElementById('liquidation-problems')?.textContent," +
+            "summary:document.getElementById('liquidation-review-summary')?.textContent}:null})");
         throw new TimeoutException("Page did not reach " + predicate + " " + state);
     }
 
-    private static async Task SendBrowserInput(CoreWebView2 core, string[] files)
+    private static async Task SendBrowserInput(CoreWebView2 core, string[] files, Point point)
     {
         var json = new JavaScriptSerializer();
         foreach (string phase in new [] {"dragEnter", "dragOver", "drop"})
         {
-            string args = json.Serialize(new {type = phase, x = 440, y = 280,
+            string args = json.Serialize(new {type = phase, x = point.X, y = point.Y,
                 data = new {items = new object[0], files = files, dragOperationsMask = 1}});
             await core.CallDevToolsProtocolMethodAsync("Input.dispatchDragEvent", args);
             await Task.Delay(100);
         }
+    }
+
+    private static async Task<Point> DropPoint(CoreWebView2 core, Dictionary<string,object> scenario)
+    {
+        if (!scenario.ContainsKey("drop_target")) return new Point(440, 280);
+        var json = new JavaScriptSerializer();
+        string target = json.Serialize(scenario["drop_target"]);
+        string bounds = await core.ExecuteScriptAsync("(() => { const box = document.getElementById(" + target +
+            ").getBoundingClientRect(); return [Math.round(box.left + box.width / 2), Math.round(box.top + box.height / 2)]; })()");
+        int[] point = json.Deserialize<int[]>(bounds);
+        return new Point(point[0], point[1]);
     }
 
     [STAThread]
@@ -148,11 +161,14 @@ internal static class NativeDropProbe
                         string[] files = ((System.Collections.IEnumerable)c["paths"]).Cast<string>().ToArray();
                         if (files.Length != 0)
                         {
-                            if (target != null) await SendShellSelection(target, files);
-                            else await SendBrowserInput(core, files);
+                            Point point = await DropPoint(core, c);
+                            if (target != null) await SendShellSelection(target, files, point);
+                            else await SendBrowserInput(core, files, point);
                         }
                         await Wait(core, (string)c["after"]);
-                        if (c.ContainsKey("advance")) await core.ExecuteScriptAsync((string)c["advance"]);
+                        if (c.ContainsKey("advance"))
+                            await core.ExecuteScriptAsync("try { " + (string)c["advance"] +
+                                "\n} catch(error) { window.probeError=String(error); }");
                         if (c.ContainsKey("done")) await Wait(core, (string)c["done"]);
                         if (c.ContainsKey("next")) await core.ExecuteScriptAsync((string)c["next"]);
                         if (c.ContainsKey("add_fixture")) {

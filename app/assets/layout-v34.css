@@ -269,7 +269,38 @@ dialog > .actions:last-child { position: sticky; bottom: -22px; background: whit
 .asin-list summary { cursor: pointer; font-size: 12px; }
 .asin-list small { display: block; max-width: 450px; }
 #prep-table .review-files { max-height: 40vh; overflow: auto; }
-.dialog-error { color: #80392c; background: #fff1eb; border-radius: 8px; padding: 8px 12px; margin-top: 10px; overflow-wrap: anywhere; white-space: pre-line; }
+.dialog-error, .liquidation-error { color: #80392c; background: #fff1eb; border-radius: 8px; padding: 8px 12px; margin-top: 10px; overflow-wrap: anywhere; white-space: pre-line; }
+
+#liquidation-dialog { width: 680px; }
+.liquidation-template {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+  padding: 12px; margin-bottom: 14px; border: 1px dashed #9dbfaf;
+  border-radius: 10px; background: #f6f9f5; overflow-wrap: anywhere;
+}
+.liquidation-template.drop-active { background: #e4f2e8; border-color: var(--green); }
+.liquidation-photo {
+  display: grid; place-items: center; flex-shrink: 0; width: 68px; height: 76px;
+  border: 1px solid var(--line); border-radius: 7px; background: #ecf0eb; overflow: hidden;
+}
+.liquidation-photo img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.liquidation-template > .actions { margin: 0 0 0 auto; }
+#liquidation-mode { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 14px; padding: 0; border: 0; }
+.liquidation-label { font-weight: 600; }
+#liquidation-mode legend { margin-bottom: 5px; padding: 0; }
+#liquidation-input { margin: 6px 0 4px; min-height: 58px; }
+.liquidation-output {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin: 14px 0 10px;
+}
+.liquidation-output button { flex-shrink: 0; }
+#liquidation-dialog .hint { margin: 0; }
+#liquidation-status, #liquidation-archives { margin-top: 10px; }
+#liquidation-groups { max-height: 31vh; overflow: auto; }
+.liquidation-asins {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 6px 12px; margin: 8px 0 10px; padding: 0 11px; list-style: none;
+}
+#liquidation-problem-list { margin: 4px 0 0; max-height: 25vh; overflow: auto; padding-left: 20px; }
 
 @media (max-width: 1180px) {
   .header, .toolbar, .actions { gap: 5px; }

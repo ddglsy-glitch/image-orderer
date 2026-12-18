@@ -1,5 +1,6 @@
 """Authenticated loopback service for the dedicated Windows drop window."""
 import argparse
+from collections import OrderedDict
 from functools import partial
 import os
 import secrets
@@ -7,6 +8,7 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import liquidation
 import local_app_v33 as previous
 from catalog_data import color_spelling
 from catalog_v31 import Reports
@@ -35,7 +37,7 @@ def session_color_keys(state):
 
 class LocalServer(previous.LocalServer):
     version = VERSION
-    resume_fallbacks = ('3.4',)
+    resume_fallbacks = ('3.5', '3.4')
     # The inherited exit route and batch admission share the pipeline guard.
     shutdown_protocol = SAFE_EXIT_PROTOCOL
 
@@ -53,11 +55,23 @@ class LocalServer(previous.LocalServer):
         self.desktop_exit_guard = threading.Lock()
         self.picker_lock = threading.Lock()
         self.zip_downloads = ZipDownloadStatus()
+        self.liquidation_thumbnails = OrderedDict()
+        self.liquidation_thumbnail_lock = threading.Lock()
         ThreadingHTTPServer.__init__(self, ('127.0.0.1', port), Handler)
         self.origin = f'http://127.0.0.1:{self.server_port}'
 
 
 class Handler(previous.Handler):
+    def liquidation_template(self, info, png):
+        # Only serve a resized, re-encoded image. Thumbnail URLs carry no local paths.
+        key = secrets.token_hex(16)
+        with self.server.liquidation_thumbnail_lock:
+            thumbnails = self.server.liquidation_thumbnails
+            thumbnails[key] = png
+            if len(thumbnails) > 24:
+                thumbnails.popitem(last=False)
+        return {**info, 'thumbnail_url': f'/api/liquidation/thumbnail/{key}'}
+
     def send_data(self, value, code=200, content_type='application/json; charset=utf-8', *, filename=None, cookie=False,
                   script_nonce=None):
         # Transport-only keys: keep saved drafts, batch signatures and exported manifests unchanged.
@@ -84,8 +98,9 @@ class Handler(previous.Handler):
     def do_GET(self):
         url = urlsplit(self.path)
         assets = {'/assets/addons-v34.js': 'text/javascript', '/assets/layout-v34.css': 'text/css',
-                  '/assets/reorder-review.js': 'text/javascript'}
-        if url.path not in {'/', '/api/health'} and url.path not in assets:
+                  '/assets/reorder-review.js': 'text/javascript', '/assets/liquidation.js': 'text/javascript'}
+        thumbnail_prefix = '/api/liquidation/thumbnail/'
+        if url.path not in {'/', '/api/health'} and url.path not in assets and not url.path.startswith(thumbnail_prefix):
             return super().do_GET()
         try:
             if url.path == '/':
@@ -96,6 +111,13 @@ class Handler(previous.Handler):
                 if url.path in assets:
                     self.send_data((previous.ASSETS / url.path.split('/')[-1]).read_bytes(),
                                    content_type=assets[url.path] + '; charset=utf-8')
+                elif url.path.startswith(thumbnail_prefix):
+                    with self.server.liquidation_thumbnail_lock:
+                        thumbnail = self.server.liquidation_thumbnails.get(url.path.removeprefix(thumbnail_prefix))
+                    if thumbnail is None:
+                        self.send_data({'error': '图片预览已过期，请重新选择图片。'}, 404)
+                    else:
+                        self.send_data(thumbnail, content_type='image/png')
                 else:
                     self.send_data(dict(version=VERSION, workspace=str(self.server.sessions.workspace), status='ok',
                                         source_fingerprint=self.server.source_fingerprint, pid=os.getpid(),
@@ -105,6 +127,9 @@ class Handler(previous.Handler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path in {'/api/liquidation/template', '/api/liquidation/select', '/api/liquidation/preview',
+                    '/api/liquidation/run', '/api/liquidation/open'}:
+            return self.post_liquidation(path.rsplit('/', 1)[-1])
         if path not in {'/api/drop/preview', '/api/drop/apply', '/api/color-key', '/api/window/ready'}:
             return super().do_POST()
         try:
@@ -129,6 +154,38 @@ class Handler(previous.Handler):
         except ReorderRequired as exc:
             self.send_data({'reorder_review': exc.review})
         except (InputError, ValueError, KeyError, TypeError, OSError) as exc:
+            self.send_data({'error': str(exc)}, 400)
+
+    def post_liquidation(self, action):
+        try:
+            self.authenticate(write=True)
+            data = self.body()
+            workspace = self.server.sessions.workspace
+            if action == 'select':
+                require(self.server.picker_lock.acquire(blocking=False), '选择窗口已经打开')
+                try:
+                    result = {'path': self.server.pick('liquidation')}
+                finally:
+                    self.server.picker_lock.release()
+            elif action == 'template':
+                result = self.liquidation_template(*liquidation.thumbnail(workspace, template=data.get('template')))
+            elif action == 'preview':
+                result = liquidation.preview(workspace, mode=data['mode'], values=data['values'],
+                                             template=data.get('template'), output_root=data.get('output_root'))
+                if result.get('preview_id'):
+                    result['template'] = self.liquidation_template(
+                        *liquidation.thumbnail(workspace, preview_id=result['preview_id']))
+            elif action == 'run':
+                return self.send_persistent(liquidation.run, workspace, data['preview_id'])
+            else:
+                directory = liquidation.finished_output(workspace, data['preview_id'])
+                if os.name == 'nt':
+                    os.startfile(str(directory))
+                result = {'path': str(directory)}
+            self.send_data(result)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
             self.send_data({'error': str(exc)}, 400)
 
 

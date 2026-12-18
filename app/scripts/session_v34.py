@@ -15,7 +15,7 @@ from session_v3 import CatalogUnavailable, DraftUnavailable, path_key, read_draf
 from session_v33 import Sessions as PreviousSessions
 from task_journal import PENDING_RENAME_STATES, planned_session, require_task_identity
 
-VERSION = '3.5.0'
+VERSION = '3.6.0'
 IMAGE_DRAFT_CACHE_SIZE = 4
 
 

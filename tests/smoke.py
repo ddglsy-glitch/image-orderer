@@ -270,6 +270,58 @@ def drop_scenarios(original, extra, report):
     ]
 
 
+def liquidation_scenarios(custom):
+    show_default = """$('liquidation-dialog').open && $('liquidation-status').hidden &&
+        $('liquidation-template-name').textContent==='默认纯白图' &&
+        $('liquidation-thumbnail').naturalWidth===124"""
+    show_custom = """$('liquidation-dialog').open && $('liquidation-status').hidden &&
+        $('liquidation-template-name').textContent===""" + json.dumps(custom.name) + """
+        && $('liquidation-thumbnail').naturalWidth===19 && !S.session"""
+    def enter(values):
+        return """(() => {
+          const field=$('liquidation-input');
+          field.value=""" + json.dumps(values) + """;
+          field.dispatchEvent(new Event('input'));
+          $('liquidation-preview').click();
+        })()"""
+    return [
+        {"label": "WEBVIEW_LIQUIDATION_DEFAULT", "paths": [],
+         "before": "!S.session && typeof externalFiles==='function'", "after": "!S.session",
+         "advance": "$('liquidation-button').click()", "done": show_default},
+        {"label": "WEBVIEW_LIQUIDATION_BLOCKS_UNKNOWN_PRODUCT", "paths": [],
+         "before": show_default, "after": show_default,
+         "advance": enter("ME1\nUNKNOWN"),
+         "done": """!$('liquidation-review').hidden && !$('liquidation-problems').hidden &&
+             $('liquidation-problem-list').textContent.includes('UNKNOWN') && $('liquidation-run').disabled""",
+         "next": "$('liquidation-back').click()"},
+        {"label": "WEBVIEW_LIQUIDATION_BATCH_REVIEW", "paths": [],
+         "before": "!$('liquidation-setup').hidden", "after": "!$('liquidation-setup').hidden",
+         "advance": enter("ME1， ME1"),
+         "done": """!$('liquidation-run').disabled && $('liquidation-review-summary').textContent.includes('36 张图片') &&
+             $('liquidation-review-summary').textContent.includes('去重 1 项') &&
+             $('liquidation-groups').textContent.includes('B087654321')""",
+         "next": "$('liquidation-run').click()"},
+        {"label": "WEBVIEW_LIQUIDATION_DEFAULT_ZIP", "paths": [],
+         "before": "!$('liquidation-result').hidden", "after": "$('liquidation-archives').children.length===1",
+         "advance": "$('liquidation-close').click(); $('liquidation-button').click()",
+         "done": show_default},
+        {"label": "SHELL_LIQUIDATION_CUSTOM_TEMPLATE", "paths": [str(custom)],
+         "drop_target": "liquidation-template", "before": show_default, "after": show_custom,
+         "advance": "$('liquidation-default-template').click()", "done": show_default},
+        {"label": "WEBVIEW_LIQUIDATION_CUSTOM_ASIN_ZIP", "paths": [str(custom)],
+         "drop_target": "liquidation-template", "before": show_default, "after": show_custom,
+         "advance": """$('liquidation-mode').querySelector('[value="asin"]').click();"""
+                    + enter("B000000001 \t b000000002"),
+         "done": """!$('liquidation-run').disabled && $('liquidation-review-summary').textContent.includes('18 张图片') &&
+             $('liquidation-groups').textContent.includes('B000000002')""",
+         "next": "$('liquidation-run').click()"},
+        {"label": "WEBVIEW_LIQUIDATION_ARCHIVES_AND_RESET", "paths": [],
+         "before": "!$('liquidation-result').hidden", "after": "$('liquidation-archives').children.length===1",
+         "advance": "$('liquidation-close').click(); $('liquidation-button').click()", "done": show_default,
+         "next": "$('liquidation-close').click()"},
+    ]
+
+
 def native_probe(project, work, origin, token, scenarios):
     scenario = work / "scenarios.json"
     scenario.write_text(json.dumps(scenarios, ensure_ascii=False), encoding="utf-8")
@@ -319,10 +371,16 @@ def run_workflow(project):
     runtime = project / ".local/runtime/server.json"
     check(not runtime.exists(), "Smoke test requires a fresh local server")
     check(not workspace.exists() or not any(workspace.iterdir()), "Smoke test requires an empty workspace")
+    default = project / ".local/templates/amazon_white_1244x1610_v02.jpg"
+    check(not default.exists(), "Smoke test requires an empty template location")
     work = Path(tempfile.mkdtemp(prefix="合成验收 ", dir=project / ".local"))
     original, extra, report, expected = fixture(work)
     output = (work / "输出 ZIP").resolve()
     output.mkdir()
+    default.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (124, 160), "white").save(default)
+    custom = work / "合成粉图.png"
+    Image.new("RGB", (19, 21), "pink").save(custom)
     cli(project, "settings", "--output-root", output)
     run_entry(project, LAUNCH, "--no-browser")
     server = json.loads(runtime.read_text(encoding="utf-8"))
@@ -332,7 +390,8 @@ def run_workflow(project):
     try:
         run_entry(project, LAUNCH, "--no-browser")
         check(json.loads(runtime.read_text(encoding="utf-8")) == server, "Repeated launcher should reuse its own service")
-        native_probe(project, work, origin, server["token"], drop_scenarios(original, extra, report))
+        native_probe(project, work, origin, server["token"],
+                     drop_scenarios(original, extra, report) + liquidation_scenarios(custom))
     except Exception:
         service_log = runtime.with_name("server.log")
         if service_log.exists():
@@ -355,6 +414,26 @@ def run_workflow(project):
                 break
             time.sleep(0.1)
         check(not runtime.exists(), "Synthetic workspace's service did not stop")
+
+    liquidation_files = list(output.glob("清算图包-*/*.zip"))
+    check(len(liquidation_files) == 2, "The desktop should publish two distinct liquidation ZIPs")
+    by_count = {}
+    for path in liquidation_files:
+        with zipfile.ZipFile(path) as archive:
+            by_count[len(archive.namelist())] = path
+    slots = ["MAIN", *(f"PT{number:02d}" for number in range(1, 9))]
+    for asins, template in [
+        (["B012345678", "B087654321", "B012345679", "B012345670"], default),
+        (["B000000001", "B000000002"], custom),
+    ]:
+        expected_liquidation = {
+            f"{asin}.{slot}{template.suffix}": sha256(template) for asin in asins for slot in slots
+        }
+        size = len(expected_liquidation)
+        check(size in by_count, f"Missing liquidation ZIP with {size} images")
+        verify_zip({"status": "packaged", "image_count": size, "zip_files": [by_count[size]]},
+                   expected_liquidation, output)
+    print("PASS verified the default white and Shell-dropped custom liquidation ZIPs")
 
     status = cli(project, "status")
     check(status["catalog"]["version"] and "ME1" in status["catalog"]["products"], "CLI could not read the GUI report")

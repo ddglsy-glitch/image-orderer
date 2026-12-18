@@ -52,7 +52,7 @@ namespace GlassBox.ImageOrderer
                 throw new ArgumentException("启动地址必须是本机图序首页");
             entry = entryPoint;
             profile = Path.GetFullPath(profileDirectory);
-            Text = "图序 3.5.0 · 独立版";
+            Text = "图序 3.6.0 · 独立版";
             Size = new Size(1380, 880);
             MinimumSize = new Size(780, 480);
             StartPosition = FormStartPosition.CenterScreen;
@@ -466,6 +466,8 @@ namespace GlassBox.ImageOrderer
         {
             if (!IsHome(args.Source) || !IsHome(core.Source))
                 return;
+            bool liquidationDrop = false;
+            string liquidationRequestId = null;
             try
             {
                 var message = json.DeserializeObject(args.WebMessageAsJson) as Dictionary<string, object>;
@@ -496,8 +498,17 @@ namespace GlassBox.ImageOrderer
                         ReceiveCloseReply(kind, message);
                     return;
                 }
-                if (!Object.Equals(kind, "glassbox-drop"))
+                liquidationDrop = Object.Equals(kind, "glassbox-liquidation-drop");
+                if (!liquidationDrop && !Object.Equals(kind, "glassbox-drop"))
                     return;
+                if (liquidationDrop)
+                {
+                    object value;
+                    Guid id;
+                    if (!message.TryGetValue("request_id", out value) || !Guid.TryParseExact(value as string, "N", out id))
+                        return;
+                    liquidationRequestId = id.ToString("N");
+                }
                 var paths = new List<string>();
                 foreach (var item in args.AdditionalObjects)
                 {
@@ -510,11 +521,19 @@ namespace GlassBox.ImageOrderer
                 }
                 if (paths.Count == 0)
                     throw new IOException("没有接收到可读取的本地路径，请重新拖入或选择目录");
-                core.PostWebMessageAsJson(json.Serialize(new {kind = "glassbox-paths", paths = paths}));
+                if (liquidationDrop && paths.Count != 1)
+                    throw new IOException("请选择一张图片作为清算图包模板");
+                core.PostWebMessageAsJson(json.Serialize(new {
+                    kind = liquidationDrop ? "glassbox-liquidation-paths" : "glassbox-paths",
+                    paths = paths, request_id = liquidationRequestId
+                }));
             }
             catch (Exception ex)
             {
-                core.PostWebMessageAsJson(json.Serialize(new {kind = "glassbox-drop-error", error = ex.Message}));
+                core.PostWebMessageAsJson(json.Serialize(new {
+                    kind = liquidationDrop ? "glassbox-liquidation-drop-error" : "glassbox-drop-error",
+                    error = ex.Message, request_id = liquidationRequestId
+                }));
             }
         }
     }

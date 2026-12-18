@@ -151,9 +151,11 @@ def session_status(sessions, pipeline, session_id):
 
 
 def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, allow_direct_catalog=True,
-         folder_opener=None):
+         folder_opener=None, enable_liquidation=False):
     commands = {"open", "confirm-product", "settings", "report-preview", "report-apply", "switch-preview", "switch-apply",
                 "preview", "run", "retry", "undo", "export", "output-preview", "output-package", "status", "serve", "merge-preview", "merge-run", "suffix-preview", "suffix-run", "prep-status", "prep-undo", "slot-preview", "slot-run"}
+    if enable_liquidation:
+        commands.update({"liquidation-preview", "liquidation-run"})
     argv = sys.argv[1:]
     if legacy.uses_legacy_parser(argv):
         return legacy.main(argv, allow_direct_catalog=allow_direct_catalog)
@@ -178,9 +180,19 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
         opening = parser.add_mutually_exclusive_group()
         opening.add_argument("--resume", action="store_true", help="open 继续同一目录上次的排图，保留空位")
         opening.add_argument("--confirm-reorder", help="open 核对重排差异后，用本次 review_id 确认新建")
+    if enable_liquidation:
+        liquidation_identifiers = parser.add_mutually_exclusive_group()
+        liquidation_identifiers.add_argument("--product", action="append", help="清算款号，可重复指定或粘贴多项")
+        liquidation_identifiers.add_argument("--asin", action="append", help="清算子 ASIN，可重复指定或粘贴多项")
+        parser.add_argument("--template", help="清算图包的自定义图片路径")
     args = parser.parse_args(argv)
     try:
         legacy.check_command_arguments(parser, args, status_filters={'task', 'session'})
+        if enable_liquidation:
+            if args.command in {"liquidation-preview", "liquidation-run"}:
+                return run_liquidation(parser, args)
+            require(all(value is None for value in (args.product, args.asin, args.template)),
+                    "--product、--asin 和 --template 只用于 liquidation-preview")
         if folder_opener is not None and (args.resume or args.confirm_reorder is not None):
             require(args.command == 'open', '--resume 和 --confirm-reorder 只用于 open')
         if args.command in {"merge-run", "suffix-run"}:
@@ -337,6 +349,23 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
     except (InputError, OSError, ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"status": "failed", "error": str(exc)}, ensure_ascii=False))
         return 2
+
+
+def run_liquidation(parser, args):
+    import liquidation
+
+    if args.command == 'liquidation-run':
+        legacy.require_frozen_preview_arguments(parser, args)
+        require(args.preview_id, 'liquidation-run 需要 --preview-id 指定已核对的清算图包预览')
+        return legacy.print_execution_result(liquidation.run(args.workspace, args.preview_id), args.command)
+    legacy.require_only_arguments(parser, args, {'product', 'asin', 'template', 'output_root'},
+                                  'liquidation-preview 不支持这些选项：')
+    require(args.product is not None or args.asin is not None, '请指定 --product 或 --asin')
+    mode, values = ('product', args.product) if args.product is not None else ('asin', args.asin)
+    result = liquidation.preview(args.workspace, mode=mode, values='\n'.join(values),
+                                 template=args.template, output_root=args.output_root)
+    legacy.print_execution_result(result, args.command)
+    return 0 if result['preview_id'] else 2
 
 
 if __name__ == "__main__":

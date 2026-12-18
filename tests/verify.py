@@ -11,7 +11,7 @@ import unittest
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
-QUICK = ('test_project_contract', 'test_cli_contract', 'test_mapping_ownership', 'test_reorder_review')
+QUICK = ('test_project_contract', 'test_cli_contract', 'test_mapping_ownership', 'test_reorder_review', 'test_liquidation')
 
 
 def main():

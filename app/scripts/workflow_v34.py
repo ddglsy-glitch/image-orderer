@@ -19,7 +19,7 @@ def open_folder(sessions, pipeline, args):
 
 
 def main():
-    return run(Sessions, Pipeline, serve, allow_direct_catalog=False, folder_opener=open_folder)
+    return run(Sessions, Pipeline, serve, allow_direct_catalog=False, folder_opener=open_folder, enable_liquidation=True)
 
 
 if __name__ == '__main__':

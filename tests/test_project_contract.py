@@ -23,6 +23,7 @@ class ProjectContractTests(unittest.TestCase):
         self.assertEqual(Pipeline.version, VERSION)
         self.assertIn(VERSION, Pipeline.supported_versions)
         self.assertIn('3.4.9', Pipeline.supported_versions)
+        self.assertIn('3.5.0', Pipeline.supported_versions)
         for file, prefix in [('README.md', '# 图序 '),
                              ('host/ImageOrderer.cs', 'Text = "图序 '),
                              ('app/assets/image-orderer-v34.html', '<title>图序 ')]:
@@ -36,6 +37,7 @@ class ProjectContractTests(unittest.TestCase):
             '.local/workspace/item.json', '.venv/pyvenv.cfg', 'work/tasks/v3-123/task.json',
             'work/sessions-v3/123/session.json', 'work/prep-tasks-v33/123/task.json',
             'work/sessions-selected-v34/123/session.json', 'work/desktop-resume/3.5.json',
+            'work/liquidation-previews/preview.json', 'out/清算图包-123/record.json',
             '本机/款号-已确认排序-2000-01-01.json', '款号-排序草稿-2000-01-01.json',
             '款号-已确认清单-2000-01-01.json', '款号-标记草稿-2000-01-01.json',
             '下载/款号-草稿.json.crdownload', '样图.png', '报告.xlsx', '图片.zip', '.env.local',

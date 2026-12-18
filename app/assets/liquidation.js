@@ -1,0 +1,284 @@
+'use strict';
+
+(() => {
+  const dialog = $('liquidation-dialog');
+  const input = $('liquidation-input');
+  const templateCard = $('liquidation-template');
+  const thumbnail = $('liquidation-thumbnail');
+  const mode = () => $('liquidation-mode').querySelector(':checked').value;
+  let phase = 'setup';
+  let working = false;
+  let template;
+  let outputRoot;
+  let plan;
+  let nativeReply;
+
+  function showError(message = '') {
+    const box = $('liquidation-error');
+    box.textContent = message;
+    box.hidden = !message;
+  }
+
+  function updateControls() {
+    const setup = phase === 'setup';
+    const review = phase === 'review';
+    const result = phase === 'result';
+    $('liquidation-title').textContent = result ? '清算图包已生成' : review ? '确认清算图包' : '清算图包';
+    templateCard.hidden = result;
+    $('liquidation-template-actions').hidden = $('liquidation-drop-tip').hidden = !setup;
+    $('liquidation-setup').hidden = !setup;
+    $('liquidation-review').hidden = !review;
+    $('liquidation-result').hidden = !result;
+    $('liquidation-preview').hidden = !setup;
+    $('liquidation-back').hidden = $('liquidation-run').hidden = !review;
+    $('liquidation-open').hidden = !result;
+    for (const id of ['close', 'back', 'open', 'select-template', 'choose-output', 'mode', 'input']) {
+      $('liquidation-' + id).disabled = working;
+    }
+    $('liquidation-default-template').disabled = working || template?.is_default === true;
+    $('liquidation-preview').disabled = working || !template || !input.value.trim();
+    $('liquidation-run').disabled = working || !plan?.preview_id;
+  }
+
+  function updateInputHint() {
+    const product = mode() === 'product';
+    $('liquidation-input-label').textContent = product ? '款号' : '子 ASIN';
+    input.placeholder = product ? '例如 A1001，每行一个款号' : '例如 B0EXAMPLE1，每行一个子 ASIN';
+    $('liquidation-input-tip').textContent = product
+      ? '按当前商品报告展开每个款号的全部子 ASIN。可直接粘贴表格，也支持空格和中英文逗号。'
+      : '仅生成你指定的子 ASIN。可直接粘贴表格，也支持空格和中英文逗号。';
+  }
+
+  function showTemplate(selected) {
+    template = selected;
+    $('liquidation-template-name').textContent = selected
+      ? (selected.is_default ? '默认纯白图' : selected.name)
+      : '尚未选定清算图片';
+    $('liquidation-template-details').textContent = selected
+      ? `${selected.width} × ${selected.height} · ${selected.format}`
+      : '';
+    if (selected?.thumbnail_url) thumbnail.src = selected.thumbnail_url;
+    else thumbnail.removeAttribute('src');
+    thumbnail.hidden = !selected?.thumbnail_url;
+  }
+
+  function showOutput(path) {
+    outputRoot = path || '';
+    $('liquidation-output-root').textContent = outputRoot || '尚未选择输出目录';
+    $('liquidation-choose-output').textContent = outputRoot ? '更改' : '选择目录';
+  }
+
+  async function operate(message, action) {
+    if (working) return;
+    working = true;
+    showError();
+    const status = $('liquidation-status');
+    status.textContent = message;
+    status.hidden = false;
+    updateControls();
+    try {
+      await action();
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      status.hidden = true;
+      working = false;
+      updateControls();
+    }
+  }
+
+  async function loadTemplate(path) {
+    showTemplate(null);
+    showTemplate(await api('/api/liquidation/template', {template:path}));
+  }
+
+  function displayReview(next) {
+    plan = next;
+    if (next.template?.thumbnail_url) showTemplate(next.template);
+    const problems = next.problems;
+    const count = next.asin_count;
+    const duplicate = next.duplicate_count ? `，输入去重 ${next.duplicate_count} 项` : '';
+    const end = count > 0
+      ? `，${next.image_count} 张图片（${problems.length ? '修正输入后重新计算 ZIP 数量' : `${next.zip_count} 个 ZIP`}）`
+      : '';
+    $('liquidation-review-summary').textContent = `识别到 ${count} 个子 ASIN${end}${duplicate}。`;
+    $('liquidation-review-output').textContent = '输出目录 ' + next.output_root;
+    const issueList = $('liquidation-problem-list');
+    issueList.replaceChildren();
+    for (const problem of problems) {
+      const row = document.createElement('li');
+      row.textContent = [problem.input, problem.message].filter(Boolean).join(' — ');
+      issueList.append(row);
+    }
+    $('liquidation-problems').hidden = !problems.length;
+    const groups = $('liquidation-groups');
+    groups.replaceChildren();
+    for (const {product, asins} of next.groups) {
+      const group = document.createElement('details');
+      group.className = 'review-group';
+      const summary = document.createElement('summary');
+      summary.textContent = `${product || '指定 ASIN'} · ${asins.length} 个子 ASIN`;
+      const members = document.createElement('ul');
+      members.className = 'liquidation-asins';
+      for (const asin of asins) {
+        const row = document.createElement('li');
+        row.textContent = asin;
+        members.append(row);
+      }
+      group.append(summary, members);
+      groups.append(group);
+    }
+    phase = 'review';
+    dialog.scrollTop = 0;
+  }
+
+  function displayResult(result) {
+    $('liquidation-result-summary').textContent =
+      `已为 ${result.asin_count} 个子 ASIN 生成 ${result.image_count} 张图片，共 ${result.zip_count} 个 ZIP。`;
+    $('liquidation-result-path').textContent = result.output_dir;
+    const archives = $('liquidation-archives');
+    archives.replaceChildren();
+    for (const archive of result.archives) {
+      const row = document.createElement('li');
+      row.textContent = `${fileName(archive.path)} · ${archive.count} 张图片`;
+      archives.append(row);
+    }
+    phase = 'result';
+    dialog.scrollTop = 0;
+  }
+
+  $('liquidation-button').onclick = async () => {
+    if (!mayReceiveDrop() || working) return;
+    phase = 'setup';
+    plan = null;
+    input.value = '';
+    $('liquidation-mode').querySelector('[value="product"]').checked = true;
+    showTemplate(null);
+    showOutput(S.output_root);
+    updateInputHint();
+    updateControls();
+    dialog.showModal();
+    await operate('正在读取默认纯白图和输出设置…', async () => {
+      const [picture, settings] = await Promise.allSettled([loadTemplate(), api('/api/settings')]);
+      const errors = [];
+      if (picture.status === 'rejected') errors.push(picture.reason.message);
+      if (settings.status === 'fulfilled') showOutput(settings.value.output_root);
+      else errors.push(settings.reason.message);
+      if (errors.length) throw Error(errors.join('\n'));
+    });
+    input.focus();
+  };
+
+  $('liquidation-mode').onchange = updateInputHint;
+  input.oninput = () => { showError(); updateControls(); };
+  $('liquidation-close').onclick = () => dialog.close();
+  $('liquidation-back').onclick = () => {
+    phase = 'setup';
+    plan = null;
+    showError();
+    updateControls();
+    input.focus();
+  };
+  dialog.addEventListener('cancel', event => { if (working) event.preventDefault(); });
+  thumbnail.onerror = () => { thumbnail.hidden = true; };
+
+  $('liquidation-select-template').onclick = () => operate('请选择一张本机图片…', async () => {
+    const chosen = await api('/api/liquidation/select', {});
+    if (chosen.path) await loadTemplate(chosen.path);
+  });
+  $('liquidation-default-template').onclick = () => operate('正在读取默认纯白图…', () => loadTemplate());
+  $('liquidation-choose-output').onclick = () => operate('请选择输出目录…', async () => {
+    if (await chooseOutput()) showOutput(S.output_root);
+  });
+  $('liquidation-preview').onclick = async () => {
+    await operate('正在核对图片、子 ASIN 和 ZIP 数量…', async () => {
+      if (!outputRoot) {
+        if (!await chooseOutput()) return;
+        showOutput(S.output_root);
+      }
+      const next = await api('/api/liquidation/preview', {
+        mode:mode(), values:input.value, output_root:outputRoot,
+        template:template.is_default ? undefined : template.path,
+      });
+      displayReview(next);
+    });
+    if (phase === 'review') {
+      $(plan.preview_id ? 'liquidation-run' : 'liquidation-back').focus();
+    }
+  };
+  $('liquidation-run').onclick = async () => {
+    await operate('正在生成并校验清算 ZIP…', async () => {
+      displayResult(await api('/api/liquidation/run', {preview_id:plan.preview_id}));
+    });
+    if (phase === 'result') $('liquidation-open').focus();
+  };
+  $('liquidation-open').onclick = () => operate('正在打开输出目录…', async () => {
+    await api('/api/liquidation/open', {preview_id:plan.preview_id});
+  });
+
+  const desktopBridge = window.chrome?.webview;
+  function overTemplate(event) {
+    return dialog.open && phase === 'setup' && !working
+      && templateCard.contains(event.target) && externalFiles(event);
+  }
+  function highlightDrop(active) {
+    templateCard.classList.toggle('drop-active', active);
+  }
+  for (const kind of ['dragenter', 'dragover']) {
+    window.addEventListener(kind, event => {
+      const active = overTemplate(event);
+      highlightDrop(active);
+      if (!active) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = 'copy';
+    }, true);
+  }
+  window.addEventListener('dragleave', event => {
+    if (!templateCard.contains(event.relatedTarget)) highlightDrop(false);
+  }, true);
+  window.addEventListener('blur', () => highlightDrop(false));
+  dialog.addEventListener('close', () => highlightDrop(false));
+
+  function desktopTemplatePaths(files) {
+    if (!desktopBridge?.postMessageWithAdditionalObjects) throw Error('请点击“更换图片”选择本机图片。');
+    const request = crypto.randomUUID().replaceAll('-', '');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        nativeReply = null;
+        reject(Error('未收到拖入图片的本机路径，请点击“更换图片”。'));
+      }, 5000);
+      function finish(error, paths) {
+        clearTimeout(timer);
+        nativeReply = null;
+        if (error) reject(Error(error));
+        else resolve(paths);
+      }
+      nativeReply = {request, finish};
+      try {
+        desktopBridge.postMessageWithAdditionalObjects({kind:'glassbox-liquidation-drop', request_id:request}, files);
+      } catch (error) {
+        finish(error.message);
+      }
+    });
+  }
+  desktopBridge?.addEventListener('message', event => {
+    const message = event.data;
+    if (!nativeReply || nativeReply.request !== message?.request_id) return;
+    if (message.kind === 'glassbox-liquidation-paths') nativeReply.finish(null, message.paths);
+    if (message.kind === 'glassbox-liquidation-drop-error') nativeReply.finish(message.error);
+  });
+  window.addEventListener('drop', event => {
+    highlightDrop(false);
+    if (!overTemplate(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const files = [...event.dataTransfer.files];
+    void operate('正在读取清算图片…', async () => {
+      if (files.length !== 1) throw Error('请一次拖入一张图片。');
+      const paths = await desktopTemplatePaths(files);
+      if (!Array.isArray(paths) || paths.length !== 1) throw Error('请从资源管理器拖入一张本机图片。');
+      await loadTemplate(paths[0]);
+    });
+  }, true);
+})();
