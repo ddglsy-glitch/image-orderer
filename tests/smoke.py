@@ -273,7 +273,8 @@ def drop_scenarios(original, extra, report):
 def liquidation_scenarios(custom):
     show_default = """$('liquidation-dialog').open && $('liquidation-status').hidden &&
         $('liquidation-template-name').textContent==='默认纯白图' &&
-        $('liquidation-thumbnail').naturalWidth===124"""
+        $('liquidation-template-details').textContent==='1244 × 1610 · JPEG' &&
+        $('liquidation-thumbnail').naturalWidth>0"""
     show_custom = """$('liquidation-dialog').open && $('liquidation-status').hidden &&
         $('liquidation-template-name').textContent===""" + json.dumps(custom.name) + """
         && $('liquidation-thumbnail').naturalWidth===19 && !S.session"""
@@ -371,14 +372,14 @@ def run_workflow(project):
     runtime = project / ".local/runtime/server.json"
     check(not runtime.exists(), "Smoke test requires a fresh local server")
     check(not workspace.exists() or not any(workspace.iterdir()), "Smoke test requires an empty workspace")
-    default = project / ".local/templates/amazon_white_1244x1610_v02.jpg"
-    check(not default.exists(), "Smoke test requires an empty template location")
+    override = project / ".local/templates/amazon_white_1244x1610_v02.jpg"
+    check(not override.exists(), "Smoke test requires an empty local template location")
+    default = project / "app/assets/liquidation-white-1244x1610.jpg"
+    check(default.is_file(), "Clean copy is missing the bundled white template")
     work = Path(tempfile.mkdtemp(prefix="合成验收 ", dir=project / ".local"))
     original, extra, report, expected = fixture(work)
     output = (work / "输出 ZIP").resolve()
     output.mkdir()
-    default.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (124, 160), "white").save(default)
     custom = work / "合成粉图.png"
     Image.new("RGB", (19, 21), "pink").save(custom)
     cli(project, "settings", "--output-root", output)
@@ -433,7 +434,7 @@ def run_workflow(project):
         check(size in by_count, f"Missing liquidation ZIP with {size} images")
         verify_zip({"status": "packaged", "image_count": size, "zip_files": [by_count[size]]},
                    expected_liquidation, output)
-    print("PASS verified the default white and Shell-dropped custom liquidation ZIPs")
+    print("PASS verified the bundled white and Shell-dropped custom liquidation ZIPs")
 
     status = cli(project, "status")
     check(status["catalog"]["version"] and "ME1" in status["catalog"]["products"], "CLI could not read the GUI report")

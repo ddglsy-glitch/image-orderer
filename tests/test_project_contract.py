@@ -34,18 +34,21 @@ class ProjectContractTests(unittest.TestCase):
         checkout = Path(self.enterContext(TemporaryDirectory()))
         shutil.copyfile(ROOT / '.gitignore', checkout / '.gitignore')
         private = {
-            '.local/workspace/item.json', '.venv/pyvenv.cfg', 'work/tasks/v3-123/task.json',
+            '.local/workspace/item.json', '.local/templates/amazon_white_1244x1610_v02.jpg',
+            '.venv/pyvenv.cfg', 'work/tasks/v3-123/task.json',
             'work/sessions-v3/123/session.json', 'work/prep-tasks-v33/123/task.json',
             'work/sessions-selected-v34/123/session.json', 'work/desktop-resume/3.5.json',
             'work/liquidation-previews/preview.json', 'out/清算图包-123/record.json',
             '本机/款号-已确认排序-2000-01-01.json', '款号-排序草稿-2000-01-01.json',
             '款号-已确认清单-2000-01-01.json', '款号-标记草稿-2000-01-01.json',
             '下载/款号-草稿.json.crdownload', '样图.png', '报告.xlsx', '图片.zip', '.env.local',
+            'app/assets/custom.jpg', 'other/liquidation-white-1244x1610.jpg',
         }
         for stem in ('款号-草稿', '款号-确认清单', '款号-按位置确认单-v5', '款号-未保存排图-查看备份',
                      'order', 'a.image-orderer-draft', 'b.image-orderer-runtime'):
             private.update('下载/' + stem + suffix for suffix in ('.json', ' (10).json'))
         visible = {'host/sdk.json', 'provenance.json', 'requirements.txt', 'rules.json',
+                   'app/assets/liquidation-white-1244x1610.jpg',
                    'docs/确认清单格式.md', 'app/assets/reorder-review.js', 'tests/test_project_contract.py'}
         env = dict(os.environ)
         subprocess.run(['git', 'init', '-q', str(checkout)], check=True, env=env)

@@ -20,13 +20,14 @@ from image_zip import (InputError, confirmed_preview, load_json, read_verified_i
 from output_mapping import hold_output_directory, output_directory_id, preview_output_id
 from path_identity import local_input_path
 from picture_move import open_stable_reader
-from project_paths import LOCAL_DIRECTORY
+from project_paths import LOCAL_DIRECTORY, PROJECT_ROOT
 from rename_files import create_owned_json, durable_json
 from session_v3 import existing_directory, slot
 from task_journal import file_claim
 
 
 DEFAULT_TEMPLATE = LOCAL_DIRECTORY / 'templates' / 'amazon_white_1244x1610_v02.jpg'
+BUNDLED_TEMPLATE = PROJECT_ROOT / 'app' / 'assets' / 'liquidation-white-1244x1610.jpg'
 SLOTS = tuple(slot(position) for position in range(1, 10))
 ASIN_PATTERN = re.compile(r'[A-Z0-9]{10}', re.ASCII)
 TITLE = '清算图包'
@@ -35,6 +36,8 @@ TITLE = '清算图包'
 def _template_snapshot(path):
     if path is None:
         source = local_input_path(DEFAULT_TEMPLATE)
+        if not source.exists():
+            source = local_input_path(BUNDLED_TEMPLATE)
     else:
         require(isinstance(path, (str, Path)), '请选择清算图片')
         value = str(path).strip().strip('"').strip()

@@ -150,6 +150,7 @@ class LiquidationTests(unittest.TestCase):
         status, default = self.request('/api/liquidation/template', {})
         self.assertEqual(status, 200, default)
         self.assertTrue(default['is_default'])
+        self.assertEqual(Path(default['path']), self.default)
         self.assertEqual((default['width'], default['height'], default['format']), (17, 23, 'JPEG'))
         status, selected = self.request('/api/liquidation/select', {})
         self.assertEqual(status, 200, selected)
@@ -238,19 +239,42 @@ class LiquidationTests(unittest.TestCase):
         self.check_archives(self.cli('liquidation-run', '--preview-id', preview['preview_id']),
                             ['B000001234'], self.custom)
 
-    def test_mislabeled_picture_is_rejected_and_custom_bmp_works_without_local_default(self):
+    def test_bundled_white_template_packages_nine_images_without_local_default(self):
+        self.default.unlink()
+        bundled = liquidation.BUNDLED_TEMPLATE
+        with Image.open(bundled) as image:
+            self.assertEqual((image.format, image.size), ('JPEG', (1244, 1610)))
+            self.assertEqual(image.convert('RGB').getextrema(), ((255, 255),) * 3)
+
+        preview = self.cli('liquidation-preview', '--asin', 'B000001234', '--output-root', self.output)
+        template = preview['template']
+        self.assertTrue(template['is_default'])
+        self.assertEqual(Path(template['path']), bundled)
+        self.assertEqual((template['width'], template['height']), (1244, 1610))
+        self.check_archives(self.cli('liquidation-run', '--preview-id', preview['preview_id']),
+                            ['B000001234'], bundled)
+
+    def test_invalid_local_default_is_reported(self):
+        self.default.write_bytes(b'invalid JPEG')
+        result = self.cli('liquidation-preview', '--asin', 'B000001234',
+                          '--output-root', self.output, expect=2)
+        self.assertIn(self.default.name, result['error'])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_mislabeled_picture_is_rejected_and_custom_bmp_works_without_defaults(self):
         wrong_extension = self.root / '文件类型不符.png'
         wrong_extension.write_bytes(self.default.read_bytes())
         self.default.unlink()
         args = ('liquidation-preview', '--asin', 'B000001234', '--output-root', self.output)
-        self.assertIn('默认纯白图', self.cli(*args, expect=2)['error'])
-        self.assertIn('扩展名', self.cli(*args, '--template', wrong_extension, expect=2)['error'])
-        self.assertEqual(list(self.output.iterdir()), [])
-        bmp = self.root / '合成自定义模板.bmp'
-        Image.new('RGB', (9, 10), 'pink').save(bmp)
-        preview = self.cli(*args, '--template', bmp)
-        self.check_archives(self.cli('liquidation-run', '--preview-id', preview['preview_id']),
-                            ['B000001234'], bmp)
+        with patch.object(liquidation, 'BUNDLED_TEMPLATE', self.root / '缺少的白图.jpg'):
+            self.assertIn('默认纯白图', self.cli(*args, expect=2)['error'])
+            self.assertIn('扩展名', self.cli(*args, '--template', wrong_extension, expect=2)['error'])
+            self.assertEqual(list(self.output.iterdir()), [])
+            bmp = self.root / '合成自定义模板.bmp'
+            Image.new('RGB', (9, 10), 'pink').save(bmp)
+            preview = self.cli(*args, '--template', bmp)
+            self.check_archives(self.cli('liquidation-run', '--preview-id', preview['preview_id']),
+                                ['B000001234'], bmp)
 
 
 if __name__ == '__main__':

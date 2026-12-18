@@ -64,6 +64,7 @@ __pycache__/
 *.[tT][xX][tT]
 !/requirements.txt
 *.jpg
+!/app/assets/liquidation-white-1244x1610.jpg
 *.jpeg
 *.png
 *.gif

@@ -69,7 +69,7 @@ description: 管理本地亚马逊图片图包：清洗 SKU/子 ASIN 报告、�
 ## 清算图包
 
 - 从首页「清算图包」开始，无需打开原图目录或草稿。按款号使用当前已启用报告的全部子 ASIN，或直接填写指定子 ASIN。多项可一行一个，也支持空格、制表符和中英文逗号。先核对识别结果、错误项、预览图片及成果目录。
-- 模板默认读取项目内 `.local/templates/amazon_white_1244x1610_v02.jpg`。可指定本次使用的 JPG、JPEG、PNG 或 BMP，按图片实际格式保留原字节。每个 ASIN 固定生成 MAIN 和 PT01–PT08。多款合并打包，沿用 ZIP 上限、拆包和内容校验。
+- 图序自带 1244 × 1610 纯白 JPEG。如项目内已有 `.local/templates/amazon_white_1244x1610_v02.jpg`，优先使用本机模板。可指定本次使用的 JPG、JPEG、PNG 或 BMP，按图片实际格式保留原字节。每个 ASIN 固定生成 MAIN 和 PT01–PT08。多款合并打包，沿用 ZIP 上限、拆包和内容校验。
 
 ```powershell
 & '.\图序CLI.cmd' liquidation-preview --product '<款号>' --product '<另一款号>' --output-root '<成果目录>'
