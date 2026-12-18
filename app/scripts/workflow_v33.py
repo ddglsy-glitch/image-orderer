@@ -183,7 +183,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
     if enable_liquidation:
         liquidation_identifiers = parser.add_mutually_exclusive_group()
         liquidation_identifiers.add_argument("--product", action="append", help="清算款号，可重复指定或粘贴多项")
-        liquidation_identifiers.add_argument("--asin", action="append", help="清算子 ASIN，可重复指定或粘贴多项")
+        liquidation_identifiers.add_argument("--asin", action="append", help="清算父体或子体 ASIN，可重复指定或粘贴多项")
         parser.add_argument("--template", help="清算图包的自定义图片路径")
     args = parser.parse_args(argv)
     try:

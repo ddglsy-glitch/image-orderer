@@ -42,11 +42,11 @@
 
   function updateInputHint() {
     const product = mode() === 'product';
-    $('liquidation-input-label').textContent = product ? '款号' : '子 ASIN';
-    input.placeholder = product ? '例如 A1001，每行一个款号' : '例如 B0EXAMPLE1，每行一个子 ASIN';
+    $('liquidation-input-label').textContent = product ? '款号' : 'ASIN';
+    input.placeholder = product ? '例如 A1001，每行一个款号' : '例如 B0EXAMPLE1，每行一个 ASIN';
     $('liquidation-input-tip').textContent = product
-      ? '按当前商品报告展开每个款号的全部子 ASIN。可直接粘贴表格，也支持空格和中英文逗号。'
-      : '仅生成你指定的子 ASIN。可直接粘贴表格，也支持空格和中英文逗号。';
+      ? '按当前商品报告查找每款的父 ASIN 和全部子 ASIN。可直接粘贴表格，也支持空格和中英文逗号。'
+      : '可输入父 ASIN 或子 ASIN，支持直接粘贴表格、空格和中英文逗号。';
   }
 
   function showTemplate(selected) {
@@ -97,11 +97,13 @@
     if (next.template?.thumbnail_url) showTemplate(next.template);
     const problems = next.problems;
     const count = next.asin_count;
+    const parentCount = new Set(next.groups.map(group => group.parent_asin).filter(Boolean)).size;
+    const roles = parentCount ? `（${parentCount} 个父 ASIN，${count - parentCount} 个子 ASIN）` : '';
     const duplicate = next.duplicate_count ? `，输入去重 ${next.duplicate_count} 项` : '';
     const end = count > 0
       ? `，${next.image_count} 张图片（${problems.length ? '修正输入后重新计算 ZIP 数量' : `${next.zip_count} 个 ZIP`}）`
       : '';
-    $('liquidation-review-summary').textContent = `识别到 ${count} 个子 ASIN${end}${duplicate}。`;
+    $('liquidation-review-summary').textContent = `识别到 ${count} 个 ASIN${roles}${end}${duplicate}。`;
     $('liquidation-review-output').textContent = '输出目录 ' + next.output_root;
     const issueList = $('liquidation-problem-list');
     issueList.replaceChildren();
@@ -113,14 +115,17 @@
     $('liquidation-problems').hidden = !problems.length;
     const groups = $('liquidation-groups');
     groups.replaceChildren();
-    for (const {product, asins} of next.groups) {
+    for (const {product, asins, parent_asin: parentAsin} of next.groups) {
       const group = document.createElement('details');
       group.className = 'review-group';
       const summary = document.createElement('summary');
-      summary.textContent = `${product || '指定 ASIN'} · ${asins.length} 个子 ASIN`;
+      const listedAsins = asins.filter(asin => asin !== parentAsin);
+      summary.textContent = parentAsin
+        ? `${product} · 父 ASIN ${parentAsin} · ${listedAsins.length} 个子 ASIN`
+        : `${product || '指定 ASIN'} · ${listedAsins.length} 个 ASIN`;
       const members = document.createElement('ul');
       members.className = 'liquidation-asins';
-      for (const asin of asins) {
+      for (const asin of listedAsins) {
         const row = document.createElement('li');
         row.textContent = asin;
         members.append(row);
@@ -134,7 +139,7 @@
 
   function displayResult(result) {
     $('liquidation-result-summary').textContent =
-      `已为 ${result.asin_count} 个子 ASIN 生成 ${result.image_count} 张图片，共 ${result.zip_count} 个 ZIP。`;
+      `已为 ${result.asin_count} 个 ASIN 生成 ${result.image_count} 张图片，共 ${result.zip_count} 个 ZIP。`;
     $('liquidation-result-path').textContent = result.output_dir;
     const archives = $('liquidation-archives');
     archives.replaceChildren();
@@ -191,7 +196,7 @@
     if (await chooseOutput()) showOutput(S.output_root);
   });
   $('liquidation-preview').onclick = async () => {
-    await operate('正在核对图片、子 ASIN 和 ZIP 数量…', async () => {
+    await operate('正在核对图片、ASIN 和 ZIP 数量…', async () => {
       if (!outputRoot) {
         if (!await chooseOutput()) return;
         showOutput(S.output_root);

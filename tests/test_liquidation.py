@@ -23,10 +23,13 @@ import workflow_v34
 
 SLOTS = ['MAIN', *(f'PT{number:02d}' for number in range(1, 9))]
 REPORT_ROWS = [
+    ('AA1', 'B000000010'),
     ('AA1-Red-S', 'B000000011'),
     ('AA1-Red-M', 'B000000012'),
     ('AA1-Blue-S', 'B000000013'),
+    ('BB2', 'B000000020'),
     ('BB2-Black-S', 'B000000021'),
+    ('ZZ9', 'B000000090'),
     ('ZZ9-White-S', 'B000000091'),
 ]
 
@@ -53,9 +56,9 @@ class LiquidationTests(unittest.TestCase):
         self.assertEqual(status, expect, output.getvalue()[:1200])
         return json.loads(output.getvalue())
 
-    def activate_report(self, rows=REPORT_ROWS):
+    def activate_report(self, rows=REPORT_ROWS, *, asin_header='child-asin'):
         report = self.root / '合成商品报告.csv'
-        report.write_text('seller-sku,child-asin,parent-asin\n' + '\n'.join(
+        report.write_text(f'seller-sku,{asin_header},parent-asin\n' + '\n'.join(
             f'{sku},{asin},B000000999' for sku, asin in rows
         ), encoding='utf-8')
         preview = self.cli('report-preview', '--source', report)
@@ -110,7 +113,7 @@ class LiquidationTests(unittest.TestCase):
         self.assertEqual(observed_names, expected_names)
         self.assertEqual({path.suffix for path in delivery.iterdir()}, {'.zip'})
 
-    def test_cli_multiline_products_zip_every_child_and_preserve_current_draft(self):
+    def test_cli_multiline_products_zip_parents_and_children_and_preserve_current_draft(self):
         self.activate_report()
         self.cli('settings', '--output-root', self.output)
         original = self.root / 'AA1'
@@ -126,18 +129,46 @@ class LiquidationTests(unittest.TestCase):
         self.assertEqual(preview['problems'], [])
         self.assertEqual(preview['slots'], SLOTS)
         self.assertEqual(preview['duplicate_count'], 1)
-        self.assertEqual(preview['image_count'], 36)
+        self.assertEqual(preview['image_count'], 54)
         self.assertTrue(preview['template']['is_default'])
-        self.assertEqual(
-            {group['product']: set(group['asins']) for group in preview['groups']},
-            {'AA1': {'B000000011', 'B000000012', 'B000000013'}, 'BB2': {'B000000021'}},
-        )
+        self.assertEqual(preview['groups'], [
+            {'product': 'AA1', 'parent_asin': 'B000000010',
+             'asins': ['B000000010', 'B000000011', 'B000000012', 'B000000013']},
+            {'product': 'BB2', 'parent_asin': 'B000000020', 'asins': ['B000000020', 'B000000021']},
+        ])
         self.assertEqual(list(self.output.iterdir()), [])
 
         result = self.cli('liquidation-run', '--preview-id', preview['preview_id'])
-        self.check_archives(result, ['B000000011', 'B000000012', 'B000000013', 'B000000021'], self.default)
+        self.check_archives(result, ['B000000010', 'B000000011', 'B000000012', 'B000000013',
+                                     'B000000020', 'B000000021'], self.default)
         self.assertEqual({path.name: path.read_bytes() for path in original.iterdir()}, {picture.name: before})
         self.assertEqual(draft_file.read_bytes(), saved_draft)
+
+        ordinary = self.cli('slot-preview', '--session', session_id, '--slot', 'MAIN', '--color', 'Red',
+                            '--output-root', self.output)
+        task = self.cli('slot-run', '--preview-id', ordinary['preview_id'])
+        with ZipFile(task['zip_files'][0]) as archive:
+            self.assertEqual(set(archive.namelist()), {'B000000011.MAIN.jpg', 'B000000012.MAIN.jpg'})
+            self.assertTrue(all(archive.read(name) == before for name in archive.namelist()))
+
+    def test_http_product_liquidation_packages_225_images_for_one_parent_and_24_children(self):
+        parent = 'B000000200'
+        children = [f'B{number:09d}' for number in range(201, 225)]
+        rows = [(f'CC3-Red-{size}', asin) for size, asin in zip(range(20, 44), children, strict=True)]
+        self.activate_report([*rows, ('CC3', parent)], asin_header='asin1')
+        self.start_server()
+        status, preview = self.request('/api/liquidation/preview', {
+            'mode': 'product', 'values': 'CC3', 'output_root': str(self.output),
+        })
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview['problems'], [])
+        self.assertEqual(preview['groups'], [{'product': 'CC3', 'parent_asin': parent,
+                                              'asins': [parent, *children]}])
+        self.assertEqual(preview['asin_count'], 25)
+        self.assertEqual(preview['image_count'], 225)
+        status, result = self.request('/api/liquidation/run', {'preview_id': preview['preview_id']})
+        self.assertEqual(status, 200, result)
+        self.check_archives(result, [parent, *children], self.default)
 
     def test_manual_asins_and_custom_picture_work_through_cli_web_handoff_without_report(self):
         picker_calls = []
@@ -176,6 +207,7 @@ class LiquidationTests(unittest.TestCase):
                            '--asin', 'B000001234', '--template', self.custom, '--output-root', self.output)
         self.assertEqual(preview['duplicate_count'], 1)
         self.assertEqual(preview['asin_count'], 2)
+        self.assertEqual(preview['groups'], [{'product': None, 'asins': ['B000001234', 'B000005678']}])
         self.assertFalse(preview['template']['is_default'])
         status, denied = self.request('/api/liquidation/run', authenticated=False)
         self.assertEqual(status, 400)
@@ -218,6 +250,58 @@ class LiquidationTests(unittest.TestCase):
         self.assertEqual(status, 200, invalid)
         self.assertFalse(invalid.get('preview_id'))
         self.assertEqual(invalid['problems'], bad['problems'])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_product_liquidation_blocks_missing_or_conflicting_parent_and_unresolved_child(self):
+        variants = [('AA1-Red-S', 'B000000011'), ('BB2', 'B000000020'), ('BB2-Black-S', 'B000000021')]
+        for parent_and_problem_rows, message in (
+            ([], '父体'),
+            ([('AA1', 'B000000010'), ('AA1', 'B000000018')], '父体'),
+            ([('AA1', 'B000000011')], '父体'),
+            ([('AA1', 'B000000010'), ('AA1-L', 'B000000019')], '无法确认归属的 SKU'),
+        ):
+            with self.subTest(rows=parent_and_problem_rows):
+                self.activate_report([*variants, *parent_and_problem_rows], asin_header='asin1')
+                preview = self.cli('liquidation-preview', '--product', 'AA1 BB2',
+                                   '--output-root', self.output, expect=2)
+                self.assertIsNone(preview['preview_id'])
+                self.assertEqual([issue['input'] for issue in preview['problems']], ['AA1'])
+                self.assertIn(message, preview['problems'][0]['message'])
+                self.assertEqual([group['product'] for group in preview['groups']], ['BB2'])
+                self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_incremental_conflicts_do_not_publish_an_ambiguous_parent(self):
+        delta = self.root / '增量商品报告.csv'
+        for conflicts in (
+            [('AA1-Blue-M', 'B000000010'), ('AA1-Blue-M', 'B000000018')],
+            [('AA1', 'B000000018')],
+        ):
+            with self.subTest(conflicts=conflicts):
+                self.activate_report()
+                delta.write_text('seller-sku,asin1\nBB2-Black-S,B000000022\n' + '\n'.join(
+                    f'{sku},{asin}' for sku, asin in conflicts), encoding='utf-8')
+                self.cli('catalog', '--incremental', '--source', delta)
+                preview = self.cli('liquidation-preview', '--product', 'AA1 BB2',
+                                   '--output-root', self.output, expect=2)
+                self.assertIsNone(preview['preview_id'])
+                self.assertEqual([issue['input'] for issue in preview['problems']], ['AA1'])
+                self.assertIn('父体', preview['problems'][0]['message'])
+                self.assertEqual([group['product'] for group in preview['groups']], ['BB2'])
+
+    def test_pending_legacy_product_preview_requires_a_fresh_preview_with_the_parent(self):
+        self.activate_report()
+        preview = self.cli('liquidation-preview', '--product', 'AA1', '--output-root', self.output)
+        preview_id = preview['preview_id']
+        record = self.workspace / 'liquidation-previews' / preview_id / 'preview.json'
+        legacy = json.loads(record.read_text(encoding='utf-8'))
+        group = legacy['groups'][0]
+        group['asins'].remove(group.pop('parent_asin'))
+        legacy['asin_count'] = len(group['asins'])
+        legacy['image_count'] = len(group['asins']) * len(SLOTS)
+        record.write_text(json.dumps(legacy, ensure_ascii=False), encoding='utf-8')
+
+        result = self.cli('liquidation-run', '--preview-id', preview_id, expect=2)
+        self.assertIn('请重新预览', result['error'])
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_mutated_template_or_changed_report_requires_a_fresh_preview(self):

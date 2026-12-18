@@ -152,6 +152,7 @@ def fixture(base):
     sheet = Workbook()
     sheet.active.append(["seller-sku", "asin1"])
     for pair in [
+        ("ME1", "B012345688"),
         ("ME1-Red-S", "B012345678"), ("ME1-Red-M", "B087654321"),
         ("ME1-Blue-S", "B012345679"), ("ME1-Green-S", "B012345670"),
     ]:
@@ -298,8 +299,10 @@ def liquidation_scenarios(custom):
         {"label": "WEBVIEW_LIQUIDATION_BATCH_REVIEW", "paths": [],
          "before": "!$('liquidation-setup').hidden", "after": "!$('liquidation-setup').hidden",
          "advance": enter("ME1， ME1"),
-         "done": """!$('liquidation-run').disabled && $('liquidation-review-summary').textContent.includes('36 张图片') &&
+         "done": """!$('liquidation-run').disabled && $('liquidation-review-summary').textContent.includes('45 张图片') &&
+             $('liquidation-review-summary').textContent.includes('1 个父 ASIN，4 个子 ASIN') &&
              $('liquidation-review-summary').textContent.includes('去重 1 项') &&
+             $('liquidation-groups').textContent.includes('父 ASIN B012345688') &&
              $('liquidation-groups').textContent.includes('B087654321')""",
          "next": "$('liquidation-run').click()"},
         {"label": "WEBVIEW_LIQUIDATION_DEFAULT_ZIP", "paths": [],
@@ -424,7 +427,7 @@ def run_workflow(project):
             by_count[len(archive.namelist())] = path
     slots = ["MAIN", *(f"PT{number:02d}" for number in range(1, 9))]
     for asins, template in [
-        (["B012345678", "B087654321", "B012345679", "B012345670"], default),
+        (["B012345688", "B012345678", "B087654321", "B012345679", "B012345670"], default),
         (["B000000001", "B000000002"], custom),
     ]:
         expected_liquidation = {
