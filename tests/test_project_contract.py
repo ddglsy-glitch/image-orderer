@@ -24,7 +24,7 @@ class ProjectContractTests(unittest.TestCase):
         self.assertIn(VERSION, Pipeline.supported_versions)
         self.assertIn('3.4.9', Pipeline.supported_versions)
         self.assertIn('3.5.0', Pipeline.supported_versions)
-        for file, prefix in [('README.md', '# 图序 '),
+        for file, prefix in [('docs/usage.md', '# 图序 '),
                              ('host/ImageOrderer.cs', 'Text = "图序 '),
                              ('app/assets/image-orderer-v34.html', '<title>图序 ')]:
             with self.subTest(file=file):

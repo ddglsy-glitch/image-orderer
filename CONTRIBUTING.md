@@ -24,7 +24,7 @@
 2. 新增或修改映射规则时，同时验证 JSON、XLSX、普通生成、按位置生成。测试正确值、冲突值、未收录值和范围外的无关冲突。覆盖先预览再改动文件、失败后重试和检查成品后再打包。
 3. 预览期间保存用户实际确认的范围和来源。执行前复查身份、内容、修订号和目标。若修改使旧预览无法安全复用，检查 `output_mapping.OUTPUT_PREVIEW_REVISION` 及旧批次校验。程序版本、预览修订和清单 `format_version` 分别管理。若改动直接影响清洗结果，检查 `catalog_data.CLEANER_SCHEMA`。若还影响增量合并，检查 `INCREMENTAL_SCHEMA`。这两个值参与报告版本计算，保留旧快照，避免覆盖历史记录。
 4. 修改文件操作还要测试进程中断、后续恢复、目标被占用和重复执行。同一份原图的并发写入要使用现有锁和批次记录。撤销命名后，已发布的成品仍应能核验。
-5. 升级时同步 `session_v34.VERSION`、`provenance.json`、窗口标题、帮助、README 和项目 Skill。保留已支持的旧批次版本，检查跨版本继续任务和「结束本次」。`test_project_contract.py` 会核对应用版本和 Git 忽略规则。
+5. 升级时同步 `session_v34.VERSION`、`provenance.json`、窗口标题、帮助、[使用指南](docs/usage.md)和项目 Skill。保留已支持的旧批次版本，检查跨版本继续任务和「结束本次」。`test_project_contract.py` 会核对应用版本和 Git 忽略规则。
 
 ## 在本地验收
 
