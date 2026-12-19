@@ -369,6 +369,8 @@ class Pipeline(LegacyPipeline):
                     'zip_files':[],'worker_pid':os.getpid(),'scope':plan['scope'],
                     'handled_colors':plan['handled_colors'],'untouched_colors':plan['untouched_colors'],
                     'selected_images':selected,'extra_images':len(handled) - selected}
+            if plan['action'] == 'package':
+                task.update(asin_count=plan['asin_count'], pending_count=plan.get('pending_count', 0))
             job.mkdir(exist_ok=True)
             return self._queue_ordinary_batch(plan, task, confirmed, background=background)
 

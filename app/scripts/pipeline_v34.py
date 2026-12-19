@@ -8,6 +8,7 @@ from pipeline_v33 import Pipeline as PreviousPipeline
 from scope_v32 import includes, signature
 from session_v31 import content_signature as legacy_signature
 from session_v34 import VERSION
+import sku_review
 
 
 COLOR_RETRY_VERSIONS = {'3.3.1', '3.4.0', '3.4.1'}
@@ -15,6 +16,15 @@ ORDINARY_COLOR_RETRY_VERSIONS = COLOR_RETRY_VERSIONS | {'3.2.1'}
 
 
 class CompatibleSlotExport(SlotExport):
+    def prepare(self, session_id, action='package', **options):
+        with self.sessions.lock:
+            sku_review.use_saved(self.pipeline, session_id, options, by_slot=True)
+            return super().prepare(session_id, action, **options)
+
+    def validate(self, plan, *, retry=False):
+        sku_review.validate_review(self.sessions, plan)
+        return super().validate(plan, retry=retry)
+
     def retry_state(self, state, plan):
         if plan.get('tool_version') not in COLOR_RETRY_VERSIONS:
             return state
@@ -38,6 +48,12 @@ class Pipeline(PreviousPipeline):
         '3.4.2', '3.4.3', '3.4.4', '3.4.5', '3.4.6', '3.4.7', '3.4.8', '3.4.9', '3.5.0', VERSION,
     }
     slot_export_type = CompatibleSlotExport
+
+    def prepare(self, session_id, action='package', **options):
+        with self.sessions.lock:
+            if action != 'organize':
+                sku_review.use_saved(self, session_id, options)
+            return super().prepare(session_id, action, **options)
 
     def _older(self):
         legacy = super()._older()
@@ -86,6 +102,8 @@ class Pipeline(PreviousPipeline):
             if not (self.task_path(plan['job_id']) / 'task.json').exists():
                 if plan['action'] != 'organize':
                     self.require_current_output_preview(plan)
+                    if plan.get('operation') != 'export-only':
+                        sku_review.validate_review(self.sessions, plan)
                 if plan.get('operation') != 'export-only':
                     state = plan['before'] if 'draft_before' in plan else self.sessions.load(plan['session_id'])
                     self.sessions.require_unique_layout(state)
@@ -95,6 +113,8 @@ class Pipeline(PreviousPipeline):
             return super().start(preview_id, background=background)
 
     def _package(self, plan, state, task, *, retry=False):
+        if retry:
+            sku_review.validate_review(self.sessions, plan)
         self.validate_previous_mapping(plan, state)
         return super()._package(plan, state, task, retry=retry)
 

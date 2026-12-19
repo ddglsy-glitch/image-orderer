@@ -237,3 +237,62 @@ test('a failed catalog refresh preserves the receipt for an activated report',as
   assert.equal(dialog.open,false);assert.equal($('report-apply').disabled,true);
   assert.match(notices.at(-1),/新报告已启用.*read failed/);
 });
+
+const currentDialog = () => dialogFixture(readFileSync(path.join(__dirname, '../app/assets/app-v32.js'), 'utf8'));
+
+nodeTest('picking a single usable sheet activates it once, despite unrelated issue rows', async () => {
+  const {$, calls, dialog, notices} = currentDialog();
+  $('report-button').onclick();
+  const pick = $('report-select').onclick();
+  calls[0].resolve({path:'C:/catalog.tsv'});
+  await new Promise(setImmediate);
+  assert.equal(calls[1].route, '/api/report/preview');
+  assert.equal(calls[1].body.path, 'C:/catalog.tsv');
+  calls[1].resolve(report('verified', {sheets:[], sheet:null, issues:3, conflicts:1}));
+  await new Promise(setImmediate);
+  assert.equal(calls[2].route, '/api/report/apply');
+  assert.equal(calls[2].body.preview_id, 'verified');
+  assert.equal($('report-preview').disabled, true);
+  calls[2].resolve({version:'new'});
+  await new Promise(setImmediate);
+  assert.equal(calls[3].route, '/api/catalog');
+  calls[3].resolve({version:'new', products:{}});
+  await pick;
+  assert.equal(calls.length, 4);
+  assert.equal(dialog.open, false);
+  assert.match(notices[0], /新报告已启用.*拖入商品文件夹/);
+});
+
+nodeTest('multiple sheets or unresolved headers stop auto-activation and expose the field controls', async () => {
+  for (const [options, disabled] of [
+    [{sheets:['First','Second']}, false],
+    [{sheets:[], sheet:null, needs_columns:true, sku_column:null}, true],
+    [{sheets:['First'], usable_mappings:0}, true],
+  ]) {
+    const {$, calls, dialog} = currentDialog();
+    $('report-button').onclick();
+    const pick = $('report-select').onclick();
+    calls[0].resolve({path:'C:/report.xlsx'});
+    await new Promise(setImmediate);
+    calls[1].resolve(report('selected', options));
+    await pick;
+    assert.equal(calls.length, 2);
+    assert.equal(dialog.open, true);
+    assert.equal($('report-options').open, true);
+    assert.equal($('report-apply').disabled, disabled);
+  }
+});
+
+nodeTest('abandoning an automatic preview prevents its delayed reply from activating an older file', async () => {
+  const {$, calls} = currentDialog();
+  $('report-button').onclick();
+  const pick = $('report-select').onclick();
+  calls[0].resolve({path:'C:/old.tsv'});
+  await new Promise(setImmediate);
+  $('report-path').value = 'C:/new.tsv';
+  $('report-path').oninput();
+  calls[1].resolve(report('outdated', {sheets:[], sheet:null}));
+  await pick;
+  assert.equal(calls.length, 2);
+  assert.equal($('report-apply').disabled, true);
+});

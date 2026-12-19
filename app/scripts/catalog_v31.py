@@ -66,6 +66,8 @@ def _verify_preview_rows(public, data, source):
     require(len(data['records']) == len(records) and issues == data.get('issues'), error)
     for saved, actual in zip(data['records'], records):
         # Older native previews omitted the cleaner schema on each row.
+        if data['cleaner_schema'] < base.SKU_RULES_SCHEMA and actual.get('sku_role') == 'child':
+            actual = {name: value for name, value in actual.items() if name not in {'sku_role', 'size'}}
         require(all(saved.get(key, value) == value for key, value in provenance.items())
                 and {key: value for key, value in saved.items() if key not in provenance} == actual, error)
     require(public.get('needs_columns') is False and public.get('records') == len(records)

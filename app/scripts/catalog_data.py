@@ -13,6 +13,7 @@ from itertools import chain
 from pathlib import Path
 
 import csv_export
+import sku_rules
 from path_identity import local_input_path
 from project_paths import require_private_output
 from image_zip import (ASIN_HEADERS, CHILD_ASIN_HEADERS, InputError, ambiguous_color_variants, asin_color_conflicts,
@@ -24,13 +25,14 @@ from picture_move import open_stable_reader
 from task_journal import transaction
 
 CATALOG_REQUIRED = '请先导入并为当前草稿选择商品报告，再生成图片或 ZIP'
-CLEANER_SCHEMA = 15
+SKU_RULES_SCHEMA = 16
+CLEANER_SCHEMA = SKU_RULES_SCHEMA
 ASCII_ASIN_SCHEMA = 13
 IMPLICIT_SKU_COLUMNS_SCHEMA = 11
 CHILD_ASIN_SCHEMA = 5
 IMPLICIT_ASIN_COLUMNS_SCHEMA = 9
 XLSX_DIMENSIONS_SCHEMA = 10
-INCREMENTAL_SCHEMA = 4
+INCREMENTAL_SCHEMA = 5
 NO_USABLE_MAPPINGS = "报告没有可用的款号颜色映射，请核对冲突；原有效报告保留"
 NO_USABLE_INCREMENTAL_MAPPINGS = "增量报告没有可用的款号颜色映射，请核对问题行或冲突。原有效报告保留"
 SKU_HEADERS = {"sellersku", "sellsku", "sku", "msku", "卖家sku", "商家sku", "卖家编码"}
@@ -260,8 +262,20 @@ def _clean_column_rows(rows, sku_columns, asin_columns, *, defer_variants=False)
                 entry["sku_conflict_asin_claim"] = True
             flag_catalog_row(entry, issues, "sku_multiple_asins")
     if not defer_variants:
+        if CLEANER_SCHEMA >= SKU_RULES_SCHEMA:
+            classify_skus(records, issues)
         flag_ambiguous_variants(records, issues)
     return records, issues
+
+
+def classify_skus(records, issues):
+    sku_rules.classify(records)
+    # A parent has no color, and excluded rows never participate in output.
+    # Keep invalid parent diagnoses so liquidation can require correction.
+    parents = {(row["seller_sku"], row["asin"]) for row in records if row["sku_role"] == "parent"}
+    issues[:] = [issue for issue in issues if not sku_rules.ignored(issue["seller_sku"])
+                 and not ((issue["seller_sku"], issue["asin"]) in parents
+                          and issue["reasons"] == ["unparsed_product_color"])]
 
 
 def flag_catalog_row(row, issues, reason):
@@ -336,6 +350,20 @@ def comparable_color_index(colors):
 def build_index(records):
     products, lookup, all_colors = {}, {}, set()
     for row in records:
+        role = row.get("sku_role")
+        if role in {"ignored", "superseded"}:
+            continue
+        if role == "review":
+            code = row.get("variant_product")
+            if code:
+                item = products.setdefault(code, {"colors": {}, "blocked": []})
+                # Preserve the color for filename matching, but never infer an ASIN from a pending row.
+                if row.get("size") and row["color"] and color_key(row["color"]):
+                    colors = item["colors"]
+                    if not any(color_spelling(c) == color_spelling(row["color"]) for c in colors):
+                        colors[row["color"]] = []
+                        all_colors.add(row["color"])
+            continue
         if not row["usable"]:
             if row["spu"]:
                 product = products.setdefault(row["spu"], {"colors": {}, "blocked": []})
@@ -418,9 +446,14 @@ def _catalog_asin_claims(records, historical_claims, source):
 
 
 def catalog_asin_conflicts(records, *, historical_claims=(), source=None):
-    return asin_color_conflicts(
-        (row['spu'], sku_color(row['seller_sku'], row['spu']), row['asin'])
-        for row in _catalog_asin_claims(records, historical_claims, source))
+    claims = ((row['spu'], sku_color(row['seller_sku'], row['spu']), row['asin'])
+              for row in _catalog_asin_claims(records, historical_claims, source))
+    # A pending edition may claim an ASIN also listed on a different style.
+    # Only use its color if we identified both the style and the size.
+    candidates = ((row['variant_product'], row['color'], row['asin']) for row in records
+                  if row.get('sku_role') == 'review' and row.get('variant_product')
+                  and row['usable'] and row.get('size') and row['color'])
+    return asin_color_conflicts(chain(claims, candidates))
 
 
 def report_conflicts(records, products, *, historical_claims=(), source=None):
@@ -439,13 +472,22 @@ def usable_mapping_count(records, products, *, selected_colors=None, conflict_cl
                          conflicting_columns=()):
     from scope_v32 import mapping_for_colors
 
-    rows_by_product = defaultdict(list)
-    for row in records:
-        rows_by_product[row["spu"]].append(row)
     conflicted_asins = catalog_asin_conflicts([*records, *conflict_claims])
     variants = _ambiguous_variant_issues(issues)
     ambiguous_colors = {variant_product_color(issue) for issue in variants}
     ambiguous_asins = {issue["asin"] for issue in variants}
+    if selected_colors is None and any("sku_role" in row for row in records):
+        # A broken size must not invalidate the only other usable size of
+        # the same color. The preview will require a choice before output.
+        unsafe = conflicted_asins.keys() | ambiguous_asins
+        unsafe.update(row["asin"] for row in records
+                      if row.get("sku_role") in {"parent", "review"} and not row.get("shared_child"))
+        return sum(any(asin not in unsafe for asin in asins)
+                   for code, info in products.items() for color, asins in info["colors"].items()
+                   if (code, color_spelling(color)) not in ambiguous_colors)
+    rows_by_product = defaultdict(list)
+    for row in records:
+        rows_by_product[row["spu"]].append(row)
     count = 0
     for product, info in products.items():
         colors = info["colors"]
@@ -455,6 +497,8 @@ def usable_mapping_count(records, products, *, selected_colors=None, conflict_cl
                 continue
             colors = [color for color in colors if color_spelling(color) in wanted]
         for color in colors:
+            if not info['colors'][color]:
+                continue
             if (product, color_spelling(color)) in ambiguous_colors or any(
                     asin in conflicted_asins or asin in ambiguous_asins for asin in info['colors'][color]):
                 continue
@@ -636,7 +680,7 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
             item.update(origin)
         replacements = defaultdict(list)
         for row in records:
-            if row["usable"] and row["spu"]:
+            if row["usable"] and row["spu"] and not sku_rules.ignored(row["seller_sku"]):
                 replacements[row["seller_sku"]].append(row)
         require(replacements, NO_USABLE_INCREMENTAL_MAPPINGS)
         # Invalid changes never replace a mapping. Their verified duplicate-SKU
@@ -683,6 +727,8 @@ def activate_catalog(source, workspace, source_hash, records, issues, *, increme
                 incoming_colors[row["spu"]].add(color_spelling(row["color"]))
         combined.update(replacements)
         records = [row for group in combined.values() for row in group]
+        if CLEANER_SCHEMA >= SKU_RULES_SCHEMA:
+            classify_skus(records, issues)
         flag_ambiguous_variants(records, issues)
         issues = list({_claim_key(item, source_hash) + (item.get("source_sheet"), tuple(item["reasons"])): item
                        for item in issues}.values())
@@ -878,6 +924,10 @@ def require_output_catalog(catalog, product, *, colors=None):
         return  # An index built from already-checked records has no provenance of its own.
     all_rows = [row for row in catalog["records"] if row["spu"] == product]
     wanted = {color_spelling(color) for color in colors} if colors is not None else None
+    for row in catalog["records"]:
+        if row.get("sku_role") == "review" and row.get("variant_product") == product:
+            if wanted is None or not row.get("size") or not row["color"] or color_spelling(row["color"]) in wanted:
+                raise InputError(f"{row['review_reason']}：{row['seller_sku']}。请先核对或手动指定 ASIN")
     parsed = {row["seller_sku"]: sku_color(row["seller_sku"], product) or "" for row in all_rows}
     relevant = [row for row in all_rows if wanted is None or any(color_spelling(color) in wanted
                 for color in (row["color"], parsed[row["seller_sku"]]))]
@@ -889,6 +939,9 @@ def require_output_catalog(catalog, product, *, colors=None):
     selected = [(product, row["color"], row["asin"]) for row in rows
                 if wanted is None or color_spelling(row["color"]) in wanted]
     selected_asins = {asin for _, _, asin in selected}
+    for row in catalog["records"]:
+        if row.get("sku_role") == "parent" and row["asin"] in selected_asins:
+            raise InputError(f"子体 ASIN {row['asin']} 同时属于父体，请核对")
     for issue in _ambiguous_variant_issues(catalog.get("issues", ())):
         other, spelling = variant_product_color(issue)
         if (other == product and (wanted is None or spelling in wanted)
@@ -1020,6 +1073,15 @@ def _selected_asin_owners(catalog, product, requested):
         parsed = sku_color(row['seller_sku'], row['spu']) or ''
         _require_current_sku_color(row, parsed, ambiguous)
         owners[row['asin']].add((row['spu'], parsed))
+    for row in catalog['records']:
+        if row['asin'] not in requested:
+            continue
+        role = row.get('sku_role')
+        require(role != 'parent', f"父体 ASIN {row['asin']} 不能用于普通子体出图")
+        if role == 'review' and row.get('variant_product') and row['usable']:
+            # A candidate with no parseable size/color can receive a manual color.
+            label = row['color'] if row.get('size') and row['color'] else requested[row['asin']]
+            owners[row['asin']].add((row['variant_product'], label))
     for row, known in _legacy_report_omissions(catalog, product, selected, requested):
         if not known and row['asin'] in requested:
             owners[row['asin']].add((row['spu'], row['color']))
@@ -1070,6 +1132,55 @@ def mapping_for(catalog, sku, *, colors=None):
     require(not product["blocked"], f"款号映射存在冲突：{product['blocked']}")
     check_output_asins(catalog, product['colors'], colors)
     return product["colors"]
+
+
+def review_items(catalog, product):
+    """Report the affected variants, including competing candidates for the same size."""
+    if not product:
+        return []
+    rows = [row for row in catalog.get("records", ()) if row["spu"] == product
+            or row.get("variant_product") == product
+            or (row.get("sku_role") == "review" and not row.get("variant_product") and row["seller_sku"] == product)]
+    candidates = {row["asin"] for row in rows if row["spu"] and row["usable"]}
+    related = [row for row in catalog.get("records", ()) if row["asin"] in candidates]
+    related.extend(row for row in catalog.get("sku_conflict_asin_claims", ()) if row["asin"] in candidates)
+    conflicts = catalog_asin_conflicts(related)
+    parents = {row["asin"] for row in related if row.get("sku_role") == "parent"}
+    variants = _ambiguous_variant_issues(catalog.get("issues", ()))
+    uncertain = {issue["asin"] for issue in variants}
+    result = {}
+    for row in rows:
+        if row.get("sku_role") in {"superseded", "ignored"}:
+            continue
+        asin = row["asin"]
+        reason = row.get("review_reason")
+        if not reason:
+            if asin in conflicts:
+                reason = asin_conflict_message(asin, conflicts[asin])
+            elif asin in parents:
+                reason = "子体 ASIN 同时属于父体，请核对"
+            elif asin in uncertain:
+                reason = "短前缀与颜色有歧义，请核对"
+            elif not row["usable"]:
+                reason = "SKU 或 ASIN 无效，或同一 SKU 对应多个 ASIN"
+        if reason:
+            result[(row["seller_sku"], asin)] = sku_rules.review_item(row, product, reason)
+    return list(result.values())
+
+
+def confirmed_mapping(catalog, product):
+    """Propose the safe part of a report for explicit confirmation before partial output."""
+    if product not in catalog["products"]:
+        return {}
+    if catalog.get("cleaner_schema", 0) < SKU_RULES_SCHEMA:
+        return mapping_for(catalog, product)
+    pending = {item["asin"] for item in review_items(catalog, product) if not item["shared_child"]}
+    result = {}
+    for color, asins in catalog["products"][product]["colors"].items():
+        confirmed = [asin for asin in asins if asin not in pending]
+        if confirmed:
+            result[color] = confirmed
+    return result
 
 
 def _generated_page_digest(stream):

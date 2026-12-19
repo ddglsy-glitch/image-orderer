@@ -501,7 +501,8 @@ function render(){
   $('output-path').textContent=S.output_root?'输出：'+S.output_root:'尚未选择输出目录';
   const src=S.catalog.source||{},latest=S.latestCatalog;
   const reportNote=state?.catalog_version?`当前任务报告：${src.name||state.catalog_version}\n导入：${src.imported_at?new Date(src.imported_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'未记录'}\n版本：${state.catalog_version}`:'本任务尚未绑定商品报告。';
-  $('data-note').textContent=[reportNote,S.catalog.reportError,state?.color_layout_warning].filter(Boolean).join('\n\n');
+  const olderReport = state?.catalog_version && latest?.version && latest.version !== state.catalog_version;
+  $('data-note').textContent=[reportNote,olderReport && '已有新报告，本任务仍使用原报告。',S.catalog.reportError,state?.color_layout_warning].filter(Boolean).join('\n\n');
   $('switch-catalog').hidden=!loaded||!latest?.version||latest.version===state.catalog_version;
   $('colors').innerHTML=palette().map(color=>{const rows=colorRows(color),n=rows.filter(f=>f.position!==null).length;return `<button class="color ${M.sameColor(color,S.active)?'active':''}" data-color="${esc(color)}"><span class="dot" style="--paint:${paint(color)}"></span><span class="color-info"><b>${esc(color)}</b><small>${n} / 9 个位置 · ${rows.length-n} 张额外</small></span></button>`;}).join('');
   for(const id of ['open-folder','open-path','import-button','report-button','choose-output'])$(id).disabled=S.working;
@@ -552,6 +553,15 @@ async function preview(action, advanced = false) {
     if (S.session!==session) throw Error(DRAFT_REVISION_CONFLICT);
     const body={session_id:session.session_id,revision:session.revision,action,scope:S.scope};if(advanced){const ids=[...S.checked];if(!ids.length)throw Error('请先勾选图片');const find=$('find-text').value;if(!find)throw Error('查找内容不能为空');const isRegex=$('replace-mode').value==='regex',source=isRegex?find:find.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),regex=new RegExp(source,'g'+($('ignore-case').checked?'i':''));const replacement=$('replace-text').value;body.operation='rename-only';body.targets=S.files.filter(f=>ids.includes(f.id)).map(f=>{const name=titleOf(f),dot=name.lastIndexOf('.'),stem=name.slice(0,dot),ext=name.slice(dot);return {id:f.id,name:stem.replace(regex,isRegex?replacement:()=>replacement)+ext};});}
     requireOutputProduct(action);
+    if (!advanced && action !== 'organize' && window.reviewSkuOutput) {
+      busy(false);
+      body.review_id = await window.reviewSkuOutput(body);
+      if (body.review_id === false) return;
+      if (S.session !== session || session.revision !== body.revision || S.dirty !== S.saved)
+        throw Error(DRAFT_REVISION_CONFLICT);
+      requireOutputProduct(action);
+      busy(true, '正在生成预览…');
+    }
     const plan=await api('/api/preview',body);if(S.session!==session||session.revision!==body.revision)throw Error(DRAFT_REVISION_CONFLICT);S.preview=plan;$('preview-title').textContent=advanced?'检查高级改名':action==='package'?'检查整理与 ASIN 图包':action==='images'?'检查整理与 ASIN 图片':'检查本次整理';if (window.drawOrganizePreview34) window.drawOrganizePreview34(S.preview, action); else {$('preview-root').textContent=S.preview.root+(S.preview.delivery_root?'\n输出：'+S.preview.delivery_root:'');const selected=S.preview.summary.filter(r=>!r.extra).length,extras=S.preview.summary.filter(r=>r.extra).length;$('preview-summary').textContent=`处理颜色：${S.preview.handled_colors.map(c=>c||'待指定颜色').join('、')}；保持不动：${S.preview.untouched_colors.map(c=>c||'待指定颜色').join('、')||'无'}。\n${selected} 张处理，${extras} 张保留原名归档。${action!=='organize'?`预计 ${S.preview.asin_count} 个 ASIN、${S.preview.output_count} 张上传图片。`:'本次不生成 ZIP。'}`;$('preview-rows').innerHTML=S.preview.summary.map(r=>`<tr><td>${esc(r.old)}</td><td>${esc(r.new)}</td><td>${esc(r.color||'未指定')} ${r.extra?'额外 / 不改名':esc(r.slot||'文字替换')}</td></tr>`).join('');}$('execute').textContent=action==='package'?'确认整理并生成 ZIP':action==='images'?'确认整理并生成 ASIN 图片':'确认执行整理';$('preview-dialog').showModal();
   } finally { busy(false); }
 }
@@ -779,6 +789,7 @@ $('result').onclick=guarded(async e=>{
   }
   const opensOutput = action === 'open' || action === 'images';
   if (S.working && !(opensOutput && session.batch_sync_pending && !batchRunning(job))) return;
+  if (action === 'resume-mapping') return window.resumePendingMappings(job);
   const undoNaming = action === 'undo-naming';
   const undoOrganize = action === 'undo-organize';
   const linkedUndo = undoNaming || undoOrganize;
@@ -879,6 +890,14 @@ function reportMappingChanges(changes) {
   const added = changes.mapping_conflicts_added || 0, removed = changes.mapping_conflicts_removed || 0;
   return added || removed ? `\n款号映射冲突新增 ${added} 条，解除 ${removed} 条。` : '';
 }
+function reportChangeSummary(report) {
+  const counts = report.changes;
+  const lines = [`新增 ${counts.added}，移除 ${counts.removed}，变化 ${counts.changed}` + reportMappingChanges(counts)];
+  const details = report.change_details || {};
+  for (const row of (details.mapping_conflicts_added || []).slice(0, 3))
+    lines.push(`${row.product}　${row.reason}`);
+  return lines.join('\n');
+}
 function reportSelection() {
   return {path: $('report-path').value, sheet: $('report-sheet').value,
           sku_column: $('report-sku').value, asin_column: $('report-asin').value};
@@ -895,15 +914,23 @@ function invalidateReportPreview() {
 function resetReport() {
   invalidateReportPreview();
   for (const id of reportFields) $(id).innerHTML = '<option value="">自动识别</option>';
-  $('report-summary').textContent = '选择完整商品报告，先查看字段和差异。';
+  if ($('report-options')) $('report-options').open = false;
+  $('report-summary').textContent = $('report-path').value.trim()
+    ? '点击「识别并预览」核对粘贴的路径。' : '请选择文件或粘贴报告路径。';
 }
 function reportRequestIsCurrent(request, selection) {
   return reportDialog.open && reportRequest === request && sameReportSelection(selection);
 }
 $('report-button').onclick = () => {
   if (reportDialog.open || reportApplying) return;
+  $('report-path').value = '';
   resetReport();
   reportDialog.showModal();
+};
+if ($('home-report-select')) $('home-report-select').onclick = () => {
+  if (S.working || reportDialog.open || reportApplying) return;
+  $('report-button').click();
+  $('report-select').click();
 };
 reportDialog.addEventListener('close', () => {
   if (!reportDialog.open) invalidateReportPreview();
@@ -932,11 +959,13 @@ $('report-select').onclick = guarded(async () => {
   if (chosen.path) {
     $('report-path').value = chosen.path;
     resetReport();
+    await previewReport(true);
   } else {
-    $('report-summary').textContent = '请识别并预览当前商品报告。';
+    $('report-summary').textContent = selection.path ? '请重新识别并预览当前报告。' : '请选择文件或粘贴报告路径。';
   }
 });
-$('report-preview').onclick = guarded(async () => {
+$('report-preview').onclick = guarded(() => previewReport(false));
+async function previewReport(autoApply) {
   if (reportApplying || !reportDialog.open) return;
   const selection = reportSelection(), request = invalidateReportPreview();
   const body = {path: selection.path};
@@ -961,22 +990,31 @@ $('report-preview').onclick = guarded(async () => {
   $('report-sheet').innerHTML = value.sheets.length ?
     value.sheets.map(sheet => `<option value="${esc(sheet)}">${esc(sheet)}</option>`).join('') : '<option value="">文本报告</option>';
   $('report-sheet').value = value.sheet ?? '';
+  if ($('report-options') && (value.needs_columns || value.sheets.length > 1)) $('report-options').open = true;
   if (value.needs_columns) {
     $('report-summary').textContent = value.message || '未能唯一识别，请选择 SKU 和子 ASIN 对应列，再点“识别并预览”。';
     return;
   }
   const usableMappings = value.usable_mappings ?? value.usable;
-  $('report-summary').textContent = `${value.source_name}\n记录 ${value.records}，可用款号颜色映射 ${usableMappings}，款号 ${value.products}\n待核对行 ${value.issues}，存在冲突的款号 ${value.conflicts}\n新增 ${value.changes.added}，消失 ${value.changes.removed}，变化 ${value.changes.changed}${reportMappingChanges(value.changes)}\n确认后完整更新默认报告；当前任务数据不自动切换。` +
-    '\n差异明细（每类最多50条）：' + JSON.stringify(value.change_details) +
-    '\n冲突：' + JSON.stringify(value.conflict_details) +
-    '\n待核对行（最多50条）：' + JSON.stringify(value.issue_details);
-  if (!usableMappings) $('report-summary').textContent += '\n没有可用映射，请先纠正报告。';
+  const lines = [value.source_name];
+  if (value.sheets.length > 1) lines.push(`已识别多个工作表，请确认使用「${value.sheet}」。`);
+  lines.push(`共 ${value.records} 行，识别 ${value.products} 个款号，可用款号颜色组合 ${usableMappings} 个。`);
+  lines.push(reportChangeSummary(value));
+  if (value.issues || value.conflicts)
+    lines.push(`待核对 ${value.issues} 行，存在冲突的款号 ${value.conflicts} 个。`);
+  if (!usableMappings) {
+    if ($('report-options')) $('report-options').open = true;
+    lines.push('没有可用映射，请核对字段或更换报告。');
+  }
+  $('report-summary').textContent = lines.join('\n');
   if (value.preview_id && usableMappings) {
     reportPreview = {id: value.preview_id, selection: reportSelection()};
+    if (autoApply && value.sheets.length <= 1) return applyReport();
     $('report-apply').disabled = false;
   }
-});
-$('report-apply').onclick = guarded(async () => {
+}
+$('report-apply').onclick = guarded(applyReport);
+async function applyReport() {
   if (reportApplying || !reportDialog.open) return;
   if (!reportPreview || !sameReportSelection(reportPreview.selection)) {
     invalidateReportPreview();
@@ -984,17 +1022,23 @@ $('report-apply').onclick = guarded(async () => {
   }
   const previewId = reportPreview.id;
   reportApplying = true;
+  $('report-summary').textContent = '正在核验并启用商品报告…';
   const controls = Array.from(reportDialog.querySelectorAll('input, select, button'), element => [element, element.disabled]);
   for (const [element] of controls) element.disabled = true;
   try {
     const activated = await api('/api/report/apply', {preview_id: previewId});
     invalidateReportPreview();
-    let message = '新报告已启用。当前任务可查看差异后另行切换。';
+    let message = '新报告已启用。';
     try {
       S.latestCatalog = await api('/api/catalog');
     } catch (error) {
       S.latestCatalog = {...unavailableCatalog(error), version:activated.version};
       message = '新报告已启用。暂时无法读取新报告的商品列表：' + error.message + '。请重新打开页面刷新。';
+    }
+    if (!S.latestCatalog.reportError) {
+      if (S.session && S.session.catalog_version !== S.latestCatalog.version)
+        message += '当前草稿仍使用原报告，可在左侧查看差异并切换。';
+      else if (!S.session) message += '可以拖入商品文件夹开始排图。';
     }
     if (!S.session) S.catalog = S.latestCatalog;
     render();
@@ -1009,7 +1053,7 @@ $('report-apply').onclick = guarded(async () => {
     for (const [element, disabled] of controls) element.disabled = disabled;
     $('report-apply').disabled = !reportPreview || !sameReportSelection(reportPreview.selection);
   }
-});
+}
 $('switch-catalog').onclick=guarded(async()=>{
   const session = S.session;
   if (!session || S.working || !$('busy').hidden) return;
@@ -1024,7 +1068,7 @@ $('switch-catalog').onclick=guarded(async()=>{
     if (preview.session_id !== session.session_id || preview.revision !== session.revision || S.dirty !== S.saved)
       throw Error(DRAFT_REVISION_CONFLICT);
     switchPreview = preview;
-    $('switch-summary').textContent=`新报告：${switchPreview.source.name}\n新增 ${switchPreview.changes.added}，消失 ${switchPreview.changes.removed}，变化 ${switchPreview.changes.changed}${reportMappingChanges(switchPreview.changes)}\n差异明细（每类最多50条）：${JSON.stringify(switchPreview.change_details)}\n排图保持原样；切换后请重新预览输出。`;
+    $('switch-summary').textContent = `新报告　${switchPreview.source.name}\n${reportChangeSummary(switchPreview)}\n切换后请重新预览输出。`;
     $('switch-dialog').showModal();
   } finally { busy(false); }
 });

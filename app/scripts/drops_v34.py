@@ -554,6 +554,8 @@ class Drops:
                                    'folder_file_id'}}
             if plan['kind'] == 'append':
                 public['base_revision'] = plan['revision']
+                public['single_folder'] = (len(inputs) == 1 and inputs[0].is_dir()
+                                           and not same_named_location(inputs[0], root))
             return public
 
     def apply(self, preview_id, choice=None, review_id=None):

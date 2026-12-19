@@ -37,8 +37,9 @@ class LocalServer(previous.LocalServer):
 
 
 def export_public(plan):
-    return {k: plan[k] for k in ('preview_id', 'job_id', 'session_id', 'operation', 'root', 'colors', 'slots',
-                                 'action', 'output_mode', 'missing', 'source_files', 'entries', 'output_count', 'asin_count', 'delivery_root')}
+    fields = ('preview_id', 'job_id', 'session_id', 'operation', 'root', 'colors', 'slots',
+              'action', 'output_mode', 'missing', 'source_files', 'entries', 'output_count', 'asin_count', 'delivery_root')
+    return {**{k: plan[k] for k in fields}, 'pending_count': plan.get('pending_count', 0)}
 
 
 def preparation_history(preparation):

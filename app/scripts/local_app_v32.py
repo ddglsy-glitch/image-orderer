@@ -195,6 +195,7 @@ class Handler(legacy.Handler):
                 result = {k: plan[k] for k in ("preview_id", "job_id", "revision", "action", "operation", "root", "archive_root", "summary", "output_count", "asin_count", "output_mode", "scope", "handled_colors", "untouched_colors", "untouched_ids")}
                 result["delivery_root"] = plan.get("delivery_root")
                 result["asin_by_color"] = plan.get("asin_by_color", {})
+                result["pending_count"] = plan.get("pending_count", 0)
             elif path == "/api/export":
                 state = self.draft_for_export(data)
                 confirmed = data.get("kind") == "confirmed"
@@ -205,6 +206,8 @@ class Handler(legacy.Handler):
                 result = self.server.sessions.export(state, confirmed=confirmed)
                 if plan:
                     result.update(operation=plan["operation"], action="images" if plan.get("output_mode") == "images" else plan["action"], output_root=plan.get("output_root"))
+                    if plan.get("sku_review"):
+                        result["sku_review_preview_id"] = plan["preview_id"]
                     if "output_root_id" in plan:
                         result["output_root_id"] = plan["output_root_id"]
                     if plan["operation"] == "rename-only":

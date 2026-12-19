@@ -111,12 +111,17 @@ test('desktop path, batch and rename controls start collapsed and the batch pane
   assert.equal($('batch-toggle').focused, true);
 });
 
-test('slot defaults stay independent and using the task scope preserves positions and invalidates pending previews', () => {
+test('slot selection starts with the task scope and can independently expand and restore it', () => {
   const { $, S, T33, showSlotSelection } = fixture();
   const initial = structuredClone(S);
   showSlotSelection();
-  assert.equal($('export-color-mode').value, 'all');
+  assert.equal($('export-color-mode').value, 'colors');
+  assert.equal($('export-colors-box').hidden, false);
+  assert.deepEqual($('export-colors').querySelectorAll('input:checked').map(box => box.value), ['Red']);
   assert.deepEqual($('export-slots').querySelectorAll('input:checked').map(box => box.value), ['MAIN']);
+  assert.equal($('slot-scope').classList.warning, false);
+  $('export-color-mode').value = 'all';
+  $('export-color-mode').onchange();
   assert.equal($('slot-scope').classList.warning, true);
   assert.match($('slot-scope-note').textContent, /Blue/);
   $('export-slots').querySelectorAll('input')[3].checked = true;
@@ -137,19 +142,23 @@ test('slot defaults stay independent and using the task scope preserves position
   assert.equal($('slot-images').disabled, true);
   assert.deepEqual(S, initial);
   showSlotSelection();
-  assert.equal($('export-color-mode').value, 'all');
-  assert.equal($('export-colors-box').hidden, true);
+  assert.equal($('export-color-mode').value, 'colors');
+  assert.deepEqual($('export-colors').querySelectorAll('input:checked').map(box => box.value), ['Red']);
 });
 
 test('the shortcut cannot silently broaden an empty task scope', () => {
   const { $, S, showSlotSelection } = fixture();
   S.scope.colors = ['Green'];
   showSlotSelection();
+  assert.equal($('slot-zip').disabled, true);
   assert.equal($('use-task-scope').disabled, true);
   assert.match($('slot-scope-note').textContent, /没有可选/);
   S.scope = {mode:'all', colors:[]};
   showSlotSelection();
   assert.equal($('slot-scope').hidden, true);
+  assert.equal($('export-color-mode').value, 'all');
+  assert.equal($('export-colors-box').hidden, true);
+  assert.ok(!$('slot-zip').disabled);
 });
 
 test('a queued close event after returning to the selection does not cancel the new preview request', () => {

@@ -100,6 +100,27 @@ test('a new slot preview opens the output picker when the shared default is empt
   assert.equal(canceled.$('slot-preview-dialog').open, false);
 });
 
+test('slot SKU review receives the exact requested slots and can cancel or confirm a partial selection', async () => {
+  for (const review of [false, 'synthetic-review']) {
+    const h = slotFixture('package');
+    h.view.window.reviewSkuOutput = async body => {
+      assert.equal(body.session_id, 'different');
+      assert.equal(body.revision, 4);
+      assert.deepEqual(Array.from(body.slots), ['PT03']);
+      assert.equal(body.colors, null);
+      return review;
+    };
+    await h.preview();
+    if (!review) {
+      assert.equal(h.calls.length, 1);
+      assert.equal(h.$('slot-preview-dialog').open, false);
+    } else {
+      assert.equal(h.calls[1].body.review_id, review);
+      assert.equal(h.$('slot-preview-dialog').open, true);
+    }
+  }
+});
+
 test('a slot preview uses the local saved revision and ignores a reply for a replaced draft', async () => {
   const h = slotFixture('images');
   const api = h.view.api;

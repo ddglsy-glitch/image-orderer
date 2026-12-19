@@ -91,6 +91,17 @@ class Sessions(PreviousSessions):
     def session_paths(self):
         return self.product_evidence_paths()
 
+    def confirm_review_product(self, state, product):
+        """A user-supplied mapping can identify a folder missing from the report."""
+        with self.lock, self.lock_session(state['session_id']):
+            current = self.load(state['session_id'])
+            require(not current['product'] and current['revision'] == state['revision'],
+                    '当前款号或排图已经更改，请重新核对')
+            self.record_manual_product(current, product, current['catalog_version'])
+            current.update(product=product, revision=current['revision'] + 1)
+            self.persist(current)
+            return current
+
     def _folder_recovery_owner(self, root, drafts):
         """Prefer an actual file transaction over a stale running-task indication."""
         moving, reported, unreadable = set(), set(), set()

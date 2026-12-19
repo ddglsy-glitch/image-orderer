@@ -1,5 +1,6 @@
 """Build a complete set of ASIN images from one local replacement image."""
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import hashlib
@@ -14,9 +15,9 @@ from PIL import Image, ImageOps
 
 import archive_stage
 import catalog_data
+import sku_review
 from image_validation import require_image
-from image_zip import (InputError, confirmed_preview, load_json, read_verified_input, require,
-                       standard_sku_product, workbook_sku_product)
+from image_zip import InputError, confirmed_preview, load_json, read_verified_input, require
 from output_mapping import hold_output_directory, output_directory_id, preview_output_id
 from path_identity import local_input_path
 from picture_move import open_stable_reader
@@ -31,6 +32,7 @@ BUNDLED_TEMPLATE = PROJECT_ROOT / 'app' / 'assets' / 'liquidation-white-1244x161
 SLOTS = tuple(slot(position) for position in range(1, 10))
 ASIN_PATTERN = re.compile(r'[A-Z0-9]{10}', re.ASCII)
 TITLE = '清算图包'
+PREVIEW_VERSION = 2
 
 
 def _template_snapshot(path):
@@ -58,34 +60,35 @@ def _template_snapshot(path):
 
 
 def _report(workspace):
+    require(local_input_path(workspace / 'catalog-current.json').is_file(),
+            '按款号清算需要商品报告。请先在首页更新商品报告，或选择「指定 ASIN」。')
     current, path = catalog_data.current_catalog(workspace)
+    require(current.get('cleaner_schema', 0) >= catalog_data.SKU_RULES_SCHEMA,
+            '旧报告缺少 SKU 版本和发货方式信息。请在首页重新导入商品报告，或选择「指定 ASIN」。')
     catalog, digest = read_verified_input(path, catalog_data.read_catalog_version, current['version'])
-    return catalog, {'version': catalog['version'], 'sha256': digest}
+    return catalog, {'version': catalog['version'], 'sha256': digest, 'saved_mappings': {}}
 
 
 def _match_product(products, product_aliases, value):
     if value in products:
         return value
     matches = product_aliases.get(value.casefold(), ())
-    require(matches, f'报告中找不到款号：{value}')
+    if not matches:
+        return value  # A previously unknown style may have an explicit manual mapping.
     require(len(matches) == 1, f'款号大小写有歧义，请输入报告中的完整款号：{value}')
     return matches[0]
 
 
-def _report_skus(catalog, aliases):
-    parents, unresolved, owners = {}, {}, {}
+def _report_skus(catalog):
+    parents, owners = {}, {}
     for row in catalog['records']:
-        sku = row['seller_sku']
-        if row['spu']:
+        if row.get('sku_role') == 'child':
             owners.setdefault(row['asin'], set()).add((row['spu'], 'child'))
-        elif sku in catalog['products']:
+        elif row.get('sku_role') == 'parent':
             # A parent has the exact product SKU and no variant suffix.
+            sku = row['seller_sku']
             parents.setdefault(sku, []).append(row)
             owners.setdefault(row['asin'], set()).add((sku, 'parent'))
-        elif sku:
-            product = standard_sku_product(sku) or workbook_sku_product(sku, aliases) or sku
-            if product.casefold() in aliases:
-                unresolved.setdefault(product.casefold(), {}).setdefault(sku, None)
     for row in catalog.get('sku_conflict_asin_claims', ()):
         owners.setdefault(row['asin'], set()).add((row['spu'], 'child'))
     if catalog['source'].get('mode') == 'incremental':
@@ -94,63 +97,155 @@ def _report_skus(catalog, aliases):
             sku = issue['seller_sku']
             if sku in parents:
                 parents[sku].append({'asin': issue['asin'], 'usable': issue['reasons'] == ['unparsed_product_color']})
-    return parents, unresolved, owners
+    return parents, owners
 
 
-def _parent_asin(product, rows, owners):
+def _parent_asin(product, rows):
     require(rows, f'报告中找不到与款号同名的父体 SKU：{product}')
     asins = {row['asin'] for row in rows}
     require(len(asins) == 1 and all(row['usable'] for row in rows),
             f'父体 SKU 的 ASIN 无效或不唯一，请核对报告：{product}')
     asin, = asins
-    require(ASIN_PATTERN.fullmatch(asin), f'父体 SKU 的 ASIN 无效，请核对报告：{product}')
-    require(owners[asin] == {(product, 'parent')}, f'父体 ASIN {asin} 在报告中有其他归属，请核对父体和子体')
     return asin
 
 
-def _selection(workspace, mode, values):
+def _saved_mapping(workspace, catalog, report, product):
+    path = sku_review.saved_path(workspace, report['version'], product)
+    if not path.exists():
+        report['saved_mappings'][product] = None
+        return None
+    try:
+        saved, digest = read_verified_input(path, lambda _: sku_review.saved_mapping(workspace, catalog, product))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise InputError('本款已保存的 ASIN 对应表无法核对，请重新检查') from exc
+    report['saved_mappings'][product] = digest
+    return saved
+
+
+def _check_incremental_sources(catalog, product, parent, mapping, manual):
+    # An increment can carry forward rows from snapshots created before SKU classification.
+    inherited = [row for row in catalog['records']
+                 if row.get('source_cleaner_schema', 0) < catalog_data.SKU_RULES_SCHEMA
+                 and (row['spu'] == product or row['seller_sku'] == product or row.get('variant_product') == product)]
+    if not inherited:
+        return
+    try:
+        if manual:
+            catalog_data.require_temporary_asin_ownership(catalog, product, mapping)
+        else:
+            catalog_data.require_output_catalog(catalog, product)
+        # The child checks above don't verify parent rows or manually approved review candidates.
+        selected = {asin for values in mapping.values() for asin in values}
+        selected.add(parent)
+        for row in inherited:
+            if row.get('sku_role') in ('parent', 'review') and row['asin'] in selected:
+                catalog_data._verify_legacy_asins(
+                    row['source_path'], row['source_sha256'], row.get('source_selection'), [row],
+                    first_sheet=row.get('source_first_sheet', False), verify_sku=True)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise InputError('增量报告含无法核验的旧 SKU，请重新导入完整商品报告') from exc
+
+
+def _product_group(workspace, catalog, report, product, parents, owners):
+    saved = _saved_mapping(workspace, catalog, report, product)
+    require(saved or product in catalog['products'], f'报告中找不到款号：{product}')
+    parent = (saved or {}).get('parent_asin') or _parent_asin(product, parents.get(product))
+    require(ASIN_PATTERN.fullmatch(parent), f'父体 SKU 的 ASIN 无效，请核对报告：{product}')
+    require(not owners.get(parent, set()) - {(product, 'parent')},
+            f'父体 ASIN {parent} 在报告中有其他归属，请核对父体和子体')
+    pending = saved['pending'] if saved else sku_review.group_items(catalog_data.review_items(catalog, product))
+    if pending:
+        skus = [option['sku'] for item in pending[:3] for option in item['candidates']]
+        details = '（' + '、'.join(skus[:3]) + '）' if skus else ''
+        raise InputError(f"{pending[0]['reason']}{details}，共 {len(pending)} 项待核对")
+
+    # All exceptions were checked above. White images need the ASIN set, not a color match.
+    mapping = saved['mapping'] if saved else catalog['products'][product]['colors']
+    if catalog['source'].get('mode') == 'incremental':
+        _check_incremental_sources(catalog, product, parent, mapping, bool(saved))
+    children = list(dict.fromkeys(asin for variants in mapping.values() for asin in variants))
+    require(children, '该款号没有可用的子 ASIN')
+    require(all(ASIN_PATTERN.fullmatch(asin) for asin in children), '报告包含无效的子 ASIN')
+    require(parent not in children, f'父体和子体使用同一个 ASIN：{parent}')
+    return {'product': product, 'parent_asin': parent, 'asins': [parent, *children]}
+
+
+def _known_products(workspace):
+    # Checking for pasted product codes is optional. Manual ASIN input also works offline
+    # with no usable report, e.g. when recovering an old workspace.
+    try:
+        catalog, _ = catalog_data.current_catalog(workspace)
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    return {product.upper() for product in catalog['products']}
+
+
+def _manual_selection(workspace, requested, confirm_asins):
+    known = set() if confirm_asins else _known_products(workspace)
+    seen, asins, problems = set(), [], []
+    for value in requested:
+        asin = value.upper() if value.isascii() else value
+        if asin in seen:
+            continue
+        seen.add(asin)
+        if asin in known:
+            problems.append({'input': value, 'looks_like_product': True, 'message': '与已知款号相同'})
+        elif not ASIN_PATTERN.fullmatch(asin):
+            problems.append({'input': value, 'message': 'ASIN 应为 10 位英文字母或数字'})
+        else:
+            asins.append(asin)
+    groups = [{'product': None, 'asins': asins}] if asins else []
+    return groups, problems, len(requested), len(requested) - len(seen), None
+
+
+def _check_batch_parents(groups, problems):
+    # Newly entered ASINs may have no prior claim in the report.
+    parents = Counter(group['parent_asin'] for group in groups.values())
+    children = {asin for group in groups.values() for asin in group['asins'][1:]}
+    collision = {asin for asin, count in parents.items() if count > 1 or asin in children}
+    if collision:
+        for product, group in list(groups.items()):
+            if collision.intersection(group['asins']):
+                problems.append({'input': product, 'product': product, 'message': '本批父体 ASIN 与其他款号重复，请核对'})
+                del groups[product]
+
+
+def _selection(workspace, mode, values, *, confirm_asins=False):
     require(mode in ('product', 'asin'), '请选择按款号或指定 ASIN')
+    require(type(confirm_asins) is bool and (not confirm_asins or mode == 'asin'),
+            '只有指定 ASIN 时才能确认按 ASIN 处理')
     require(isinstance(values, str), '请输入款号或 ASIN，每行一个')
     requested = [value for value in re.split(r'[\s,，]+', values) if value]
     require(requested, '请至少输入一个款号或 ASIN')
-    seen, seen_products, groups, problems = set(), set(), {}, []
-    duplicates = 0
-    catalog, report = _report(workspace) if mode == 'product' else (None, None)
+    if mode == 'asin':
+        return _manual_selection(workspace, requested, confirm_asins)
+
+    catalog, report = _report(workspace)
+    products = catalog['products']
     aliases = {}
-    if catalog is not None:
-        products = catalog['products']
-        for product in products:
-            aliases.setdefault(product.casefold(), []).append(product)
-        parents, unresolved, owners = _report_skus(catalog, aliases)
+    for product in products:
+        aliases.setdefault(product.casefold(), []).append(product)
+    parents, owners = _report_skus(catalog)
 
-    for value in requested:
-        key = value if mode == 'product' else value.upper()
-        if key in seen:
-            duplicates += 1
-            continue
-        seen.add(key)
+    seen_products, groups, problems = set(), {}, []
+    unique = dict.fromkeys(requested)
+    duplicates = len(requested) - len(unique)
+    for value in unique:
+        product = None
         try:
-            if catalog is None:
-                require(value.isascii() and ASIN_PATTERN.fullmatch(key), 'ASIN 应为 10 位英文字母或数字')
-                groups.setdefault(None, {'product': None, 'asins': []})['asins'].append(key)
-                continue
-
             product = _match_product(products, aliases, value)
             if product in seen_products:
                 duplicates += 1
                 continue
             seen_products.add(product)
-            if omitted := unresolved.get(product.casefold()):
-                raise InputError('报告中有无法确认归属的 SKU，请核对后重新导入，涉及 ' + '、'.join(omitted))
-            parent_asin = _parent_asin(product, parents.get(product), owners)
-            mapping = catalog_data.mapping_for(catalog, product)
-            asins = list(dict.fromkeys(asin for variants in mapping.values() for asin in variants))
-            require(asins, '该款号没有可用的子 ASIN')
-            require(all(ASIN_PATTERN.fullmatch(asin) for asin in asins), '报告包含无效的子 ASIN')
-            groups[product] = {'product': product, 'parent_asin': parent_asin, 'asins': [parent_asin, *asins]}
+            groups[product] = _product_group(workspace, catalog, report, product, parents, owners)
         except InputError as exc:
-            problems.append({'input': value, 'message': str(exc)})
+            problem = {'input': value, 'message': str(exc)}
+            if product:
+                problem['product'] = product
+            problems.append(problem)
 
+    _check_batch_parents(groups, problems)
     return list(groups.values()), problems, len(requested), duplicates, report
 
 
@@ -194,18 +289,25 @@ def _hold_report(workspace, report):
             current = json.loads(selected.read().decode('utf-8-sig'))
             require(isinstance(current, dict) and current.get('version') == version
                     and hashlib.file_digest(data, 'sha256').hexdigest() == report['sha256'], message)
+            for product, digest in report.get('saved_mappings', {}).items():
+                path = sku_review.saved_path(workspace, version, product)
+                if digest is None:
+                    require(not path.exists(), message)
+                else:
+                    mapping = handles.enter_context(open_stable_reader(path))
+                    require(hashlib.file_digest(mapping, 'sha256').hexdigest() == digest, message)
         except (OSError, ValueError) as exc:
             raise InputError(message) from exc
         yield
 
 
-def preview(workspace, *, mode, values, template=None, output_root=None):
+def preview(workspace, *, mode, values, template=None, output_root=None, confirm_asins=False):
     workspace = local_input_path(workspace)
     public_template, template_receipt = _template_snapshot(template)
-    groups, problems, input_count, duplicate_count, report = _selection(workspace, mode, values)
+    groups, problems, input_count, duplicate_count, report = _selection(workspace, mode, values, confirm_asins=confirm_asins)
     output = _output_root(workspace, output_root)
     plan = {
-        'format_version': 1, 'mode': mode, 'template': public_template,
+        'format_version': PREVIEW_VERSION, 'mode': mode, 'template': public_template,
         'template_receipt': template_receipt, 'report': report, 'groups': groups,
         'output_root': str(output), 'output_root_id': preview_output_id(output),
         'problems': problems, 'input_count': input_count, 'duplicate_count': duplicate_count,
@@ -232,7 +334,7 @@ def _load_plan(records, preview_id):
     path = archive_stage.output_entry(records / 'preview.json')
     require(path.is_file(), '找不到清算预览，请重新预览')
     plan = confirmed_preview(load_json(path), preview_id)
-    require(plan.get('format_version') == 1 and not plan['problems'] and plan['groups']
+    require(plan.get('format_version') in (1, PREVIEW_VERSION) and not plan['problems'] and plan['groups']
             and all(ASIN_PATTERN.fullmatch(asin) for group in plan['groups'] for asin in group['asins']),
             '清算预览无效，请重新预览')
     require(re.fullmatch(r'清算图包-\d{8}-\d{6}-' + preview_id[:12], plan['delivery_name']), '清算输出目录名无效')
@@ -329,6 +431,7 @@ def run(workspace, preview_id):
                 stage.discard()
             else:
                 if plan['mode'] == 'product':
+                    require(plan['format_version'] == PREVIEW_VERSION, '清算规则已更新，请重新预览')
                     require(all(len(group['asins']) > 1 and group['asins'][0] == group.get('parent_asin')
                                 for group in plan['groups']), '按款号清算预览缺少父体，请重新预览')
                 packages = _publish(workspace, plan, stage, output, receipt)

@@ -185,14 +185,15 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
         liquidation_identifiers.add_argument("--product", action="append", help="清算款号，可重复指定或粘贴多项")
         liquidation_identifiers.add_argument("--asin", action="append", help="清算父体或子体 ASIN，可重复指定或粘贴多项")
         parser.add_argument("--template", help="清算图包的自定义图片路径")
+        parser.add_argument("--confirm-asins", action="store_true", help="确认将与已知款号相同的输入作为 ASIN")
     args = parser.parse_args(argv)
     try:
         legacy.check_command_arguments(parser, args, status_filters={'task', 'session'})
         if enable_liquidation:
             if args.command in {"liquidation-preview", "liquidation-run"}:
                 return run_liquidation(parser, args)
-            require(all(value is None for value in (args.product, args.asin, args.template)),
-                    "--product、--asin 和 --template 只用于 liquidation-preview")
+            require(not args.confirm_asins and all(value is None for value in (args.product, args.asin, args.template)),
+                    "--product、--asin、--confirm-asins 和 --template 只用于 liquidation-preview")
         if folder_opener is not None and (args.resume or args.confirm_reorder is not None):
             require(args.command == 'open', '--resume 和 --confirm-reorder 只用于 open')
         if args.command in {"merge-run", "suffix-run"}:
@@ -305,8 +306,24 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
                         require_draft_sku(sessions, draft, args, selected_ids)
                     mapping, mapping_hash = temporary_mapping(sessions, state, args.mapping, args.sku,
                                                                sheet=args.sheet, colors=colors, selected_ids=selected_ids)
+                    review = None
+                    mapping_path = args.mapping
+                    if action != 'organize' and order and 'sku_review_preview_id' in order:
+                        import sku_review
+                        require(not args.mapping and not imported, '含人工 ASIN 的确认单请使用原草稿及原映射')
+                        source = pipeline.preview(order['sku_review_preview_id'])
+                        pipeline.require_current_output_preview(source)
+                        require(source.get('sku_review') and source['operation'] == 'organize'
+                                and source['session_id'] == state['session_id'] and source['revision'] == state['revision']
+                                and source['scope'] == scope and source['before']['product'] == state['product']
+                                and source['before']['catalog_version'] == state['catalog_version'],
+                                '确认单与原 ASIN 核对记录不同，请重新预览')
+                        sku_review.validate_review(sessions, source)
+                        review = source['sku_review']
+                        mapping, mapping_path, mapping_hash = source['mapping'], source['catalog_file'], source['mapping_sha256']
                     plan = pipeline.prepare(state["session_id"], action, output_root=args.output_root or output_root,
-                        operation=operation, targets=targets, mapping_override=mapping, mapping_path=args.mapping,
+                        operation=operation, targets=targets, mapping_override=mapping, mapping_path=mapping_path,
+                        sku_review=review,
                         expected_mapping_sha256=mapping_hash, mapping_sheet=args.sheet, scope=scope,
                         approved_state=state if imported else None,
                         expected_output_id=confirmed_output_id(order, args.output_root) if action != "organize" else None)
@@ -358,12 +375,13 @@ def run_liquidation(parser, args):
         legacy.require_frozen_preview_arguments(parser, args)
         require(args.preview_id, 'liquidation-run 需要 --preview-id 指定已核对的清算图包预览')
         return legacy.print_execution_result(liquidation.run(args.workspace, args.preview_id), args.command)
-    legacy.require_only_arguments(parser, args, {'product', 'asin', 'template', 'output_root'},
+    legacy.require_only_arguments(parser, args, {'product', 'asin', 'template', 'output_root', 'confirm_asins'},
                                   'liquidation-preview 不支持这些选项：')
     require(args.product is not None or args.asin is not None, '请指定 --product 或 --asin')
+    require(not args.confirm_asins or args.asin, '--confirm-asins 只适用于 --asin')
     mode, values = ('product', args.product) if args.product is not None else ('asin', args.asin)
     result = liquidation.preview(args.workspace, mode=mode, values='\n'.join(values),
-                                 template=args.template, output_root=args.output_root)
+                                 template=args.template, output_root=args.output_root, confirm_asins=args.confirm_asins)
     legacy.print_execution_result(result, args.command)
     return 0 if result['preview_id'] else 2
 

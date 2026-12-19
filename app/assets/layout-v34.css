@@ -272,6 +272,23 @@ dialog > .actions:last-child { position: sticky; bottom: -22px; background: whit
 .dialog-error, .liquidation-error { color: #80392c; background: #fff1eb; border-radius: 8px; padding: 8px 12px; margin-top: 10px; overflow-wrap: anywhere; white-space: pre-line; }
 
 #liquidation-dialog { width: 680px; }
+#sku-review-dialog details, #sku-review-dialog > label { display: block; margin: 12px 0; }
+#sku-review-dialog summary { font-weight: 600; }
+#sku-review-dialog .muted { font-size: 13px; margin-top: 8px; }
+#sku-review-dialog .sku-choice {
+  display: grid; grid-template-columns: minmax(190px, 1.6fr) minmax(100px, .7fr) minmax(150px, 1fr) minmax(110px, .85fr);
+  align-items: center; gap: 9px; padding: 12px 0; border-bottom: 1px solid var(--line);
+}
+.sku-choice > * { min-width: 0; overflow-wrap: anywhere; }
+.sku-choice small { display: block; margin-top: 3px; color: #586f63; }
+#sku-review-error { background: #fff1eb; color: #933414; border-radius: 8px; padding: 10px; overflow-wrap: anywhere; }
+#sku-assigned { display: grid; gap: 8px; max-height: 28vh; overflow: auto; padding-top: 10px; }
+#sku-assigned label { display: inline-block; margin: 4px 14px 4px 0; }
+#sku-parent { min-width: 235px; }
+#sku-manual-button, #sku-resume-button, #home-report-select { margin-top: 6px; }
+@media (max-width: 760px) {
+  #sku-review-dialog .sku-choice { grid-template-columns: 1fr 1fr; }
+}
 .liquidation-template {
   display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
   padding: 12px; margin-bottom: 14px; border: 1px dashed #9dbfaf;

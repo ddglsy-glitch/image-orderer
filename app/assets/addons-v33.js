@@ -225,10 +225,17 @@ function slotButtons(){
  window.drawSlotScope34?.();
 }
 function showSlotSelection(){
- const colors=actualColors();
- $('export-slots').innerHTML=Array.from({length:9},(_,i)=>{const label=M.slot(i+1);return `<label><input type="checkbox" value="${label}" ${i===0?'checked':''}> ${label}${i===0?'（主图）':''}</label>`;}).join('');
- $('export-color-mode').value='all';$('export-colors-box').hidden=true;
- $('export-colors').innerHTML=colors.map(c=>`<label><input type="checkbox" value="${esc(c)}"> ${esc(c)}</label>`).join('');
+ const colors=actualColors(), scoped=S.scope?.mode==='colors';
+ $('export-slots').innerHTML=Array.from({length:9},(_,i)=>{
+  const label=M.slot(i+1), name=i===0?'主图':`第${i}张附图`;
+  return `<label><input type="checkbox" value="${label}" ${i===0?'checked':''}> ${label}（${name}）</label>`;
+ }).join('');
+ $('export-color-mode').value=scoped?'colors':'all';
+ $('export-colors-box').hidden=!scoped;
+ $('export-colors').innerHTML=colors.map(c=>{
+  const checked=scoped&&M.allows(S.scope,c)?' checked':'';
+  return `<label><input type="checkbox" value="${esc(c)}"${checked}> ${esc(c)}</label>`;
+ }).join('');
  const unknown=S.files.filter(f=>!f.color).length;$('export-colors-note').textContent=`实际有图颜色 ${colors.length} 个；报告中的空颜色不加入。${unknown?'另有 '+unknown+' 张待指定颜色图片，不参与输出。':''}`;
  slotButtons();$('slot-dialog').showModal();
 }
@@ -280,7 +287,14 @@ async function previewSlotOutput(action){
    checkRevision();
   }
   requireOutputProduct(action);
-  const plan=await api('/api/slot-preview',{session_id:session.session_id,revision,action,colors,slots});
+  const body={session_id:session.session_id,revision,action,colors,slots};
+  if(window.reviewSkuOutput){
+   body.review_id=await window.reviewSkuOutput(body);
+   if(!current()||body.review_id===false)return;
+   checkRevision();
+   requireOutputProduct(action);
+  }
+  const plan=await api('/api/slot-preview',body);
   if(!current())return;
   checkRevision();
   if(plan.session_id!==session.session_id||plan.action!==action)throw Error('返回的预览与所选操作不符，请重新预览。');

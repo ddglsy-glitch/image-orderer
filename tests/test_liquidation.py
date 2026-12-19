@@ -15,7 +15,9 @@ from zipfile import ZipFile
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app/scripts'))
+import catalog_data
 import liquidation
+import sku_review
 from local_app_v34 import LocalServer
 from session_v34 import Sessions
 import workflow_v34
@@ -34,7 +36,7 @@ REPORT_ROWS = [
 ]
 
 
-class LiquidationTests(unittest.TestCase):
+class DesktopWorkflowCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory(prefix='图序 清算合成-'))).resolve()
         self.workspace = self.root / 'workspace'
@@ -86,6 +88,8 @@ class LiquidationTests(unittest.TestCase):
         finally:
             connection.close()
 
+
+class LiquidationTests(DesktopWorkflowCase):
     def check_archives(self, result, asins, template, *, parts=1):
         self.assertEqual(result['asin_count'], len(asins))
         self.assertEqual(result['image_count'], len(asins) * len(SLOTS))
@@ -232,6 +236,146 @@ class LiquidationTests(unittest.TestCase):
         result = self.cli('liquidation-run', '--preview-id', preview['preview_id'])
         self.check_archives(result, asins, self.default, parts=2)
 
+    def test_asin_input_resembling_a_product_requires_explicit_intent(self):
+        code = 'AA12345678'
+        self.activate_report([(code, 'B000000010'), (code + '-Red-S', 'B000000011')])
+        self.start_server()
+        query = {'mode': 'asin', 'values': code.lower(), 'output_root': str(self.output)}
+        status, warning = self.request('/api/liquidation/preview', query)
+        self.assertEqual(status, 200, warning)
+        self.assertTrue(warning['problems'][0]['looks_like_product'])
+        self.assertIsNone(warning['preview_id'])
+        self.assertFalse(warning['groups'])
+        status, by_product = self.request('/api/liquidation/preview', {**query, 'mode': 'product'})
+        self.assertEqual(status, 200, by_product)
+        self.assertEqual(by_product['groups'][0]['asins'], ['B000000010', 'B000000011'])
+
+        self.cli('liquidation-preview', '--asin', code, '--output-root', self.output, expect=2)
+        explicit = self.cli('liquidation-preview', '--asin', code, '--confirm-asins', '--output-root', self.output)
+        self.check_archives(self.cli('liquidation-run', '--preview-id', explicit['preview_id']),
+                            [code], self.default)
+        status, invalid = self.request('/api/liquidation/preview', {**query, 'confirm_asins': 'false'})
+        self.assertEqual(status, 400, invalid)
+
+    def test_version_priority_and_excluded_skus_allow_complete_products_only(self):
+        self.activate_report([*REPORT_ROWS,
+                              ('AA1-Red-S-MFN', 'B000000011'),
+                              ('AA1-Red-M-MFN', 'B000000040'),
+                              ('AA1-Red-M-T01', 'B000000041'),
+                              ('AA1-Red-M-T01-MFN', 'B000000041'),
+                              ('AA1-Blue-S-T02-MFN', 'B000000042'),
+                              ('BB2-Black-L-T02', 'B000000025'),
+                              ('ZZ9-White-S-1', 'B000000095')], asin_header='asin1')
+        self.start_server()
+        query = {'mode': 'product', 'values': 'BB2 AA1 ZZ9', 'output_root': str(self.output)}
+        status, response = self.request('/api/liquidation/preview', query)
+        self.assertEqual(status, 200, response)
+        self.assertIsNone(response['preview_id'])
+        issues = {issue['product']: issue['message'] for issue in response['problems']}
+        self.assertEqual(issues.keys(), {'BB2', 'ZZ9'})
+        self.assertIn('T02', issues['BB2'])
+        self.assertIn('ZZ9-White-S-1', issues['ZZ9'])
+        self.assertEqual([group['product'] for group in response['groups']], ['AA1'])
+        status, ready = self.request('/api/liquidation/preview', {**query, 'values': 'AA1'})
+        self.assertEqual(status, 200, ready)
+        self.assertTrue(ready['preview_id'])
+        status, result = self.request('/api/liquidation/run', {'preview_id': ready['preview_id']})
+        self.assertEqual(status, 200, result)
+        self.check_archives(result, ['B000000010', 'B000000011', 'B000000041', 'B000000013'], self.default)
+
+    def test_manually_saved_mapping_changes_invalidate_a_product_preview(self):
+        self.activate_report()
+        preview = self.cli('liquidation-preview', '--product', 'AA1', '--output-root', self.output)
+        version = self.cli('status')['catalog']['version']
+        saved = sku_review.saved_path(self.workspace, version, 'AA1')
+        saved.parent.mkdir(exist_ok=True, parents=True)
+        saved.write_text('{}', encoding='utf-8')
+        stale = self.cli('liquidation-run', '--preview-id', preview['preview_id'], expect=2)
+        self.assertIn('重新预览', stale['error'])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_only_full_manual_resolution_of_t02_can_publish_a_complete_style(self):
+        self.activate_report([*REPORT_ROWS, ('AA1-Red-M-T02', 'B000000031'),
+                              ('AA1-Blue-S-T02', 'B000000032')], asin_header='asin1')
+        self.start_server()
+        query = {'product': 'AA1', 'manual': True}
+        for remaining, color, asin in [(1, 'Red', 'B000000031'), (0, 'Blue', 'B000000013')]:
+            status, selection = self.request('/api/sku-review', query)
+            self.assertEqual(status, 200, selection)
+            self.assertEqual(len(selection['pending']), remaining + 1)
+            group = next(item for item in selection['pending'] if item['color'] == color)
+            choice = {'color': color, 'asin': asin}
+            status, result = self.request('/api/sku-choose', {
+                **query, 'token': selection['token'], 'answers': {group['id']: choice}, 'save': True,
+            })
+            self.assertEqual(status, 200, result)
+            preview = self.cli('liquidation-preview', '--product', 'AA1',
+                               '--output-root', self.output, expect=2 if remaining else 0)
+            if remaining:
+                self.assertIsNone(preview['preview_id'])
+                self.assertIn('Blue-S-T02', preview['problems'][0]['message'])
+                self.assertNotIn('Red-M-T02', preview['problems'][0]['message'])
+        result = self.cli('liquidation-run', '--preview-id', preview['preview_id'])
+        self.check_archives(result, ['B000000010', 'B000000011', 'B000000031', 'B000000013'], self.default)
+
+    def test_saved_product_outside_report_can_be_selected_with_manual_parent(self):
+        self.activate_report()
+        self.start_server()
+        query = {'product': 'CC3', 'manual': True}
+        status, context = self.request('/api/sku-review', query)
+        self.assertEqual(status, 200, context)
+        status, result = self.request('/api/sku-choose', {
+            **query, 'token': context['token'], 'save': True, 'parent_asin': 'B000000050',
+            'extra': [{'color': 'White', 'asin': 'B000000051'}],
+        })
+        self.assertEqual(status, 200, result)
+        preview = self.cli('liquidation-preview', '--product', 'CC3', '--output-root', self.output)
+        self.assertEqual(preview['groups'][0]['parent_asin'], 'B000000050')
+        self.assertEqual(preview['groups'][0]['asins'], ['B000000050', 'B000000051'])
+        self.check_archives(self.cli('liquidation-run', '--preview-id', preview['preview_id']),
+                            ['B000000050', 'B000000051'], self.default)
+
+    def test_manually_entered_parents_cannot_collide_in_the_same_batch(self):
+        self.activate_report()
+        self.start_server()
+        for product, asin in [('CC3', 'B000000051'), ('DD4', 'B000000052')]:
+            query = {'product': product, 'manual': True}
+            status, context = self.request('/api/sku-review', query)
+            self.assertEqual(status, 200, context)
+            status, result = self.request('/api/sku-choose', {
+                **query, 'token': context['token'], 'save': True, 'parent_asin': 'B000000050',
+                'extra': [{'color': 'White', 'asin': asin}],
+            })
+            self.assertEqual(status, 200, result)
+        preview = self.cli('liquidation-preview', '--product', 'CC3 DD4 AA1', '--output-root', self.output, expect=2)
+        self.assertIsNone(preview['preview_id'])
+        self.assertEqual([item['product'] for item in preview['problems']], ['CC3', 'DD4'])
+        self.assertEqual([item['product'] for item in preview['groups']], ['AA1'])
+
+    def test_legacy_report_needs_reimport_for_products_but_manual_asins_are_still_available(self):
+        with patch.object(catalog_data, 'CLEANER_SCHEMA', catalog_data.SKU_RULES_SCHEMA - 1):
+            self.activate_report()
+        result = self.cli('liquidation-preview', '--product', 'AA1', '--output-root', self.output, expect=2)
+        self.assertIn('重新导入', result['error'])
+        manual = self.cli('liquidation-preview', '--asin', 'B000000011', '--output-root', self.output)
+        self.assertTrue(manual['preview_id'])
+
+    def test_incremental_report_retaining_an_old_parent_rechecks_its_source(self):
+        with patch.object(catalog_data, 'CLEANER_SCHEMA', 3):
+            self.activate_report([('AA1', 'B000000010'), ('AA1-Red-S', 'B000000011')], asin_header='asin1')
+        delta = self.root / '更新子体.csv'
+        delta.write_text('seller-sku,asin1\nAA1-Red-S,B000000012\n', encoding='utf-8')
+        self.cli('catalog', '--incremental', '--source', delta)
+        args = ('liquidation-preview', '--product', 'AA1', '--output-root', self.output)
+        preview = self.cli(*args)
+        self.assertEqual(preview['groups'][0]['asins'], ['B000000010', 'B000000012'])
+        (self.root / '合成商品报告.csv').unlink()
+        invalid = self.cli(*args, expect=2)
+        self.assertIsNone(invalid['preview_id'])
+        self.assertIn('重新导入完整商品报告', invalid['problems'][0]['message'])
+        self.assertTrue(self.cli('liquidation-preview', '--asin', 'B000000012',
+                                 '--output-root', self.output)['preview_id'])
+
     def test_invalid_input_and_conflict_never_produce_a_partial_confirmation(self):
         self.activate_report([*REPORT_ROWS, ('BB2-Black-L', 'B000000011')])
         self.cli('settings', '--output-root', self.output)
@@ -303,6 +447,26 @@ class LiquidationTests(unittest.TestCase):
         result = self.cli('liquidation-run', '--preview-id', preview_id, expect=2)
         self.assertIn('请重新预览', result['error'])
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_pre_classification_plan_cannot_publish_but_completed_delivery_is_accessible(self):
+        self.activate_report()
+        for already_published in (False, True):
+            with self.subTest(already_published=already_published):
+                preview = self.cli('liquidation-preview', '--product', 'AA1', '--output-root', self.output)
+                preview_id = preview['preview_id']
+                if already_published:
+                    result = self.cli('liquidation-run', '--preview-id', preview_id)
+                record = self.workspace / 'liquidation-previews' / preview_id / 'preview.json'
+                legacy = json.loads(record.read_text(encoding='utf-8'))
+                legacy['format_version'] = 1
+                legacy['report'].pop('saved_mappings')
+                record.write_text(json.dumps(legacy, ensure_ascii=False), encoding='utf-8')
+                if already_published:
+                    self.assertEqual(self.cli('liquidation-run', '--preview-id', preview_id), result)
+                    self.assertEqual(liquidation.finished_output(self.workspace, preview_id), Path(result['output_dir']))
+                else:
+                    stale = self.cli('liquidation-run', '--preview-id', preview_id, expect=2)
+                    self.assertIn('重新预览', stale['error'])
 
     def test_mutated_template_or_changed_report_requires_a_fresh_preview(self):
         self.activate_report()

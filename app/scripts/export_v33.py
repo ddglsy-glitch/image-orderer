@@ -87,7 +87,7 @@ class SlotExport:
 
     def prepare(self, session_id, action='package', *, colors=None, slots=None, output_root=None,
                 mapping_override=None, mapping_path=None, expected_mapping_sha256=None, mapping_sheet=None,
-                expected_output_id=None, approved_plan=None):
+                expected_output_id=None, approved_plan=None, sku_review=None):
         require(action in {'images', 'package'}, '按位置生成只支持 ASIN 图片或 ZIP')
         with self.sessions.lock:
             require(session_id not in self.sessions.busy, '任务正在执行')
@@ -147,6 +147,9 @@ class SlotExport:
                     'signature': self.signature(state, chosen, values)}
             if new_asins:
                 plan['new_asins'] = new_asins
+            if sku_review:
+                from sku_review import task_review
+                task_review(plan, sku_review, asin_by_color)
             if mapping_sheet is not None:
                 plan['mapping_sheet'] = mapping_sheet
             if hasattr(self.pipeline, 'output_preview_revision'):
@@ -224,7 +227,7 @@ class SlotExport:
                             output_root=output_root or original['output_root'],
                             mapping_override=None if older_preview else original['mapping'],
                             mapping_path=original['catalog_file'], expected_mapping_sha256=original['mapping_sha256'],
-                            mapping_sheet=original.get('mapping_sheet'),
+                            mapping_sheet=original.get('mapping_sheet'), sku_review=original.get('sku_review'),
                             expected_output_id=confirmed_output_id(original, output_root), approved_plan=original)
 
     def start(self, preview_id, *, background=True):
@@ -271,6 +274,7 @@ class SlotExport:
                 'output': str(job), 'output_root': plan['output_root'], 'delivery_root': plan['delivery_root'], 'created_at': plan['created_at'],
                 'image_count': plan['output_count'], 'zip_files': [], 'worker_pid': os.getpid(),
                 'slot_worker_claim': True, 'started_at': now()}
+        task.update(asin_count=plan['asin_count'], pending_count=plan.get('pending_count', 0))
         if 'output_root_id' in plan:
             task['output_root_id'] = plan['output_root_id']
         job.mkdir(exist_ok=True)

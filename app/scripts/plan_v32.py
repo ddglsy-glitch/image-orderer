@@ -31,7 +31,7 @@ def batch_members(files, summary):
 
 def prepare(pipeline, session_id, action='package', *, output_root=None, scope=None,
             operation='organize', targets=None, mapping_override=None, mapping_path=None, expected_mapping_sha256=None,
-            mapping_sheet=None, approved_state=None, expected_output_id=None):
+            mapping_sheet=None, approved_state=None, expected_output_id=None, sku_review=None):
     require(action in {'organize','package','images'} and operation in {'organize','rename-only'},'未知执行方式')
     require(operation!='rename-only' or action=='organize','高级替换仅负责改名')
     sessions = pipeline.sessions
@@ -158,6 +158,9 @@ def prepare(pipeline, session_id, action='package', *, output_root=None, scope=N
               **batch_members(state['files'], summary)}
         if new_asins:
             plan['new_asins'] = new_asins
+        if sku_review:
+            from sku_review import task_review
+            task_review(plan, sku_review, asin_by_color)
         if draft_before is not None:
             plan['draft_before'] = draft_before
         if shared_rename_targets:

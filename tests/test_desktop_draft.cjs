@@ -2106,3 +2106,83 @@ test('returning home releases global buttons disabled by a conflicting or unsync
   h.context.render();
   for(const id of controls)assert.equal(h.$(id).disabled,false,id);
 });
+
+test('recent drafts distinguish same-named folders and display actionable output states', async () => {
+  const h = fixture(async () => ({drafts:[
+    {session_id:'one',root:'C:/May/AA1',product:'AA1',last_status:'packaged',pending_count:2},
+    {session_id:'two',root:'C:/June/AA1',product:'AA1',last_status:'package-failed'},
+  ], warnings:[]}));
+  await h.context.recent();
+  const list = h.$('recent').innerHTML;
+  assert.match(list, /<b>May\/AA1<\/b>.*待补 2 项/);
+  assert.match(list, /<b>June\/AA1<\/b>.*上次输出失败/);
+});
+
+test('opening a different dropped folder saves the current draft and never confirms the supplement', async () => {
+  const calls = [];
+  const h = fixture(async (route, body) => {
+    calls.push({route,body});
+    if (route === '/api/save') return draft('draft',2);
+    if (route === '/api/drop/preview') return {kind:'open',preview_id:'other-folder'};
+    if (route === '/api/drop/apply') return {session:{...draft('other'), product:'BB2',root:'C:/BB2'}};
+    if (route === '/api/recent?details=1') return [];
+    assert.fail(route);
+  });
+  h.context.setSession(draft());
+  h.S.dirty++;
+  h.context.describeDrop({kind:'append', paths:['C:/BB2'], copy_count:2,
+    single_folder:true, preview_id:'old-preview', copy_to:'C:/synthetic/copies', conflicts:[]});
+  assert.equal(h.$('drop-open-folder').hidden, false);
+  assert.match(h.$('drop-summary').textContent, /DEMO[\s\S]*BB2/);
+  await h.$('drop-open-folder').onclick();
+  assert.deepEqual(calls.map(item=>item.route), ['/api/save','/api/drop/preview','/api/drop/apply','/api/recent?details=1']);
+  assert.equal(calls[1].body.session_id, undefined);
+  assert.equal(calls[2].body.preview_id, 'other-folder');
+  assert.equal(h.S.session.session_id, 'other');
+});
+
+test('partial output displays product, missing slots and the one-click pending review action', async () => {
+  const h = fixture(async route => assert.fail(route));
+  h.context.setSession(draft());
+  h.S.job = {session_id:'draft',task_id:'partial',operation:'export-only',product:'DEMO',
+    status:'packaged',colors:['Black','White'],slots:['MAIN','PT01'],zip_files:[],
+    pending_count:2, missing:[{color:'White', slots:['PT01']}],asin_count:5};
+  let resumed;
+  h.context.window.resumePendingMappings = job => {resumed = job;};
+  h.context.renderResult();
+  const markup = h.$('result').innerHTML;
+  assert.match(markup, /DEMO.*5 个 ASIN.*White 缺 PT01.*待补 2 项/);
+  assert.match(markup, /data-job-action="resume-mapping"/);
+  await h.$('result').onclick({target:{closest:()=>({dataset:{jobAction:'resume-mapping'}})}});
+  assert.equal(resumed, h.S.job);
+});
+
+test('ordinary generation only submits the approved SKU review for the current saved draft', async () => {
+  const calls = [];
+  const h = fixture(async (route, body) => {
+    if (route === '/api/settings') return {output_root:'C:/exports'};
+    assert.equal(route, '/api/preview');
+    calls.push(body);
+    return {summary:[], handled_colors:[], untouched_colors:[], output_count:1, asin_count:1};
+  });
+  h.context.setSession(draft());
+  let selection = false;
+  h.context.window.reviewSkuOutput = async body => {
+    assert.equal(h.$('busy').hidden, true);
+    assert.equal(body.scope.mode, 'all');
+    assert.equal(body.revision, 1);
+    return selection;
+  };
+  await h.context.preview('package');
+  assert.equal(calls.length, 0);
+  selection = 'synthetic-review';
+  await h.context.preview('package');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].review_id, selection);
+  h.context.window.reviewSkuOutput = async () => {
+    h.S.session.revision++;
+    return selection;
+  };
+  await assert.rejects(h.context.preview('package'), /已过期/);
+  assert.equal(calls.length, 1);
+});

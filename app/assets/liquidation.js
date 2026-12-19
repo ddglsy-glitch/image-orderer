@@ -6,11 +6,14 @@
   const templateCard = $('liquidation-template');
   const thumbnail = $('liquidation-thumbnail');
   const mode = () => $('liquidation-mode').querySelector(':checked').value;
+  const parentReminder = '整款清算时，请同时填入父 ASIN 和所有需要换图的子 ASIN。';
   let phase = 'setup';
   let working = false;
   let template;
   let outputRoot;
   let plan;
+  let excluded = [];
+  let reviewedValues;
   let nativeReply;
 
   function showError(message = '') {
@@ -32,6 +35,9 @@
     $('liquidation-preview').hidden = !setup;
     $('liquidation-back').hidden = $('liquidation-run').hidden = !review;
     $('liquidation-open').hidden = !result;
+    $('liquidation-remaining').hidden = !result || !excluded.length;
+    for (const button of $('liquidation-problems').querySelectorAll('button')) button.disabled = working;
+    $('liquidation-remaining').disabled = working;
     for (const id of ['close', 'back', 'open', 'select-template', 'choose-output', 'mode', 'input']) {
       $('liquidation-' + id).disabled = working;
     }
@@ -45,8 +51,8 @@
     $('liquidation-input-label').textContent = product ? '款号' : 'ASIN';
     input.placeholder = product ? '例如 A1001，每行一个款号' : '例如 B0EXAMPLE1，每行一个 ASIN';
     $('liquidation-input-tip').textContent = product
-      ? '按当前商品报告查找每款的父 ASIN 和全部子 ASIN。可直接粘贴表格，也支持空格和中英文逗号。'
-      : '可输入父 ASIN 或子 ASIN，支持直接粘贴表格、空格和中英文逗号。';
+      ? '按当前报告查找父体和有效子体。有待核对的款号会单独列出。'
+      : parentReminder + '可直接粘贴表格，也支持空格和中英文逗号。';
   }
 
   function showTemplate(selected) {
@@ -92,27 +98,59 @@
     showTemplate(await api('/api/liquidation/template', {template:path}));
   }
 
-  function displayReview(next) {
-    plan = next;
-    if (next.template?.thumbnail_url) showTemplate(next.template);
-    const problems = next.problems;
-    const count = next.asin_count;
-    const parentCount = new Set(next.groups.map(group => group.parent_asin).filter(Boolean)).size;
-    const roles = parentCount ? `（${parentCount} 个父 ASIN，${count - parentCount} 个子 ASIN）` : '';
-    const duplicate = next.duplicate_count ? `，输入去重 ${next.duplicate_count} 项` : '';
-    const end = count > 0
-      ? `，${next.image_count} 张图片（${problems.length ? '修正输入后重新计算 ZIP 数量' : `${next.zip_count} 个 ZIP`}）`
-      : '';
-    $('liquidation-review-summary').textContent = `识别到 ${count} 个 ASIN${roles}${end}${duplicate}。`;
-    $('liquidation-review-output').textContent = '输出目录 ' + next.output_root;
+  function showProblems({mode, problems, groups}) {
+    const incomplete = mode === 'product';
+    const possibleProducts = problems.some(issue => issue.looks_like_product);
+    const canUseCodes = possibleProducts && problems.every(issue =>
+      issue.looks_like_product && /^[A-Za-z0-9]{10}$/.test(issue.input));
+    const completeOnly = incomplete && groups.length > 0;
+    $('liquidation-problem-title').textContent = incomplete
+      ? `${problems.length} 款未齐，请核对`
+      : possibleProducts ? '输入中有商品报告里的款号，请核对输入方式' : '请修正以下输入后重新预览';
     const issueList = $('liquidation-problem-list');
     issueList.replaceChildren();
     for (const problem of problems) {
       const row = document.createElement('li');
       row.textContent = [problem.input, problem.message].filter(Boolean).join(' — ');
+      if (incomplete && problem.product && window.reviewLiquidationProduct) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = '处理此款';
+        button.onclick = () => operate('正在核对该款 ASIN…', async () => {
+          if (await window.reviewLiquidationProduct(problem.product)) {
+            await loadReview(reviewedValues, excluded);
+          }
+        });
+        row.append(' ', button);
+      }
       issueList.append(row);
     }
     $('liquidation-problems').hidden = !problems.length;
+    $('liquidation-decisions').hidden = !completeOnly && !possibleProducts;
+    $('liquidation-complete-only').hidden = !completeOnly;
+    $('liquidation-complete-only').textContent = `仅预览已齐的 ${groups.length} 款`;
+    $('liquidation-as-products').hidden = !possibleProducts;
+    $('liquidation-as-asins').hidden = !canUseCodes;
+  }
+
+  function exclusionNote() {
+    return excluded.length ? `\n本批跳过 ${excluded.length} 个未齐款号（${excluded.join('、')}）。` : '';
+  }
+
+  function displayReview(next) {
+    plan = next;
+    if (next.template?.thumbnail_url) showTemplate(next.template);
+    const count = next.asin_count;
+    const parentCount = new Set(next.groups.map(group => group.parent_asin).filter(Boolean)).size;
+    const roles = parentCount ? `（${parentCount} 个父 ASIN，${count - parentCount} 个子 ASIN）` : '';
+    const duplicate = next.duplicate_count ? `，输入去重 ${next.duplicate_count} 项` : '';
+    const end = count > 0 ? `，${next.image_count} 张图片（${next.zip_count} 个 ZIP）` : '';
+    const matched = next.mode === 'product' && next.problems.length ? '已齐款号共' : '识别到';
+    $('liquidation-review-hint').textContent = '本批所有主图和附图均使用上方图片。' +
+      (next.mode === 'asin' ? parentReminder : '');
+    $('liquidation-review-summary').textContent = `${matched} ${count} 个 ASIN${roles}${end}${duplicate}。` + exclusionNote();
+    $('liquidation-review-output').textContent = '输出目录 ' + next.output_root;
+    showProblems(next);
     const groups = $('liquidation-groups');
     groups.replaceChildren();
     for (const {product, asins, parent_asin: parentAsin} of next.groups) {
@@ -139,7 +177,7 @@
 
   function displayResult(result) {
     $('liquidation-result-summary').textContent =
-      `已为 ${result.asin_count} 个 ASIN 生成 ${result.image_count} 张图片，共 ${result.zip_count} 个 ZIP。`;
+      `已为 ${result.asin_count} 个 ASIN 生成 ${result.image_count} 张图片，共 ${result.zip_count} 个 ZIP。` + exclusionNote();
     $('liquidation-result-path').textContent = result.output_dir;
     const archives = $('liquidation-archives');
     archives.replaceChildren();
@@ -156,8 +194,9 @@
     if (!mayReceiveDrop() || working) return;
     phase = 'setup';
     plan = null;
+    excluded = [];
     input.value = '';
-    $('liquidation-mode').querySelector('[value="product"]').checked = true;
+    $('liquidation-mode').querySelector('[value="asin"]').checked = true;
     showTemplate(null);
     showOutput(S.output_root);
     updateInputHint();
@@ -177,12 +216,19 @@
   $('liquidation-mode').onchange = updateInputHint;
   input.oninput = () => { showError(); updateControls(); };
   $('liquidation-close').onclick = () => dialog.close();
-  $('liquidation-back').onclick = () => {
+  function returnToSetup() {
+    if (working) return;
     phase = 'setup';
     plan = null;
+    excluded = [];
     showError();
     updateControls();
     input.focus();
+  }
+  $('liquidation-back').onclick = returnToSetup;
+  $('liquidation-remaining').onclick = () => {
+    input.value = excluded.join('\n');
+    returnToSetup();
   };
   dialog.addEventListener('cancel', event => { if (working) event.preventDefault(); });
   thumbnail.onerror = () => { thumbnail.hidden = true; };
@@ -195,22 +241,40 @@
   $('liquidation-choose-output').onclick = () => operate('请选择输出目录…', async () => {
     if (await chooseOutput()) showOutput(S.output_root);
   });
-  $('liquidation-preview').onclick = async () => {
+  async function loadReview(values, skipped, confirmAsins = false) {
+    const next = await api('/api/liquidation/preview', {
+      mode:mode(), values, output_root:outputRoot, confirm_asins:confirmAsins,
+      template:template.is_default ? undefined : template.path,
+    });
+    reviewedValues = values;
+    excluded = skipped;
+    displayReview(next);
+  }
+
+  $('liquidation-complete-only').onclick = () => operate('正在核对已齐款号…', () =>
+    loadReview(plan.groups.map(group => group.product).join('\n'),
+      [...excluded, ...plan.problems.map(issue => issue.input)]));
+  $('liquidation-as-products').onclick = () => {
+    $('liquidation-mode').querySelector('[value="product"]').checked = true;
+    updateInputHint();
+    returnToSetup();
+    return previewInput();
+  };
+  $('liquidation-as-asins').onclick = () => operate('正在核对指定 ASIN…', () =>
+    loadReview(reviewedValues, [], true));
+  async function previewInput() {
     await operate('正在核对图片、ASIN 和 ZIP 数量…', async () => {
       if (!outputRoot) {
         if (!await chooseOutput()) return;
         showOutput(S.output_root);
       }
-      const next = await api('/api/liquidation/preview', {
-        mode:mode(), values:input.value, output_root:outputRoot,
-        template:template.is_default ? undefined : template.path,
-      });
-      displayReview(next);
+      await loadReview(input.value, []);
     });
     if (phase === 'review') {
       $(plan.preview_id ? 'liquidation-run' : 'liquidation-back').focus();
     }
-  };
+  }
+  $('liquidation-preview').onclick = previewInput;
   $('liquidation-run').onclick = async () => {
     await operate('正在生成并校验清算 ZIP…', async () => {
       displayResult(await api('/api/liquidation/run', {preview_id:plan.preview_id}));

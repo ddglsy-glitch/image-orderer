@@ -9,6 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import liquidation
+import sku_review
+import task_journal
 import local_app_v33 as previous
 from catalog_data import color_spelling
 from catalog_v31 import Reports
@@ -20,6 +22,7 @@ from local_app_v32 import ZipDownloadStatus, native_picker
 from pipeline_v34 import Pipeline
 from preparation_v33 import Preparation
 from reorder_review import ReorderRequired
+from session_v3 import read_draft_record
 from session_v34 import Sessions, VERSION
 
 
@@ -62,6 +65,37 @@ class LocalServer(previous.LocalServer):
 
 
 class Handler(previous.Handler):
+    def _draft_status(self, row):
+        try:
+            state = row if 'files' in row else read_draft_record(self.server.sessions.file(row['session_id']))
+            tasks = []
+            for job_id in {state.get('last_output_job'), state.get('last_job')} - {None}:
+                path = self.server.pipeline.task_path(job_id) / 'task.json'
+                if path.is_file():
+                    task = task_journal.read_task(path)
+                    if task['session_id'] == state['session_id']:
+                        tasks.append(task)
+            result = {}
+            if tasks:
+                latest = max(tasks, key=self.server.pipeline.output_started_at)
+                result['last_status'] = latest['status']
+            for task in tasks:
+                if (task['task_id'] == state.get('last_output_job') and task.get('pending_count')
+                        and task['status'] in ('packaged', 'images-ready')
+                        and task['product'] == state['product'] and task['catalog_version'] == state['catalog_version']):
+                    result.update(pending_count=task['pending_count'], pending_sku_task=task['task_id'])
+            return result
+        except (OSError, ValueError, TypeError, KeyError):
+            return {}
+
+    def preview_draft(self, data, prepare, **options):
+        if data.get('review_id'):
+            require(data.get('action') in ('images', 'package') and data.get('operation', 'organize') == 'organize',
+                    'ASIN 核对仅适用于生成图片或 ZIP')
+            with self.server.sessions.lock:
+                sku_review.reviewed_output(self.server.pipeline, data, options)
+        return super().preview_draft(data, prepare, **options)
+
     def liquidation_template(self, info, png):
         # Only serve a resized, re-encoded image. Thumbnail URLs carry no local paths.
         key = secrets.token_hex(16)
@@ -80,16 +114,18 @@ class Handler(previous.Handler):
             if path == '/api/catalog':
                 labels = [*value['all_colors'], *(row[0] for row in value['basic_colors'])]
                 value = {**value, 'color_keys': color_keys(labels)}
+            elif path == '/api/recent' and 'drafts' in value:
+                value = {**value, 'drafts': [{**row, **self._draft_status(row)} for row in value['drafts']]}
             elif 'session_id' in value and 'files' in value and 'extra_colors' in value:
                 if path.startswith('/api/session/') or path in {
                     '/api/open-path', '/api/open-folder', '/api/import', '/api/catalog-switch/apply',
                 }:
                     value = self.server.sessions.present_product(value)
-                value = {**value, 'color_keys': session_color_keys(value)}
+                value = {**value, 'color_keys': session_color_keys(value), **self._draft_status(value)}
                 value.pop('product_proof', None)
             elif path == '/api/drop/apply' and 'session' in value:
                 state = self.server.sessions.present_product(value['session'])
-                value = {**value, 'session': {**state, 'color_keys': session_color_keys(state)}}
+                value = {**value, 'session': {**state, 'color_keys': session_color_keys(state), **self._draft_status(state)}}
                 value['session'].pop('product_proof', None)
             elif path == '/api/slot-from-order':
                 value = {**value, 'color_keys': color_keys(value['colors'])}
@@ -98,7 +134,8 @@ class Handler(previous.Handler):
     def do_GET(self):
         url = urlsplit(self.path)
         assets = {'/assets/addons-v34.js': 'text/javascript', '/assets/layout-v34.css': 'text/css',
-                  '/assets/reorder-review.js': 'text/javascript', '/assets/liquidation.js': 'text/javascript'}
+                  '/assets/reorder-review.js': 'text/javascript', '/assets/liquidation.js': 'text/javascript',
+                  '/assets/sku-review.js': 'text/javascript'}
         thumbnail_prefix = '/api/liquidation/thumbnail/'
         if url.path not in {'/', '/api/health'} and url.path not in assets and not url.path.startswith(thumbnail_prefix):
             return super().do_GET()
@@ -130,12 +167,19 @@ class Handler(previous.Handler):
         if path in {'/api/liquidation/template', '/api/liquidation/select', '/api/liquidation/preview',
                     '/api/liquidation/run', '/api/liquidation/open'}:
             return self.post_liquidation(path.rsplit('/', 1)[-1])
-        if path not in {'/api/drop/preview', '/api/drop/apply', '/api/color-key', '/api/window/ready'}:
+        if path not in {'/api/drop/preview', '/api/drop/apply', '/api/color-key', '/api/window/ready',
+                        '/api/sku-review', '/api/sku-choose', '/api/sku-resume'}:
             return super().do_POST()
         try:
             self.authenticate(write=True)
             data = self.body()
-            if path == '/api/window/ready':
+            if path == '/api/sku-review':
+                result = sku_review.inspect(self.server.pipeline, data)
+            elif path == '/api/sku-choose':
+                return self.send_persistent(sku_review.choose, self.server.pipeline, data)
+            elif path == '/api/sku-resume':
+                result = previous.export_public(sku_review.resume_preview(self.server.pipeline, data))
+            elif path == '/api/window/ready':
                 with self.server.desktop_exit_guard:
                     if self.server.stopping:
                         self.send_data({'status': 'stopping', 'error': '本机后台正在退出，请重新双击启动图序。'}, 409)
@@ -171,7 +215,8 @@ class Handler(previous.Handler):
                 result = self.liquidation_template(*liquidation.thumbnail(workspace, template=data.get('template')))
             elif action == 'preview':
                 result = liquidation.preview(workspace, mode=data['mode'], values=data['values'],
-                                             template=data.get('template'), output_root=data.get('output_root'))
+                                             template=data.get('template'), output_root=data.get('output_root'),
+                                             confirm_asins=data.get('confirm_asins', False))
                 if result.get('preview_id'):
                     result['template'] = self.liquidation_template(
                         *liquidation.thumbnail(workspace, preview_id=result['preview_id']))

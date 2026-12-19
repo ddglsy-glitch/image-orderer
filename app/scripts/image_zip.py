@@ -296,23 +296,42 @@ def standard_sku_product(sku):
     return match[1] if match else None
 
 
-def _sku_color_parts(sku, spu):
+def _size_token(segment, has_color):
+    token = re.sub(r"[ _#]", "", segment).upper()
+    if (token in SIZES or has_color and (token == "F" or re.fullmatch(r"\d", token))
+            or re.fullmatch(r"(?:X{1,5}[SL]|\d{1,2}(?:X[SL]?|[SL])|\d{2,3})", token)):
+        return token
+    return ""
+
+
+def sku_variant(sku, spu):
+    """Return color, uncertain code prefixes, size and a terminal version marker."""
     sku, spu = str(sku).strip(), str(spu).strip()
     if not sku.casefold().startswith(spu.casefold()):
-        return None, ()
+        return None, (), "", ""
     remainder = sku[len(spu):]
     if not remainder or remainder[0] not in SKU_SEPARATORS:
-        return None, ()  # ME12 must not match ME123.
+        return None, (), "", ""  # ME12 must not match ME123.
     segments = [s.strip() for s in remainder.lstrip(SKU_SEPARATORS).split("-") if s.strip()]
     # The fulfillment suffix does not depend on whether the SKU names a size.
     if len(segments) > 1 and segments[-1].upper() in {"FBA", "FBM"}:
         segments.pop()
-    if segments:
-        size_index = len(segments) - 1
-        token = re.sub(r"[ _#]", "", segments[size_index]).upper()
-        single_digit_size = size_index > 0 and re.fullmatch(r"\d", token)
-        if single_digit_size or token in SIZES or re.fullmatch(r"(?:X{1,5}[SL]|\d{1,2}(?:X[SL]?|[SL])|\d{2,3})", token):
-            segments = segments[:size_index]
+    version = ""
+    # A number can itself be a size. After a size or version, treat an
+    # additional numeric/code suffix as an exception, not part of the color.
+    if len(segments) >= 3:
+        trailing = segments[-1]
+        follows_size = _size_token(segments[-2], True) or segments[-2].upper() in {"T01", "T02"}
+        extra_code = re.fullmatch(r"[A-Z0-9]+", trailing) and not _size_token(trailing, True)
+        if follows_size and (trailing.isdigit() or extra_code):
+            version = segments.pop()
+    if segments and re.fullmatch(r"T\d{2}", segments[-1].upper()):
+        version = "-".join(filter(None, (segments.pop().upper(), version)))
+    size = _size_token(segments[-1], len(segments) > 1) if segments else ""
+    if size:
+        segments.pop()
+        if len(segments) >= 2 and (segments[-1].upper(), size) in {("S", "M"), ("L", "XL")}:
+            size = segments.pop().upper() + "-" + size
     uncertain = []
     while len(segments) > 1:
         prefix = segments[0].upper()
@@ -321,11 +340,11 @@ def _sku_color_parts(sku, spu):
         segments.pop(0)
         if prefix.isalpha():
             uncertain.append(prefix)
-    return "-".join(segments), tuple(uncertain)
+    return "-".join(segments), tuple(uncertain), size, version
 
 
 def sku_color(sku, spu):
-    return _sku_color_parts(sku, spu)[0]
+    return sku_variant(sku, spu)[0]
 
 
 def workbook_sku_product(sku, known):
@@ -339,7 +358,7 @@ def workbook_sku_product(sku, known):
 def ambiguous_color_variants(sku_products):
     groups, prefix_colors = {}, {}
     for sku, product in sku_products:
-        color, prefixes = _sku_color_parts(sku, product)
+        color, prefixes, _, _ = sku_variant(sku, product)
         if not color:
             continue
         key = color_key(color)

@@ -155,6 +155,9 @@ def fixture(base):
         ("ME1", "B012345688"),
         ("ME1-Red-S", "B012345678"), ("ME1-Red-M", "B087654321"),
         ("ME1-Blue-S", "B012345679"), ("ME1-Green-S", "B012345670"),
+        ("ME2", "B000000020"), ("ME2-Red-S", "B000000021"),
+        ("ME2-Red-M-T01", "B000000022"), ("ME2-Red-M-T02", "B000000023"),
+        ("ME2-Red-M-T02-MFN", "B000000023"),
     ]:
         sheet.active.append(pair)
     sheet.save(report)
@@ -222,9 +225,10 @@ def drop_scenarios(original, extra, report):
         {"label": "WEBVIEW_SLOT_DEFAULT_AND_MISSING_MAIN", "paths": [],
          "before": idle, "after": ready,
          "advance": "$('slot-button').click()",
-         "done": """$('slot-dialog').open && $('export-color-mode').value==='all' &&
-                    $('slot-scope-note').textContent.includes('Blue') && !$('use-task-scope').disabled""",
-         "next": "$('slot-zip').click()"},
+         "done": """$('slot-dialog').open && $('export-color-mode').value==='colors' &&
+                    $('export-colors').querySelector('input:checked')?.value==='Red' &&
+                    $('export-colors').querySelectorAll('input:checked').length===1""",
+         "next": "$('export-color-mode').value='all'; $('export-color-mode').onchange(); $('slot-zip').click()"},
         {"label": "WEBVIEW_SLOT_CONFIRMATION_AND_SCOPE_SHORTCUT", "paths": [],
          "before": "$('slot-preview-dialog').open",
          "after": """$('slot-scope-warning').textContent.includes('Blue') &&
@@ -271,8 +275,38 @@ def drop_scenarios(original, extra, report):
     ]
 
 
+def sku_review_scenarios(folder):
+    return [
+        {"label": "WEBVIEW_REVIEW_T02", "paths": [str(folder)],
+         "before": "!S.session && mayReceiveDrop()", "after": "S.session?.product==='ME2' && !nativeDrop.busy",
+         "advance": "$('organize-package').click()",
+         "done": """$('sku-review-dialog').open && $('sku-review-list').children.length===1 &&
+                    $('sku-review-list').textContent.includes('ME2-Red-M-T02')""",
+         "next": "$('sku-review-ok').click()"},
+        {"label": "WEBVIEW_PARTIAL_EXPORT", "paths": [],
+         "before": "$('preview-dialog').open", "after": "S.preview.pending_count===1 && S.preview.asin_count===1",
+         "advance": "$('execute').click()",
+         "done": """S.job?.status==='packaged' && !S.working &&
+                     $('result').querySelector('[data-job-action="resume-mapping"]')?.disabled===false""",
+         "next": """$('result').querySelector('[data-job-action="resume-mapping"]').click()"""},
+        {"label": "WEBVIEW_SUPPLEMENT_T02", "paths": [],
+         "before": "$('sku-review-dialog').open", "after": "$('sku-review-list').children.length===1",
+         "advance": """const select=$('sku-review-list').querySelector('select');
+                     select.value='B000000023'; select.onchange(); $('sku-review-ok').click()""",
+         "done": """$('slot-preview-dialog').open && T33.slotPreview.entries.length===1 &&
+                    T33.slotPreview.entries[0].asin==='B000000023'""",
+         "next": "$('slot-execute').click()"},
+        {"label": "WEBVIEW_SUPPLEMENT_COMPLETE", "paths": [],
+         "before": "S.job?.operation==='export-only' && S.job.status==='packaged' && !S.working",
+         "after": "S.job.pending_count===0 && S.job.asin_count===1",
+         "advance": "$('end-session').click()", "done": "!S.session && mayReceiveDrop()"},
+    ]
+
+
 def liquidation_scenarios(custom):
     show_default = """$('liquidation-dialog').open && $('liquidation-status').hidden &&
+        $('liquidation-mode').querySelector('[value="asin"]').checked &&
+        $('liquidation-input-tip').textContent.includes('父 ASIN') &&
         $('liquidation-template-name').textContent==='默认纯白图' &&
         $('liquidation-template-details').textContent==='1244 × 1610 · JPEG' &&
         $('liquidation-thumbnail').naturalWidth>0"""
@@ -292,7 +326,7 @@ def liquidation_scenarios(custom):
          "advance": "$('liquidation-button').click()", "done": show_default},
         {"label": "WEBVIEW_LIQUIDATION_BLOCKS_UNKNOWN_PRODUCT", "paths": [],
          "before": show_default, "after": show_default,
-         "advance": enter("ME1\nUNKNOWN"),
+         "advance": """$('liquidation-mode').querySelector('[value="product"]').click();""" + enter("ME1\nUNKNOWN"),
          "done": """!$('liquidation-review').hidden && !$('liquidation-problems').hidden &&
              $('liquidation-problem-list').textContent.includes('UNKNOWN') && $('liquidation-run').disabled""",
          "next": "$('liquidation-back').click()"},
@@ -381,6 +415,9 @@ def run_workflow(project):
     check(default.is_file(), "Clean copy is missing the bundled white template")
     work = Path(tempfile.mkdtemp(prefix="合成验收 ", dir=project / ".local"))
     original, extra, report, expected = fixture(work)
+    special = work / "ME2"
+    special.mkdir()
+    Image.new("RGB", (28, 22), "red").save(special / "Red-1.jpg")
     output = (work / "输出 ZIP").resolve()
     output.mkdir()
     custom = work / "合成粉图.png"
@@ -395,7 +432,7 @@ def run_workflow(project):
         run_entry(project, LAUNCH, "--no-browser")
         check(json.loads(runtime.read_text(encoding="utf-8")) == server, "Repeated launcher should reuse its own service")
         native_probe(project, work, origin, server["token"],
-                     drop_scenarios(original, extra, report) + liquidation_scenarios(custom))
+                     drop_scenarios(original, extra, report) + sku_review_scenarios(special) + liquidation_scenarios(custom))
     except Exception:
         service_log = runtime.with_name("server.log")
         if service_log.exists():

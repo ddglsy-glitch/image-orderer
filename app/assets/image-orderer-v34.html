@@ -35,12 +35,13 @@
   <div id="task-sidebar" hidden>
     <label for="sku-input">款号 / seller SKU</label>
     <input id="sku-input" type="text" list="products" placeholder="输入款号或完整 SKU"><datalist id="products"></datalist>
-    <button id="sku-button">确认款号</button>
+    <button id="sku-button">确认款号</button><button id="sku-manual-button">调整 ASIN</button><button id="sku-resume-button" hidden>继续补生成</button>
     <h3>当前商品颜色</h3><nav id="colors" aria-label="当前商品颜色"></nav>
     <button id="add-color">＋ 搜索 / 添加颜色</button>
     <p id="data-note" class="side-note"></p>
     <button id="switch-catalog" hidden>查看新报告并切换本任务</button>
   </div>
+  <p class="side-note" id="home-report" role="status"></p><button id="home-report-select" hidden>导入商品报告</button>
   <h3>最近任务</h3><div id="recent"></div>
   <p class="side-note">仅在本机处理。<br>预览和拖动不会修改原图。</p>
 </aside>
@@ -102,14 +103,14 @@
 </footer>
 <div id="external-drop-hint" hidden></div>
 <dialog id="drop-dialog"><h2 id="drop-title"></h2><p id="drop-summary" class="plain-summary"></p><div id="drop-conflicts"></div>
-<div class="actions"><button data-close>取消</button><button id="drop-new" hidden>重新按文件名排</button><button id="drop-resume" class="primary" hidden>继续上次排图</button><button id="drop-apply" class="primary" hidden>确认补图</button></div></dialog>
+<div class="actions"><button data-close>取消</button><button id="drop-new" hidden>重新按文件名排</button><button id="drop-resume" class="primary" hidden>继续上次排图</button><button id="drop-open-folder" hidden>保存当前款，打开新款</button><button id="drop-apply" class="primary" hidden>确认补图</button></div></dialog>
 <div id="notice" class="notice" hidden role="status" aria-live="polite"></div><div id="busy" class="busy" hidden><p id="busy-text">正在处理…</p><small>全部在本机完成，不访问卖家后台</small></div>
 <dialog id="draft-discard-dialog"><h2>放弃尚未保存的排图？</h2><p>继续会放弃这个窗口里的修改。你也可以返回当前画面，下载排图查看备份。</p><div class="actions"><button data-close autofocus>保留当前排图</button><button id="draft-discard-confirm">放弃并继续</button></div></dialog>
 <dialog id="preview-dialog" class="wide-dialog"><h2 id="preview-title">检查后再执行</h2><p id="preview-root" class="path"></p><p id="preview-summary" class="plain-summary"></p><div id="preview-rows" class="review-groups"></div><div class="actions"><button data-close>返回调整</button><button id="export-confirmed">导出给 Codex</button><button id="execute" class="primary">确认执行</button></div></dialog>
 <dialog id="color-dialog"><h2>搜索或添加颜色</h2><div class="actions"><input id="color-search" type="text" placeholder="搜索英文 / 中文，或输入新名称" style="flex:1"><button id="use-color" class="primary">使用这个名称</button></div><div id="color-library" class="library"></div><div class="actions"><button data-close>关闭</button></div></dialog>
 <dialog id="zoom-dialog"><h3 id="zoom-name"></h3><img id="zoom-image" class="zoom-image" alt="放大预览"><div class="actions"><button data-close>关闭</button></div></dialog>
-<dialog id="help-dialog"><h2>图序 3.6.0 使用方式</h2><div style="line-height:2">顶部“清算图包”可按款号为父体和所有子体生成白图，也可直接输入 ASIN。默认使用纯白图，可更换图片，预览确认后生成每个 ASIN 的主图和全部 8 张附图。<br>合并素材：顶部“文件夹准备”默认复制合并多个目录，自动避让重名；也可切换快捷加后缀，预览后改名并保留撤销。<br>只要几个位置，点底部“按位置生成”。每次默认 MAIN 和全部有图颜色，可切换到主界面的指定颜色。只生成成品，原图与排图不动。<br>① 把商品文件夹拖到首页开工，也可点顶部“原图与输出路径”粘贴目录。继续上次排图保留原槽位和空格，重新按文件名排会按相对路径连续填格，有变化时先核对差异再确认。排图时再拖文件夹或图片会补进当前款，原有位置保留。点款号旁的“结束本次”就能保存草稿并回首页换款。<br>② 可处理全部颜色，或勾选指定颜色。未选颜色保持原样。每色九格，默认插入顺移，满格时末尾图片退到额外区，也可切换交换。点“批量与改名”可批量指定位置或替换文件名。<br>图片可直接拖到左侧颜色：保留中间空位，接在最后已占槽位之后；末尾已到PT08时放入该色额外区。同色放回不变，支持撤销。<br>③ 首次选择输出目录，以后自动记住。点“更改”可切换目录。<br>④ 可直接生成 ZIP，或先生成 ASIN 图片，检查后再打包，也可自行打包。<br>⑤ “更新商品报告”先预览字段与差异，再确认启用；已有任务可另外切换数据版本。<br>⑥ 普通“整理并生成”预览确认后才整理原图，未选图保留原名放入备用目录。命名撤销不删除成品。<br>只处理本地文件，由你手动上传。</div><div class="actions"><button data-close>知道了</button></div></dialog>
-<dialog id="report-dialog"><h2>更新店铺商品报告</h2><p class="muted">完整报告更新；先识别和查看差异，确认后供新任务使用。</p><div class="actions"><input id="report-path" type="text" style="flex:1" placeholder="报告完整路径（TXT/CSV/TSV/XLSX）"><button id="report-select">选择文件</button></div><div class="actions"><label>工作表 <select id="report-sheet"><option value="">首个工作表 / 文本报告</option></select></label><label>SKU 列 <select id="report-sku"><option value="">自动识别</option></select></label><label>子 ASIN 列 <select id="report-asin"><option value="">自动识别</option></select></label></div><p id="report-summary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;margin-top:16px"></p><div class="actions"><button data-close>关闭</button><button id="report-preview">识别并预览</button><button id="report-apply" class="primary" disabled>确认启用报告</button></div></dialog>
+<dialog id="help-dialog"><h2>图序 3.6.0 使用方式</h2><div style="line-height:2">顶部“清算图包”可按款号为父体和所有子体生成白图，也可直接输入 ASIN。默认使用纯白图，可更换图片，预览确认后生成每个 ASIN 的主图和全部 8 张附图。<br>合并素材：顶部“文件夹准备”默认复制合并多个目录，自动避让重名；也可切换快捷加后缀，预览后改名并保留撤销。<br>只要几个位置，点底部“按位置生成”。默认选主图并沿用主界面指定的颜色，也可另外选择。只生成成品，原图与排图不动。<br>① 把商品文件夹拖到首页开工，也可点顶部“原图与输出路径”粘贴目录。继续上次排图保留原槽位和空格，重新按文件名排会按相对路径连续填格，有变化时先核对差异再确认。排图时再拖文件夹或图片会补进当前款，原有位置保留。点款号旁的“结束本次”就能保存草稿并回首页换款。<br>② 可处理全部颜色，或勾选指定颜色。未选颜色保持原样。每色九格，默认插入顺移，满格时末尾图片退到额外区，也可切换交换。点“批量与改名”可批量指定位置或替换文件名。<br>图片可直接拖到左侧颜色：保留中间空位，接在最后已占槽位之后；末尾已到PT08时放入该色额外区。同色放回不变，支持撤销。<br>③ 首次选择输出目录，以后自动记住。点“更改”可切换目录。<br>④ 可直接生成 ZIP，或先生成 ASIN 图片，检查后再打包，也可自行打包。<br>⑤ 选择完整商品报告可自动导入，已有任务可查看差异后切换。出图时可核对特殊 SKU，或点“调整 ASIN”批量补录。<br>⑥ 普通“整理并生成”预览确认后才整理原图，未选图保留原名放入备用目录。命名撤销不删除成品。<br>只处理本地文件，由你手动上传。</div><div class="actions"><button data-close>知道了</button></div></dialog>
+<dialog id="report-dialog"><h2>更新店铺商品报告</h2><p class="muted">选择完整商品报告后自动识别并启用。多工作表或字段不明确时，请核对后启用。</p><div class="actions"><input id="report-path" type="text" style="flex:1" placeholder="报告完整路径（TXT/CSV/TSV/XLSX）"><button id="report-select">选择文件</button></div><details id="report-options"><summary>工作表与字段</summary><div class="actions"><label>工作表 <select id="report-sheet"><option value="">首个工作表 / 文本报告</option></select></label><label>SKU 列 <select id="report-sku"><option value="">自动识别</option></select></label><label>子 ASIN 列 <select id="report-asin"><option value="">自动识别</option></select></label></div></details><p id="report-summary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;margin-top:16px"></p><div class="actions"><button data-close>关闭</button><button id="report-preview">识别并预览</button><button id="report-apply" class="primary" disabled>确认启用报告</button></div></dialog>
 <dialog id="switch-dialog"><h2>切换本任务的商品数据</h2><p id="switch-summary" style="white-space:pre-line"></p><div class="actions"><button data-close>取消</button><button id="switch-apply" class="primary">确认切换，重新预览</button></div></dialog>
 <dialog id="pack-dialog"><h2>检查本批 ASIN 图片再打包</h2><p id="pack-path" class="path"></p><p id="pack-summary" style="white-space:pre-line;margin-top:15px"></p><div class="actions"><button data-close>取消</button><button id="pack-apply" class="primary">确认按当前图片生成 ZIP</button></div></dialog>
 
@@ -124,10 +125,28 @@
 <dialog id="slot-dialog"><h2>按位置生成</h2><p class="hint">只生成所选位置的成品。原图不改名、不移动，主界面排图和处理范围保持原样。</p>
 <div id="slot-scope" class="scope-comparison" hidden><span id="slot-scope-note" role="status"></span><button id="use-task-scope">按主界面范围选择</button></div>
 <div class="tool-row"><b>选择位置</b><div id="export-slots" class="choices"></div></div>
-<div class="tool-row"><label>颜色 <select id="export-color-mode"><option value="all">全部有图片的颜色（默认）</option><option value="colors">指定颜色</option></select></label><p id="export-colors-note" class="muted"></p></div>
+<div class="tool-row"><label>颜色 <select id="export-color-mode"><option value="all">全部有图片的颜色</option><option value="colors">指定颜色</option></select></label><p id="export-colors-note" class="muted"></p></div>
 <div id="export-colors-box" hidden><div class="actions"><button id="export-colors-all">全选</button><button id="export-colors-none">清空</button></div><div id="export-colors" class="choices"></div></div>
 <div class="actions"><button data-close>关闭</button><button id="slot-images" class="primary">生成 ASIN 图片</button><button id="slot-zip" class="primary">生成 ZIP</button></div></dialog>
 <dialog id="slot-preview-dialog" class="wide-dialog"><h2>确认按位置生成</h2><p id="slot-preview-summary" class="plain-summary"></p><p id="slot-scope-warning" class="scope-comparison" hidden></p><p id="slot-preview-path" class="path"></p><div id="slot-preview-rows" class="review-groups"></div><div class="actions"><button data-close>返回选择</button><button id="slot-export-order">导出确认单给 Codex</button><button id="slot-execute" class="primary">确认生成</button></div></dialog>
+<dialog id="sku-review-dialog" class="wide-dialog" aria-labelledby="sku-review-title">
+  <h2 id="sku-review-title">核对出图 ASIN</h2>
+  <p id="sku-review-info" class="hint"></p>
+  <div id="sku-review-list"></div>
+  <details id="sku-existing"><summary>查看已匹配的 ASIN（取消勾选可移除）</summary><div id="sku-assigned"></div></details>
+  <details id="sku-entry"><summary>手动补录或从 Excel 粘贴</summary>
+    <p class="muted">每行一个子体。按「颜色、尺码、ASIN」粘贴，可在最前面加款号。只新增 ASIN 时也可省略尺码。用制表符或逗号分列。</p>
+    <textarea id="sku-paste" aria-label="批量补录 ASIN" rows="3" placeholder="Black, B000000001"></textarea>
+  </details>
+  <datalist id="sku-color-list"></datalist>
+  <label id="sku-parent-line">父 ASIN <input type="text" id="sku-parent" placeholder="整款清算时需要父 ASIN"></label>
+  <label id="sku-save-line"><input type="checkbox" id="sku-save"> 保存该款映射，使用同一份报告时复用</label>
+  <p id="sku-review-error" class="error" role="alert" hidden></p>
+  <div class="actions">
+    <button id="sku-back" type="button">返回</button>
+    <button id="sku-review-ok" type="button" class="primary">预览已确认部分</button>
+  </div>
+</dialog>
 <dialog id="liquidation-dialog" aria-labelledby="liquidation-title">
   <h2 id="liquidation-title">清算图包</h2>
   <section id="liquidation-template" class="liquidation-template" aria-label="清算图片">
@@ -145,10 +164,10 @@
   <section id="liquidation-setup">
     <fieldset id="liquidation-mode">
       <legend class="liquidation-label">输入方式</legend>
-      <label><input type="radio" name="liquidation-mode" value="product" checked> 按款号清算</label>
-      <label><input type="radio" name="liquidation-mode" value="asin"> 指定 ASIN</label>
+      <label><input type="radio" name="liquidation-mode" value="asin" checked> 指定 ASIN</label>
+      <label><input type="radio" name="liquidation-mode" value="product"> 按款号清算</label>
     </fieldset>
-    <label id="liquidation-input-label" class="liquidation-label" for="liquidation-input">款号</label>
+    <label id="liquidation-input-label" class="liquidation-label" for="liquidation-input">ASIN</label>
     <textarea id="liquidation-input" rows="4" autocomplete="off" spellcheck="false"
               aria-describedby="liquidation-input-tip"></textarea>
     <small id="liquidation-input-tip"></small>
@@ -159,11 +178,16 @@
     <p class="hint">每个 ASIN 生成主图和 8 张附图（MAIN、PT01–PT08）。</p>
   </section>
   <section id="liquidation-review" hidden>
-    <p class="hint">本批所有主图和附图均使用上方图片。</p>
+    <p class="hint" id="liquidation-review-hint"></p>
     <p id="liquidation-review-summary" class="plain-summary" role="status"></p>
     <p id="liquidation-review-output" class="path"></p>
     <div id="liquidation-problems" class="liquidation-error" role="alert" hidden>
-      <b>请修正以下输入后重新预览</b><ul id="liquidation-problem-list"></ul>
+      <b id="liquidation-problem-title"></b><ul id="liquidation-problem-list"></ul>
+      <div class="actions" id="liquidation-decisions" hidden>
+        <button type="button" id="liquidation-complete-only" hidden>仅预览已齐款号</button>
+        <button type="button" id="liquidation-as-products" hidden>改为按款号预览</button>
+        <button type="button" id="liquidation-as-asins" hidden>继续按 ASIN 处理</button>
+      </div>
     </div>
     <div id="liquidation-groups" class="review-groups"></div>
   </section>
@@ -177,11 +201,12 @@
   <div class="actions">
     <button id="liquidation-close" type="button">关闭</button>
     <button id="liquidation-back" type="button" hidden>返回调整</button>
+    <button id="liquidation-remaining" type="button" hidden>继续核对未齐款</button>
     <button id="liquidation-preview" class="primary" type="button">预览清算图包</button>
     <button id="liquidation-run" class="primary" type="button" hidden>确认生成清算 ZIP</button>
     <button id="liquidation-open" class="primary" type="button" hidden>打开输出目录</button>
   </div>
 </dialog>
-<!--BOOT--><script src="/assets/order-model-v32.js"></script><script src="/assets/app-v32.js"></script><script src="/assets/addons-v33.js"></script><script src="/assets/reorder-review.js"></script><script src="/assets/addons-v34.js"></script><script src="/assets/liquidation.js"></script>
+<!--BOOT--><script src="/assets/order-model-v32.js"></script><script src="/assets/app-v32.js"></script><script src="/assets/addons-v33.js"></script><script src="/assets/reorder-review.js"></script><script src="/assets/addons-v34.js"></script><script src="/assets/sku-review.js"></script><script src="/assets/liquidation.js"></script>
 </body>
 </html>

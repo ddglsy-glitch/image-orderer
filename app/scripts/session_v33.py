@@ -964,25 +964,28 @@ class Sessions(BaseSessions):
             require(isinstance(product, str), '请输入款号或 seller SKU')
             if product:
                 product = catalog_data.resolve_product(self.catalog(version), product)
-            require(not self.has_unfinished_batch(state['session_id']),
-                    '请先恢复或完成旧批次，再重新确认款号')
-            self.verify(state)
-            witness = None
-            if product and product == previous:
-                old = self.catalog(state['catalog_version']) if state['catalog_version'] else {}
-                witness = self._exact_product_catalog_version(state, old)
-            state['product_proof'] = {
-                'kind': 'manual', 'product': product, 'files': _evidence_rows(state['files']),
-                'confirmed_at': now(), 'confirmed_product': product, 'confirmed_catalog_version': version,
-                'full_root': state.get('input_mode') != 'selected-files',
-            }
-            if witness:
-                state['exact_product_catalog_version'] = witness
-            else:
-                state.pop('exact_product_catalog_version', None)
-            if product:
-                state.pop('drop_product_conflicts', None)
+            self.record_manual_product(state, product, version)
         return product
+
+    def record_manual_product(self, state, product, version):
+        require(not self.has_unfinished_batch(state['session_id']),
+                '请先恢复或完成旧批次，再重新确认款号')
+        self.verify(state)
+        witness = None
+        if product and product == state['product']:
+            old = self.catalog(state['catalog_version']) if state['catalog_version'] else {}
+            witness = self._exact_product_catalog_version(state, old)
+        state['product_proof'] = {
+            'kind': 'manual', 'product': product, 'files': _evidence_rows(state['files']),
+            'confirmed_at': now(), 'confirmed_product': product, 'confirmed_catalog_version': version,
+            'full_root': state.get('input_mode') != 'selected-files',
+        }
+        if witness:
+            state['exact_product_catalog_version'] = witness
+        else:
+            state.pop('exact_product_catalog_version', None)
+        if product:
+            state.pop('drop_product_conflicts', None)
 
     def confirm_product(self, session_id, product, revision=None):
         with self.lock, self.lock_session(session_id):
