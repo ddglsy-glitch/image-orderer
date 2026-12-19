@@ -14,6 +14,7 @@ import uuid
 from PIL import Image, ImageOps
 
 import archive_stage
+import asin_ownership
 import catalog_data
 import sku_review
 from image_validation import require_image
@@ -24,7 +25,7 @@ from picture_move import open_stable_reader
 from project_paths import LOCAL_DIRECTORY, PROJECT_ROOT
 from rename_files import create_owned_json, durable_json
 from session_v3 import existing_directory, position, slot
-from task_journal import file_claim
+from task_journal import file_claim, transaction
 
 
 DEFAULT_TEMPLATE = LOCAL_DIRECTORY / 'templates' / 'amazon_white_1244x1610_v02.jpg'
@@ -80,24 +81,19 @@ def _match_product(products, product_aliases, value):
 
 
 def _report_skus(catalog):
-    parents, owners = {}, {}
+    parents = {}
     for row in catalog['records']:
-        if row.get('sku_role') == 'child':
-            owners.setdefault(row['asin'], set()).add((row['spu'], 'child'))
-        elif row.get('sku_role') == 'parent':
+        if row.get('sku_role') == 'parent':
             # A parent has the exact product SKU and no variant suffix.
             sku = row['seller_sku']
             parents.setdefault(sku, []).append(row)
-            owners.setdefault(row['asin'], set()).add((sku, 'parent'))
-    for row in catalog.get('sku_conflict_asin_claims', ()):
-        owners.setdefault(row['asin'], set()).add((row['spu'], 'child'))
     if catalog['source'].get('mode') == 'incremental':
         # Incremental imports may keep a parent change only in the report issues.
         for issue in catalog['issues']:
             sku = issue['seller_sku']
             if sku in parents:
                 parents[sku].append({'asin': issue['asin'], 'usable': issue['reasons'] == ['unparsed_product_color']})
-    return parents, owners
+    return parents, asin_ownership.report_owners(catalog)
 
 
 def _parent_asin(product, rows):
@@ -115,7 +111,7 @@ def _saved_mapping(workspace, catalog, report, product):
         report['saved_mappings'][product] = None
         return None
     try:
-        saved, digest = read_verified_input(path, lambda _: sku_review.saved_mapping(workspace, catalog, product))
+        saved, digest = read_verified_input(path, asin_ownership.read_saved, catalog['version'], product)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise InputError('本款已保存的 ASIN 对应表无法核对，请重新检查') from exc
     report['saved_mappings'][product] = digest
@@ -146,28 +142,46 @@ def _check_incremental_sources(catalog, product, parent, mapping, manual):
         raise InputError('增量报告含无法核验的旧 SKU，请重新导入完整商品报告') from exc
 
 
-def _product_group(workspace, catalog, report, product, parents, owners):
+def _product_group(workspace, catalog, report, product, parents, owners, *, saved_owners=None):
     saved = _saved_mapping(workspace, catalog, report, product)
     require(saved or product in catalog['products'], f'报告中找不到款号：{product}')
-    parent = (saved or {}).get('parent_asin') or _parent_asin(product, parents.get(product))
+    manual_colors = catalog_data.manual_mapping_required(catalog, product)
+    # A manual color assignment may cover only the photos the user edited.
+    # For white images the entire report, including its unresolved rows, is authoritative.
+    use_saved = bool(saved) and not manual_colors
+    parent = (saved.get('parent_asin') if use_saved else None) or _parent_asin(product, parents.get(product))
     require(ASIN_PATTERN.fullmatch(parent), f'父体 SKU 的 ASIN 无效，请核对报告：{product}')
-    require(not owners.get(parent, set()) - {(product, 'parent')},
-            f'父体 ASIN {parent} 在报告中有其他归属，请核对父体和子体')
-    pending = saved['pending'] if saved else sku_review.group_items(catalog_data.review_items(catalog, product))
+    asin_ownership.require_parent_ownership(owners, product, parent)
+    pending = saved['pending'] if use_saved else sku_review.group_items(catalog_data.review_items(catalog, product))
     if pending:
         skus = [option['sku'] for item in pending[:3] for option in item['candidates']]
         details = '（' + '、'.join(skus[:3]) + '）' if skus else ''
         raise InputError(f"{pending[0]['reason']}{details}，共 {len(pending)} 项待核对")
 
     # All exceptions were checked above. White images need the ASIN set, not a color match.
-    mapping = saved['mapping'] if saved else catalog['products'][product]['colors']
+    mapping = saved['mapping'] if use_saved else catalog['products'][product]['colors']
+    if use_saved:
+        catalog_data.require_temporary_asin_ownership(catalog, product, mapping)
     if catalog['source'].get('mode') == 'incremental':
-        _check_incremental_sources(catalog, product, parent, mapping, bool(saved))
+        _check_incremental_sources(catalog, product, parent, mapping, use_saved)
     children = list(dict.fromkeys(asin for variants in mapping.values() for asin in variants))
     require(children, '该款号没有可用的子 ASIN')
     require(all(ASIN_PATTERN.fullmatch(asin) for asin in children), '报告包含无效的子 ASIN')
     require(parent not in children, f'父体和子体使用同一个 ASIN：{parent}')
-    return {'product': product, 'parent_asin': parent, 'asins': [parent, *children]}
+    if manual_colors:
+        original = catalog_data.manual_mapping_rows(catalog, product)
+        require(all(row['usable'] and row['sku_role'] == 'child' for row in original)
+                and {row['asin'] for row in original} == set(children),
+                '完整子体清单与报告索引不同，请重新导入完整报告')
+        if saved:
+            saved_children = {asin for variants in saved['mapping'].values() for asin in variants}
+            require(saved.get('parent_asin') in (None, parent) and saved_children.issubset(children),
+                    '已手动填写报告外的 ASIN，无法确认整款范围')
+    asin_ownership.require_saved_ownership(workspace, catalog['version'], product, mapping, parent, owners=saved_owners)
+    group = {'product': product, 'parent_asin': parent, 'asins': [parent, *children]}
+    if manual_colors:
+        group['manual_mapping_required'] = True
+    return group
 
 
 def _known_products(workspace):
@@ -226,6 +240,7 @@ def _selection(workspace, mode, values, *, confirm_asins=False):
     for product in products:
         aliases.setdefault(product.casefold(), []).append(product)
     parents, owners = _report_skus(catalog)
+    saved_owners = asin_ownership.saved_owners(workspace, catalog['version'])
 
     seen_products, groups, problems = set(), {}, []
     unique = dict.fromkeys(requested)
@@ -238,15 +253,26 @@ def _selection(workspace, mode, values, *, confirm_asins=False):
                 duplicates += 1
                 continue
             seen_products.add(product)
-            groups[product] = _product_group(workspace, catalog, report, product, parents, owners)
+            groups[product] = _product_group(workspace, catalog, report, product, parents, owners,
+                                             saved_owners=saved_owners)
         except InputError as exc:
             problem = {'input': value, 'message': str(exc)}
             if product:
                 problem['product'] = product
+                if catalog_data.manual_mapping_required(catalog, product):
+                    problem.update(manual_asins_required=True, message=f'{exc}。请改用「指定 ASIN」')
             problems.append(problem)
 
     _check_batch_parents(groups, problems)
+    report['ownership'] = _ownership_snapshot(groups.values(), saved_owners)
     return list(groups.values()), problems, len(requested), duplicates, report
+
+
+def _ownership_snapshot(groups, owners):
+    # Only records touching one of the confirmed ASINs can invalidate a batch.
+    relevant = {asin for group in groups for asin in group['asins']}
+    return _preview_checksum({asin: sorted((code, color or '') for code, color in claims)
+                              for asin, claims in owners.items() if asin in relevant})
 
 
 def _selected_slots(values):
@@ -281,7 +307,7 @@ def _record_folder(workspace, preview_id):
 
 
 @contextmanager
-def _hold_report(workspace, report):
+def _hold_report(workspace, report, groups):
     if report is None:
         yield
         return
@@ -296,6 +322,13 @@ def _hold_report(workspace, report):
             current = json.loads(selected.read().decode('utf-8-sig'))
             require(isinstance(current, dict) and current.get('version') == version
                     and hashlib.file_digest(data, 'sha256').hexdigest() == report['sha256'], message)
+            # Hold the same directory transaction as a manual save until the
+            # output is published. Checking only this product misses new owners.
+            lock = sku_review.saved_path(workspace, version, '')
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            handles.enter_context(transaction(lock))
+            owners = asin_ownership.saved_owners(workspace, version)
+            require(_ownership_snapshot(groups, owners) == report['ownership'], message)
             for product, digest in report.get('saved_mappings', {}).items():
                 path = sku_review.saved_path(workspace, version, product)
                 if digest is None:
@@ -335,7 +368,7 @@ def preview(workspace, *, mode, values, template=None, output_root=None, confirm
         plan['preview_id'] = preview_id
         plan['delivery_name'] = f'{TITLE}-{datetime.now():%Y%m%d-%H%M%S}-{preview_id[:12]}'
         records = _record_folder(workspace, preview_id)
-        with _hold_report(workspace, report):
+        with _hold_report(workspace, report, groups):
             records.mkdir(parents=True)
             create_owned_json(records / 'preview.json', {**plan, 'checksum': _preview_checksum(plan)})
     return {key: value for key, value in plan.items()
@@ -399,7 +432,16 @@ def thumbnail(workspace, *, template=None, preview_id=None):
 
 
 def _publish(workspace, plan, stage, output, receipt):
-    with _hold_report(workspace, plan['report']):
+    report = plan['report']
+    if report and 'ownership' not in report:
+        # Unpublished legacy previews predate the checks for review candidates
+        # and cross-product edits. Revalidate their original parent/child sets.
+        products = ' '.join(group['product'] for group in plan['groups'])
+        groups, problems, _, _, current = _selection(workspace, 'product', products)
+        require(not problems and groups == plan['groups'] and current['version'] == report['version'],
+                '清算归属规则已更新，请重新预览')
+        report = {**report, 'ownership': current['ownership']}
+    with _hold_report(workspace, report, plan['groups']):
         # Check the report before doing I/O for the batch. The report is held again
         # at publication so an update during a long build can invalidate it.
         pass
@@ -408,7 +450,7 @@ def _publish(workspace, plan, stage, output, receipt):
         @contextmanager
         def publication():
             verify()
-            with _hold_report(workspace, plan['report']):
+            with _hold_report(workspace, report, plan['groups']):
                 yield
 
         try:

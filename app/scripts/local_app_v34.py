@@ -113,10 +113,20 @@ class Handler(previous.Handler):
                 latest = max(tasks, key=self.server.pipeline.output_started_at)
                 result['last_status'] = latest['status']
             for task in tasks:
-                if (task['task_id'] == state.get('last_output_job') and task.get('pending_count')
-                        and task['status'] in ('packaged', 'images-ready')
-                        and task['product'] == state['product'] and task['catalog_version'] == state['catalog_version']):
-                    result.update(pending_count=task['pending_count'], pending_sku_task=task['task_id'])
+                if task['task_id'] != state.get('last_output_job') or not task.get('pending_count'):
+                    continue
+                # A recovered supplement may have finished after this draft was
+                # read, or the delivery may have outlived a failed draft write.
+                completed = sku_review.latest_delivery(self.server.pipeline, state)
+                if completed:
+                    if 'files' in row:
+                        result['last_output_job'] = completed['task_id']
+                    if self.server.pipeline.output_started_at(completed) > self.server.pipeline.output_started_at(latest):
+                        result['last_status'] = completed['status']
+                    if (completed.get('pending_count') and completed['product'] == state['product']
+                            and completed['catalog_version'] == state['catalog_version']):
+                        result.update(pending_count=completed['pending_count'], pending_sku_task=completed['task_id'])
+                break
             return result
         except (OSError, ValueError, TypeError, KeyError):
             return {}

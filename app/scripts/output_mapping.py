@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import asin_ownership
 import catalog_data
 import image_zip
 import scope_v32 as scopes
@@ -12,7 +13,7 @@ from session_v3 import DraftUnavailable, identity, read_draft_record, require_ou
 from session_v33 import Sessions as ProvenanceSessions
 
 
-OUTPUT_PREVIEW_REVISION = 19
+OUTPUT_PREVIEW_REVISION = 20
 RETAINED_OUTPUT_VERSIONS = {'3.1.0', '3.2.1'}
 
 
@@ -152,6 +153,7 @@ def selected_asins(sessions, state, mapping, rows, scope, *, temporary, previous
         require({c: set(asins) for c, asins in approved.items()} == {c: set(asins) for c, asins in normalized.items()},
                 '原批次的 ASIN 与重新核对结果不同')
     selected = {color: normalized[image_zip.color_key(color)] for color in by_color}
+    asin_ownership.require_saved_ownership(sessions.workspace, state['catalog_version'], state['product'], selected)
     if not temporary:
         return selected, []
     catalog = sessions.catalog(state['catalog_version'])

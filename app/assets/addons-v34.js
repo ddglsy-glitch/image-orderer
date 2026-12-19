@@ -88,6 +88,12 @@ if (window.ResizeObserver) {
 }
 
 let visibleSessionId;
+function renderPendingSkuAction() {
+  const button = $('sku-resume-button');
+  if (!button) return;
+  button.hidden = !S.session?.pending_sku_task || S.job?.task_id === S.session.pending_sku_task;
+  button.disabled = S.working || nativeDrop.busy || serviceExitState !== 'idle';
+}
 const previousRender34 = render;
 render = function() {
   previousRender34();
@@ -110,10 +116,7 @@ render = function() {
   const navigationLocked = (S.batchWorking && !canLeaveFailedSync()) || nativeDrop.busy || serviceExitState !== 'idle';
   $('end-session').disabled = navigationLocked;
   if ($('sku-manual-button')) $('sku-manual-button').disabled = navigationLocked || S.working;
-  if ($('sku-resume-button')) {
-    $('sku-resume-button').hidden = !S.session?.pending_sku_task || S.job?.task_id === S.session.pending_sku_task;
-    $('sku-resume-button').disabled = navigationLocked || S.working;
-  }
+  renderPendingSkuAction();
   for (const button of $('recent').querySelectorAll('button')) button.disabled = navigationLocked;
   const conflict = Boolean(S.session?.save_conflict);
   $('draft-save-conflict').hidden = !conflict;
@@ -412,6 +415,7 @@ function drawPreparationPreview34(plan) {
 }
 
 renderResult = function() {
+  renderPendingSkuAction();
   const el = $('result'), job = S.job;
   if (!job) { el.hidden = true; el.replaceChildren(); return; }
   const running = batchRunning(job), status = job.status, failed = status.endsWith('failed');
@@ -433,7 +437,9 @@ renderResult = function() {
   else if (retry) message = (job.operation === 'export-only' ? '成品输出失败' : '已整理原图，成品输出失败') + ' · ' + job.error;
   else if (reviewed) message = '检查后打包失败 · ' + job.error;
   else message = '本批未完成 · ' + (job.error || status);
-  const pending = job.pending_count ?? (S.session?.pending_sku_task === job.task_id ? S.session.pending_count : 0);
+  const pending = S.session?.last_output_job
+    ? (S.session.pending_sku_task === job.task_id ? S.session.pending_count : 0)
+    : job.pending_count;
   const published = status === 'packaged' || status === 'images-ready';
   const details = [];
   if (published) {

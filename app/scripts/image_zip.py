@@ -304,34 +304,57 @@ def _size_token(segment, has_color):
     return ""
 
 
-def sku_variant(sku, spu):
-    """Return color, uncertain code prefixes, size and a terminal version marker."""
+def _sku_edition(segments):
+    """Remove a relisting or other trailing marker without swallowing the size."""
+    # A version followed by *anything* else is irregular, even if that
+    # extra segment looks like another valid size. MFN is filtered upstream.
+    for i in range(2, len(segments)):
+        if re.fullmatch(r"T\d{2}", segments[i].upper()) and _size_token(segments[i - 1], True):
+            edition = "-".join(segments[i:]).upper()
+            del segments[i:]
+            return edition
+    if segments and re.fullmatch(r"T\d{2}", segments[-1].upper()):
+        return segments.pop().upper()
+    if len(segments) < 3:
+        return ""
+    # A terminal size can follow a numeric color or a compound color.
+    # A second number *after* a size (e.g. Blue-L-1) is a review marker.
+    if _size_token(segments[-1], True) and not segments[-1].isdigit():
+        return ""
+    for i in range(len(segments) - 2, 0, -1):
+        if not _size_token(segments[i], True):
+            continue
+        # Preserve known compound colors such as Red-S-Green. Case alone
+        # cannot distinguish a color word from an unknown edition code.
+        from session_v3 import BASIC_COLORS
+        colors = {name.casefold() for name, _ in BASIC_COLORS}
+        if all(token.casefold() in colors for token in segments[i + 1:]):
+            return ""
+        edition = "-".join(segments[i + 1:]).upper()
+        del segments[i + 1:]
+        return edition
+    return ""
+
+
+def sku_variant_details(sku, spu):
+    """Keep the full seller color alongside the compatibility label for filenames."""
     sku, spu = str(sku).strip(), str(spu).strip()
     if not sku.casefold().startswith(spu.casefold()):
-        return None, (), "", ""
+        return None, (), "", "", None
     remainder = sku[len(spu):]
     if not remainder or remainder[0] not in SKU_SEPARATORS:
-        return None, (), "", ""  # ME12 must not match ME123.
+        return None, (), "", "", None  # ME12 must not match ME123.
     segments = [s.strip() for s in remainder.lstrip(SKU_SEPARATORS).split("-") if s.strip()]
     # The fulfillment suffix does not depend on whether the SKU names a size.
     if len(segments) > 1 and segments[-1].upper() in {"FBA", "FBM"}:
         segments.pop()
-    version = ""
-    # A number can itself be a size. After a size or version, treat an
-    # additional numeric/code suffix as an exception, not part of the color.
-    if len(segments) >= 3:
-        trailing = segments[-1]
-        follows_size = _size_token(segments[-2], True) or segments[-2].upper() in {"T01", "T02"}
-        extra_code = re.fullmatch(r"[A-Z0-9]+", trailing) and not _size_token(trailing, True)
-        if follows_size and (trailing.isdigit() or extra_code):
-            version = segments.pop()
-    if segments and re.fullmatch(r"T\d{2}", segments[-1].upper()):
-        version = "-".join(filter(None, (segments.pop().upper(), version)))
+    version = _sku_edition(segments)
     size = _size_token(segments[-1], len(segments) > 1) if segments else ""
     if size:
         segments.pop()
         if len(segments) >= 2 and (segments[-1].upper(), size) in {("S", "M"), ("L", "XL")}:
             size = segments.pop().upper() + "-" + size
+    full = "-".join(segments)
     uncertain = []
     while len(segments) > 1:
         prefix = segments[0].upper()
@@ -340,7 +363,11 @@ def sku_variant(sku, spu):
         segments.pop(0)
         if prefix.isalpha():
             uncertain.append(prefix)
-    return "-".join(segments), tuple(uncertain), size, version
+    return "-".join(segments), tuple(uncertain), size, version, full
+
+
+def sku_variant(sku, spu):
+    return sku_variant_details(sku, spu)[:4]
 
 
 def sku_color(sku, spu):
@@ -453,6 +480,26 @@ def require_unambiguous_asins(conflicts, mapping, colors=None):
                     raise InputError(asin_conflict_message(asin_text(value), pairs))
 
 
+def _workbook_variants(matches, product):
+    """Classify the entire style before filtering the requested photo colors."""
+    from sku_rules import classify_variants
+
+    variants = {}
+    for _, skus, asins, members in matches:
+        sole = next(iter(asins)) if len(skus) == len(asins) == 1 else ""
+        for sku in members:
+            row = variants.setdefault(sku, {
+                "seller_sku": sku, "spu": product, "color": sku_color(sku, product) or "",
+                "asin": sole, "usable": bool(re.fullmatch(r"[A-Z0-9]{10}", sole)),
+            })
+            if row["asin"] != sole:
+                row["usable"] = False
+    manual = classify_variants(list(variants.values()))
+    require(product not in manual,
+            f"款号 {product} 的短前缀与颜色有歧义，请在桌面手动导入图片颜色与 ASIN，或提供明确的 JSON 映射")
+    return variants
+
+
 def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None, known_products=()):
     path = local_input_path(path)
     require(sheet is None or sheet and path.suffix.lower() == '.xlsx', '--sheet 仅用于指定临时 XLSX 映射的工作表')
@@ -485,6 +532,7 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
         rows = enumerate(ws.iter_rows(values_only=True), 1)
         headers = [header_key(cell or "") for cell in report_header(rows)]
         from catalog_data import SKU_HEADERS
+        from sku_rules import ignored
 
         for key in dict.fromkeys(headers):
             if key == "asin" or key in SKU_HEADERS:
@@ -500,7 +548,7 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
         for n, row in rows:
             values = (str(row[i] or "").strip() for i in sku_columns if i < len(row))
             skus = tuple(dict.fromkeys(value for value in values if value))
-            if not skus:
+            if not skus or all(ignored(value) for value in skus):
                 continue
             asins = asin_column_values(row, asin_columns)
             if len(asins) > 1 or len(skus) > 1:
@@ -538,23 +586,20 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
                 recognized.append((product, sku_color(skus[0], product), next(iter(asins))))
             # An underscore can separate a legacy color or be part of a full
             # product code. Keep a recognized full product out of shorter SKUs.
-            members = tuple(value for value in skus if sku_color(value, spu) is not None
-                            and (products[value] or spu).casefold() == product_key)
+            members = tuple(value for value in skus
+                            if (sku_color(value, spu) is not None and (products[value] or spu).casefold() == product_key)
+                            or (value.upper().startswith('FFO-') and sku_color(value[4:], spu) is not None))
             if members:
-                spellings.update(value[:len(spu)] for value in members)
+                spellings.update(value[:len(spu)] for value in members if sku_color(value, spu) is not None)
                 matches.append((n, skus, asins, members))
         exact_product = exact_product or len(spellings) > 1
-        matches = [row for row in matches if not exact_product or any(value[:len(spu)] == spu for value in row[-1])]
+        matches = [row for row in matches if not exact_product or any(
+            value.startswith(spu) or value[4:].startswith(spu) and value.upper().startswith('FFO-') for value in row[-1])]
         # Only a SKU with one verified child ASIN can establish that a short prefix
         # spans several colors. Out-of-scope rows may contain empty or conflicting columns.
-        variant_asins = {}
-        for _, skus, asins, members in matches:
-            value = next(iter(asins)) if len(skus) == len(asins) == 1 else ""
-            for sku in members:
-                if variant_asins.setdefault(sku, value) != value:
-                    variant_asins[sku] = ""
-        ambiguous = ambiguous_color_variants((sku, spu) for sku, value in variant_asins.items()
-                                             if re.fullmatch(r"[A-Z0-9]{10}", value))
+        variants = _workbook_variants(matches, spu)
+        ambiguous = ambiguous_color_variants((sku, spu) for sku, item in variants.items()
+                                             if item["usable"] and item["sku_role"] == "child")
         output, asin_by_sku, color_labels = {}, {}, {}
         selected_asins = set()
 
@@ -564,24 +609,29 @@ def read_mapping(path, spu=None, sheet=None, *, exact_product=False, colors=None
 
         for n, skus, asins, members in matches:
             asin = next(iter(asins)) if len(asins) == 1 else ""
+            variant = variants[members[0]]
+            if len(skus) == 1 and variant["sku_role"] in {"ignored", "superseded"}:
+                continue
             if wanted is not None:
-                labels = dict.fromkeys(sku_color(value, spu) for value in members)
+                labels = dict.fromkeys(variants[value]["color"] for value in members)
                 if not any(label and color_spelling(label) in wanted for label in labels):
                     # Keep other colors' ASINs available for cross-color conflict checks.
                     for label in labels:
-                        if label is not None and asin:
+                        if label and asin:
                             add_asin(label, asin)
                     continue
             require(len(asins) == 1, f"第 {n} 行 ASIN 列不一致，请只保留确认的子 ASIN 列")
             require(len(skus) == 1, f"第 {n} 行 SKU 列不一致，请只保留确认的 SKU 列")
             seller_sku = skus[0]
             require(seller_sku not in ambiguous, f"第 {n} 行 SKU 的短前缀与颜色有歧义：{seller_sku}，请用明确颜色的 JSON 映射")
-            label = sku_color(seller_sku, spu)
+            label = variant["color"]
             require(label, f"第 {n} 行无法从 SKU 提取颜色")
             require(asin, f"第 {n} 行 ASIN 为空")
             require(re.fullmatch(r"[A-Z0-9]{10}", asin), f"无效或空 ASIN：{asin!r}（第 {n} 行）")
             require(asin_by_sku.setdefault(seller_sku, asin) == asin,
                     f"第 {n} 行 SKU 对应多个 ASIN：{seller_sku}")
+            if variant["sku_role"] == "review":
+                raise InputError(f"第 {n} 行 {seller_sku}，{variant['review_reason']}。请在桌面核对或使用明确颜色的 JSON 映射")
             add_asin(label, asin)
             selected_asins.add(asin)
         require(output, f"未找到款号 {spu} 的映射")

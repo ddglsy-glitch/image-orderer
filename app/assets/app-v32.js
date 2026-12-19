@@ -167,6 +167,7 @@ function refreshRetryStatus(session, deferred = false) {
         showTrackedBatch(S.session, S.job, false);
       }
       if (latest.retry_status_unavailable) {
+        syncOutputLinks(S.session, latest);
         renderResult();
         again();
       } else {
@@ -189,7 +190,14 @@ function applyRetryStatus(session, latest) {
     presentRetryStatus(session, latest);
   }
 }
+function syncOutputLinks(session, latest) {
+  // Slot-only output changes the latest delivery without changing the layout revision.
+  session.last_output_job = latest.last_output_job;
+  session.pending_sku_task = latest.pending_sku_task;
+  session.pending_count = latest.pending_count ?? 0;
+}
 function presentRetryStatus(session, latest) {
+  syncOutputLinks(session, latest);
   session.retry_job = latest.retry_job;
   session.undo_job = latest.undo_job ?? null;
   session.undo_kind = session.undo_job && latest.undo_kind === 'organize' ? 'organize' : null;

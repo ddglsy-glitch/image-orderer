@@ -274,6 +274,13 @@ dialog > .actions:last-child { position: sticky; bottom: -22px; background: whit
 #liquidation-dialog { width: 680px; }
 #sku-review-dialog details, #sku-review-dialog > label { display: block; margin: 12px 0; }
 #sku-review-dialog summary { font-weight: 600; }
+#sku-review-info, #sku-photo-labels { overflow-wrap: anywhere; white-space: pre-line; }
+.sku-source-table { max-height: 28vh; overflow: auto; margin-top: 8px; user-select: text; }
+.sku-source-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.sku-source-table th, .sku-source-table td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.sku-source-table th { position: sticky; top: 0; background: #eef5ef; }
+.sku-source-table td:first-child { overflow-wrap: anywhere; }
+#sku-paste { width: 100%; margin-top: 6px; }
 #sku-review-dialog .muted { font-size: 13px; margin-top: 8px; }
 #sku-review-dialog .sku-choice {
   display: grid; grid-template-columns: minmax(190px, 1.6fr) minmax(100px, .7fr) minmax(150px, 1fr) minmax(110px, .85fr);

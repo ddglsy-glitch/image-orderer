@@ -1,7 +1,7 @@
 """Classify seller SKUs once per import, before building the public color index."""
 from collections import defaultdict
 
-from image_zip import color_key, color_spelling, sku_variant, standard_sku_product, workbook_sku_product
+from image_zip import color_key, color_spelling, sku_variant_details, standard_sku_product, workbook_sku_product
 
 
 def ignored(sku):
@@ -37,12 +37,14 @@ def _product_codes(records):
 def classify(records):
     """Apply version precedence across all rows, including retained increments."""
     codes, aliases = _product_codes(records)
-    variants = defaultdict(list)
+    variants = []
     for row in records:
         sku = row["seller_sku"]
         row.pop("review_reason", None)
         row.pop("variant_product", None)
         row.pop("shared_child", None)
+        row.pop("manual_mapping_required", None)
+        row.pop("source_color", None)
         if ignored(sku):
             _exclude(row, "ignored")
             continue
@@ -59,10 +61,40 @@ def classify(records):
                 product = candidate
             _exclude(row, "review", product, "无法确认归属的 SKU，请指定款号和颜色")
             continue
-        color, prefixes, size, version = sku_variant(candidate, code)
+        row["spu"] = code
+        variants.append(row)
+    classify_variants(variants)
+
+
+def classify_variants(rows):
+    """Classify variant rows whose product codes have already been resolved.
+
+    Both the catalog and the temporary workbook call this after their own
+    product identity checks. Keep relisting precedence local to a complete
+    seller color, before deciding if a shortened color label is safe.
+    """
+    variants = defaultdict(list)
+    spellings = defaultdict(set)
+    original = {}
+    coded = set()
+    for row in rows:
+        sku, code = row["seller_sku"], row["spu"]
+        if ignored(sku):
+            _exclude(row, "ignored")
+            continue
+        prefixed = sku.upper().startswith("FFO-") and not code.upper().startswith("FFO-")
+        candidate = sku[4:] if prefixed else sku
+        color, prefixes, size, version, full = sku_variant_details(candidate, code)
         row["size"] = size
-        if not row["color"] and color:
+        if (not row["color"] or version not in {"", "T01", "T02"}) and color:
             row.update(color=color, color_key=color_key(color))
+        if full and full != color:
+            original[sku] = full
+        if color and row["usable"] and not prefixed:
+            key = code, color_spelling(color)
+            spellings[key].add(color_spelling(full))
+            if any(len(prefix) == 1 for prefix in prefixes):
+                coded.add(key)
         malformed = not color or not color_key(color) or "--" in candidate or candidate.endswith("-")
         # Generic imports also support compound color names and FBA/FBM
         # without a size. Short product-code pairs need operator input.
@@ -74,38 +106,53 @@ def classify(records):
         else:
             row.update(sku_role="child", spu=code)
             if size:
-                # A style prefix is part of the identity until its color interpretation is verified.
-                key = (code, color_spelling(color), size, prefixes)
+                key = (code, color_spelling(full), size)
                 variants[key].append((version, row))
 
-    t02_asins = _select_versions(variants)
-    _mark_shared_aliases(records, t02_asins)
+    disputed = _select_versions(variants)
+    manual = {key[0] for key in coded if len(spellings[key]) > 1}
+    if manual:
+        for row in rows:
+            code = row["spu"] or row.get("variant_product")
+            if code not in manual or row["sku_role"] not in {"child", "review"}:
+                continue
+            row.update(manual_mapping_required=True, source_color=original.get(row["seller_sku"], row["color"]))
+    _mark_shared_aliases(rows, disputed)
+    return manual
 
 
 def _select_versions(variants):
-    t02_asins = set()
+    disputed = set()
     for group in variants.values():
         versions = {version for version, row in group}
         if "T02" in versions:
+            candidates = [row for _, row in group]
+            reason = "存在 T02，请确认此尺码使用的 ASIN"
+        else:
+            candidates = []
             for version, row in group:
-                t02_asins.add(row["asin"])
-                _exclude(row, "review", row["spu"], "存在 T02，请确认此尺码使用的 ASIN")
-        elif "T01" in versions:
-            for version, row in group:
-                if not version:
+                if not version and "T01" in versions:
                     _exclude(row, "superseded", row["spu"])
+                else:
+                    candidates.append(row)
+            if len({row["asin"] for row in candidates if row["usable"]}) < 2:
+                continue
+            reason = "同一颜色、尺码和版本有多个 ASIN，请确认使用哪一个"
+        for row in candidates:
+            disputed.add(row["asin"])
+            _exclude(row, "review", row["spu"], reason)
 
-    return t02_asins
+    return disputed
 
 
-def _mark_shared_aliases(records, t02_asins):
+def _mark_shared_aliases(records, disputed):
     """Skipping an extra FFO or -1 SKU must preserve the normal child ASIN."""
     owners = defaultdict(set)
     for row in records:
         if row["sku_role"] == "child" and row["usable"]:
             owners[row["asin"]].add((row["spu"], color_spelling(row["color"])))
     for row in records:
-        if row["sku_role"] != "review" or not row["usable"] or row["asin"] in t02_asins:
+        if row["sku_role"] != "review" or not row["usable"] or row["asin"] in disputed:
             continue
         claims = owners.get(row["asin"])
         if claims and all(code == row.get("variant_product")
@@ -116,5 +163,5 @@ def _mark_shared_aliases(records, t02_asins):
 
 def review_item(row, product, reason):
     return {"product": product, "seller_sku": row["seller_sku"], "asin": row["asin"],
-            "color": row["color"], "size": row.get("size", ""), "reason": reason,
+            "color": row.get("source_color", row["color"]), "size": row.get("size", ""), "reason": reason,
             "shared_child": row.get("shared_child", False)}

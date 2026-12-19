@@ -60,7 +60,7 @@
     for (const [index, line] of lines.entries()) {
       if (!line.trim()) continue;
       const fields = line.split(/[\t,，]/).map(field => field.trim());
-      if (!rows.length && /^(款号|颜色|sku|color)$/i.test(fields[0]) && /asin$/i.test(fields.at(-1))) continue;
+      if (!rows.length && /^(款号|图片颜色|颜色|sku|color|image color)$/i.test(fields[0]) && /asin$/i.test(fields.at(-1))) continue;
       if (fields.length === 4 && fields[0] !== product) {
         throw Error('粘贴的第 ' + (index + 1) + ' 行款号与 ' + product + ' 不符。');
       }
@@ -71,6 +71,19 @@
                  size: fields.length >= 3 ? fields.at(-2) : '', asin: fields.at(-1).toUpperCase()});
     }
     return rows;
+  }
+
+  function displaySource(rows) {
+    const details = $('sku-source');
+    details.open = false;
+    details.hidden = !rows.length;
+    $('sku-source-rows').replaceChildren(...rows.map(item => {
+      const row = element('tr');
+      const status = !item.usable ? '（报告异常）' : item.sku_role === 'review' ? '（待核对）' : '';
+      for (const value of [item.seller_sku + status, item.color, item.size, item.asin])
+        row.append(element('td', value || '—'));
+      return row;
+    }));
   }
 
   function displayMapping(mapping, delivered) {
@@ -125,16 +138,27 @@
     const loaded = Object.entries(view.mapping)
       .filter(([color]) => standalone || manual || view.colors.some(label => M.sameColor(label, color)))
       .flatMap(([, asins]) => asins).filter(asin => !view.delivered.includes(asin));
-    $('sku-review-title').textContent = view.product + (data.resume_task ? '　补生成' : '　核对 ASIN');
+    $('sku-review-title').textContent = view.product + (data.resume_task ? '　补生成' :
+      view.manual_only ? '　需要手动映射' : '　核对 ASIN');
     $('sku-review-info').textContent = [
+      view.manual_only ? '此款有多个相似的颜色名称，无法可靠区分。请按实物核对原始 SKU，只填写需要出图的颜色和子 ASIN。\n' : '',
+      view.manual_only && view.source_rows.some(row => /-T02(?:-|$)/i.test(row.seller_sku))
+        ? '这款含 T02，请确认对应尺码使用哪个 ASIN。\n' : '',
       '已匹配 ' + loaded.length + ' 个子 ASIN，待确认 ' + view.pending.length + ' 项。',
       data.resume_task ? '只补生成上次缺少的 ASIN。' : '',
       standalone ? '保存后重新核对整款。' : '暂缓的项目可在本批生成后补齐。',
       view.saved ? '已载入该款保存的映射。' : '',
     ].join('');
+    displaySource(view.source_rows || []);
+    const missing = view.manual_only ? view.pending.map(item => item.color).filter(Boolean) : [];
+    $('sku-photo-labels').textContent = [
+      view.colors.length ? '本次有图的颜色　' + view.colors.join('、') : '',
+      missing.length && loaded.length ? '尚未填写　' + missing.join('、') : '',
+    ].filter(Boolean).join('\n');
     $('sku-color-list').replaceChildren(...view.colors.map(c => new Option(c, c)));
     $('sku-review-list').replaceChildren();
-    const choices = view.pending.map(problemRow);
+    // For an ambiguous style, only pasted or typed rows can select a child.
+    const choices = view.manual_only ? [] : view.pending.map(problemRow);
     displayMapping(view.mapping, view.delivered);
     $('sku-parent-line').hidden = !standalone && !manual;
     $('sku-parent').value = view.parent_asin || '';
@@ -142,12 +166,13 @@
     $('sku-save-line').hidden = standalone;
     $('sku-save').checked = false;
     $('sku-paste').value = '';
-    $('sku-entry').open = (!loaded.length && !choices.length) || manual;
+    $('sku-entry').open = view.manual_only || (!loaded.length && !choices.length) || manual;
     const error = $('sku-review-error');
     error.hidden = true;
     confirm.textContent = standalone ? '保存并重新核对' : manual ? '应用到本款' :
       data.resume_task ? '预览补生成' : '预览已确认部分';
     confirm.disabled = false;
+    $('sku-back').textContent = view.manual_only ? '暂时跳过' : '返回';
     $('sku-back').disabled = false;
     delete dialog.dataset.edited;
     dialog.showModal();
@@ -203,7 +228,7 @@
     if (result.complete) {
       await loadSession(owner.session_id);
       await recent(true);
-      notice('待补项已全部核对，已有图包覆盖所需 ASIN。');
+      notice('待补项已核对完毕，本次没有新增 ASIN。');
       return;
     }
     const plan = await api('/api/sku-resume', {...request, review_id: result.review_id});

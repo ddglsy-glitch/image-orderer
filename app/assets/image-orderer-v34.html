@@ -137,10 +137,20 @@
 <dialog id="sku-review-dialog" class="wide-dialog" aria-labelledby="sku-review-title">
   <h2 id="sku-review-title">核对出图 ASIN</h2>
   <p id="sku-review-info" class="hint"></p>
+  <details id="sku-source" hidden>
+    <summary>查看原始 SKU 和 ASIN</summary>
+    <div class="sku-source-table">
+      <table>
+        <thead><tr><th>报告中的 SKU</th><th>颜色</th><th>尺码</th><th>子 ASIN</th></tr></thead>
+        <tbody id="sku-source-rows"></tbody>
+      </table>
+    </div>
+  </details>
   <div id="sku-review-list"></div>
   <details id="sku-existing"><summary>查看已匹配的 ASIN（取消勾选可移除）</summary><div id="sku-assigned"></div></details>
   <details id="sku-entry"><summary>手动补录或从 Excel 粘贴</summary>
-    <p class="muted">每行一个子体。按「颜色、尺码、ASIN」粘贴，可在最前面加款号。只新增 ASIN 时也可省略尺码。用制表符或逗号分列。</p>
+    <p id="sku-photo-labels" class="muted"></p>
+    <p class="muted">每行一个子体。从 Excel 粘贴「图片颜色、ASIN」两列，也可以按「款号、颜色、尺码、ASIN」或「颜色、尺码、ASIN」填写。用制表符或逗号分列。</p>
     <textarea id="sku-paste" aria-label="批量补录 ASIN" rows="3" placeholder="Black, B000000001"></textarea>
   </details>
   <datalist id="sku-color-list"></datalist>

@@ -22,7 +22,7 @@ class CompatibleSlotExport(SlotExport):
             return super().prepare(session_id, action, **options)
 
     def validate(self, plan, *, retry=False):
-        sku_review.validate_review(self.sessions, plan)
+        sku_review.validate_review(self.sessions, plan, retry=retry, pipeline=self.pipeline)
         return super().validate(plan, retry=retry)
 
     def retry_state(self, state, plan):
@@ -113,8 +113,7 @@ class Pipeline(PreviousPipeline):
             return super().start(preview_id, background=background)
 
     def _package(self, plan, state, task, *, retry=False):
-        if retry:
-            sku_review.validate_review(self.sessions, plan)
+        sku_review.validate_review(self.sessions, plan, retry=retry)
         self.validate_previous_mapping(plan, state)
         return super()._package(plan, state, task, retry=retry)
 

@@ -406,7 +406,7 @@ class LiquidationTests(DesktopWorkflowCase):
         self.check_archives(self.cli('liquidation-run', '--preview-id', preview['preview_id']),
                             ['B000000050', 'B000000051'], self.default)
 
-    def test_manually_entered_parents_cannot_collide_in_the_same_batch(self):
+    def test_manually_entered_parents_cannot_collide_on_save_or_in_legacy_mappings(self):
         self.activate_report()
         self.start_server()
         for product, asin in [('CC3', 'B000000051'), ('DD4', 'B000000052')]:
@@ -417,11 +417,75 @@ class LiquidationTests(DesktopWorkflowCase):
                 **query, 'token': context['token'], 'save': True, 'parent_asin': 'B000000050',
                 'extra': [{'color': 'White', 'asin': asin}],
             })
-            self.assertEqual(status, 200, result)
+            if product == 'CC3':
+                self.assertEqual(status, 200, result)
+            else:
+                self.assertEqual(status, 400, result)
+                self.assertIn('CC3', result['error'])
+                # Recreate a mapping saved by the earlier version, which allowed
+                # the duplicate parent until both products were in the same batch.
+                path = sku_review.saved_path(self.workspace, context['version'], product)
+                self.assertFalse(path.exists())
+                saved = {'product': product, 'version': context['version'], 'parent_asin': 'B000000050',
+                         'mapping': {'White': [asin]}, 'pending': []}
+                path.write_text(json.dumps({**saved, 'checksum': sku_review._digest(saved)}), encoding='utf-8')
         preview = self.cli('liquidation-preview', '--product', 'CC3 DD4 AA1', '--output-root', self.output, expect=2)
         self.assertIsNone(preview['preview_id'])
         self.assertEqual([item['product'] for item in preview['problems']], ['CC3', 'DD4'])
         self.assertEqual([item['product'] for item in preview['groups']], ['AA1'])
+
+    def test_report_and_manual_parents_cannot_claim_other_styles_review_children(self):
+        self.activate_report([('AA1', 'B000000022'), ('AA1-Red-S', 'B000000011'),
+                              ('BB2-Green-M-T02', 'B000000022'), ('CC3-Blue-S', 'B000000031'),
+                              ('DD4', 'B000000040'), ('DD4-Black-S', 'B000000041')])
+        preview = self.cli('liquidation-preview', '--product', 'AA1 DD4', '--output-root', self.output, expect=2)
+        self.assertIsNone(preview['preview_id'])
+        self.assertIn('父体 ASIN B000000022', preview['problems'][0]['message'])
+        self.assertEqual([group['product'] for group in preview['groups']], ['DD4'])
+        self.start_server()
+        query = {'product': 'CC3', 'manual': True}
+        status, selection = self.request('/api/sku-review', query)
+        self.assertEqual(status, 200, selection)
+        status, result = self.request('/api/sku-choose', {
+            **query, 'token': selection['token'], 'save': True, 'parent_asin': 'B000000022',
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn('父体 ASIN', result['error'])
+        self.assertFalse(sku_review.saved_path(self.workspace, selection['version'], 'CC3').exists())
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_partial_manual_color_table_cannot_shrink_white_image_scope(self):
+        rows = [('AA1', 'B000000010'), ('AA1-Blue-S', 'B000000011'),
+                ('AA1-A-Blue-S', 'B000000012'), ('AA1-G-Blue-S', 'B000000013'),
+                ('AA1-K-Blue-S', 'B000000014'), ('AA1-K-Blue-S-MFN', 'B000000015')]
+        self.activate_report([*REPORT_ROWS[4:], *rows])
+        self.start_server()
+        query = {'product': 'AA1', 'manual': True}
+        status, selection = self.request('/api/sku-review', query)
+        self.assertEqual(status, 200, selection)
+        self.assertTrue(selection['manual_only'])
+        status, saved = self.request('/api/sku-choose', {
+            **query, 'token': selection['token'], 'save': True,
+            'extra': [{'color': 'Pattern A', 'asin': 'B000000012'}],
+        })
+        self.assertEqual(status, 200, saved)
+        preview = self.cli('liquidation-preview', '--product', 'AA1', '--slot', 'PT03', '--output-root', self.output)
+        self.assertTrue(preview['groups'][0]['manual_mapping_required'])
+        self.assertEqual(preview['asin_count'], 5)
+        result = self.cli('liquidation-run', '--preview-id', preview['preview_id'])
+        self.check_archives(result, [row[1] for row in rows[:-1]], self.default, slots=['PT03'])
+
+    def test_manual_color_style_with_unclear_asins_suggests_direct_entry(self):
+        variants = [('AA1-Blue-S', 'B000000011'), ('AA1-A-Blue-S', 'B000000012')]
+        for extras in ([], [('AA1', 'B000000010'), ('AA1-A-Blue-M-T02', 'B000000013')]):
+            with self.subTest(extras=extras):
+                self.activate_report([*REPORT_ROWS[4:], *variants, *extras])
+                preview = self.cli('liquidation-preview', '--product', 'AA1 ZZ9',
+                                   '--output-root', self.output, expect=2)
+                self.assertIsNone(preview['preview_id'])
+                self.assertTrue(preview['problems'][0]['manual_asins_required'])
+                self.assertIn('指定 ASIN', preview['problems'][0]['message'])
+                self.assertEqual([group['product'] for group in preview['groups']], ['ZZ9'])
 
     def test_legacy_report_needs_reimport_for_products_but_manual_asins_are_still_available(self):
         with patch.object(catalog_data, 'CLEANER_SCHEMA', catalog_data.SKU_RULES_SCHEMA - 1):

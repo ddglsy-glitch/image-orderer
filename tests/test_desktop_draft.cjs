@@ -2289,6 +2289,40 @@ test('partial output displays product, missing slots and the one-click pending r
   assert.equal(resumed, h.S.job);
 });
 
+test('unchanged draft revision refreshes pending SKU links after a supplement', async () => {
+  const next = {task_id:'supplement', session_id:'draft', status:'packaged', operation:'export-only',
+    colors:['Red'], slots:['PT01'], pending_count:0, zip_files:[]};
+  const latest = {...draft(), visible_job:next.task_id, last_output_job:next.task_id};
+  const h = fixture(async route => {
+    if (route === '/api/session/draft') return latest;
+    if (route === '/api/task/supplement') return next;
+    assert.fail(route);
+  });
+  h.context.window.resumePendingMappings = () => assert.fail('no old continuation should be available');
+  const prior = {...draft(), last_output_job:'partial', pending_sku_task:'partial', pending_count:1};
+  h.context.setSession(prior);
+  h.S.job = next;
+  prior.batch_sync_pending = true;
+  await h.context.refreshRetryStatus(prior);
+  assert.equal(h.S.session, prior);
+  assert.equal(prior.last_output_job, 'supplement');
+  assert.equal(prior.pending_sku_task, undefined);
+  assert.equal(prior.pending_count, 0);
+  assert.equal(h.$('sku-resume-button').hidden, true);
+  assert.doesNotMatch(h.$('result').innerHTML, /待补|resume-mapping/);
+  h.S.job = {...next, task_id:'partial', pending_count:1};
+  h.context.renderResult();
+  assert.doesNotMatch(h.$('result').innerHTML, /待补|resume-mapping/);
+  Object.assign(latest, {pending_sku_task:'supplement', pending_count:2});
+  h.context.presentRetryStatus(prior, latest);
+  assert.equal(prior.pending_sku_task, 'supplement');
+  assert.equal(h.$('sku-resume-button').hidden, false);
+  h.S.job = next;
+  h.context.renderResult();
+  assert.equal(h.$('sku-resume-button').hidden, true);
+  assert.match(h.$('result').innerHTML, /待补 2 项/);
+});
+
 test('ordinary generation only submits the approved SKU review for the current saved draft', async () => {
   const calls = [];
   const h = fixture(async (route, body) => {

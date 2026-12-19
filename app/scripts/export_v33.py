@@ -657,6 +657,35 @@ class SlotExport:
             except (OSError, ValueError):
                 pass  # A committed delivery remains successful if saving its warning fails.
 
+    def _link_recovered_review(self, plan, task):
+        """Repair the draft after a verified delivery, without making recovery depend on it."""
+        review = plan.get('sku_review')
+        if not review or not (review.get('resume_task') or task.get('pending_count')):
+            return
+        sid = plan['session_id']
+        try:
+            with self.sessions.lock, self.sessions.lock_session(sid, required=False) as owned:
+                if not owned:
+                    return
+                state = self.sessions.load(sid)
+                if any(state[k] != plan[k] for k in ('root', 'product', 'catalog_version', 'revision')):
+                    return
+                current = state.get('last_output_job')
+                if current == task['task_id']:
+                    return
+                if review.get('resume_task'):
+                    if current != review['resume_task']:
+                        return  # Another batch has already replaced the original delivery.
+                elif current:
+                    prior = task_journal.read_task(self.pipeline.task_path(current) / 'task.json')
+                    if prior['session_id'] != sid or self.pipeline.output_started_at(prior) >= self.pipeline.output_started_at(task):
+                        return
+                state['last_output_job'] = task['task_id']
+                self.sessions.persist(state)
+        except (OSError, ValueError, KeyError, TypeError):
+            # The verified journal remains authoritative if a draft has moved or is busy.
+            return
+
     @staticmethod
     def _bound_json(path):
         require(local_input_path(path) == path and path.is_file(), '本批记录无法核对：' + str(path))
@@ -737,6 +766,7 @@ class SlotExport:
             result.pop('recovery_status', None)
         changed, current = task_journal.compare_and_write(journal, task, result, durable_json)
         if changed:
+            self._link_recovered_review(plan, result)
             owner = {'job_id': plan['job_id'], 'signature': plan['signature']}
             self._remove_empty_stage(folder.parent / ('.building-' + plan['job_id']), owner)
         return current

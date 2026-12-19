@@ -1,6 +1,7 @@
 """SKU classification and import boundaries, using synthetic reports only."""
 
 import csv
+from copy import deepcopy
 import os
 import sys
 from pathlib import Path
@@ -159,6 +160,114 @@ class SkuRulesTests(unittest.TestCase):
         self.assertEqual(catalog_data.confirmed_mapping(catalog, "AA1"), {"Red": ["B000000011"]})
         self.assertEqual({row["size"] for row in catalog_data.review_items(catalog, "AA1")}, {"M", "L"})
         self.assertFalse(catalog_data.confirmed_mapping(catalog, "BB2"))
+
+    def test_same_edition_multiple_asins_are_reviewed_only_after_version_selection(self):
+        catalog = self.import_rows([
+            ("AA1-Blue-S", "B000000001"),
+            ("AA1-Blue-L", "B000000002"),
+            ("AA1-Blue-L-T01", "B000000003"),
+            ("AA1-blue-l-t01", "B000000004"),
+            ("AA1-Blue-S-T01", "B000000005"),
+            ("AA1-blue-S-t01", "B000000005"),
+            ("AA1-Blue-XL", "B000000006"),
+            ("AA1-blue-xl", "B000000007"),
+        ])
+        self.assertEqual(catalog_data.confirmed_mapping(catalog, "AA1"), {"Blue": ["B000000005"]})
+        self.assertFalse(catalog_data.manual_mapping_required(catalog, "AA1"))
+        pending = catalog_data.review_items(catalog, "AA1")
+        self.assertEqual({r["asin"] for r in pending}, {"B000000003", "B000000004", "B000000006", "B000000007"})
+        self.assertTrue(all('多个 ASIN' in r['reason'] for r in pending))
+
+    def test_unrecognized_tail_is_never_accepted_as_part_of_color_based_on_case(self):
+        catalog = self.import_rows([
+            ("AA1-Blue-M", "B000000011"),
+            ("AA1-Blue-L-T02-test", "B000000012"),
+            ("AA1-Blue-S-extra", "B000000013"),
+            ("AA1-Blue-XS-EXTRA", "B000000014"),
+            ("AA1-Blue-XL-T02-foo-x", "B000000015"),
+            ("AA1-Blue-XXL-T02-x-MFN", "B000000016"),
+        ])
+        pending = catalog_data.review_items(catalog, "AA1")
+        self.assertEqual({r["size"] for r in pending}, {"L", "S", "XS", "XL"})
+        self.assertTrue(all(r["color"] == "Blue" for r in pending))
+        self.assertEqual(catalog_data.confirmed_mapping(catalog, "AA1"), {"Blue": ["B000000011"]})
+
+    def test_ambiguous_style_preserves_prefixes_and_requires_explicit_product_mapping(self):
+        catalog = self.import_rows([
+            ("AA1", "B000000010"),
+            ("AA1-Blue-M", "B000000011"),
+            ("AA1-R-Blue-M", "B000000012"),
+            ("AA1-R-Green-M", "B000000013"),
+            ("AA1-Q-Blue-M", "B000000014"),
+            ("AA1-Q-Blue-M-T01", "B000000015"),
+            ("AA1-Q-Blue-M-T01-MFN", "B000000015"),
+            ("AA1-Q-Pink-M", "B000000016"),
+            ("BB2-F-RedPlaid-S", "B000000017"),
+        ])
+        self.assertTrue(catalog_data.manual_mapping_required(catalog, "AA1"))
+        self.assertFalse(catalog_data.manual_mapping_required(catalog, "BB2"))
+        self.assertEqual(catalog_data.mapping_for(catalog, "BB2"), {"RedPlaid": ["B000000017"]})
+        self.assertEqual(catalog_data.confirmed_mapping(catalog, "AA1"), {})
+        self.assertEqual(catalog_data.review_items(catalog, "AA1"), [])
+        with self.assertRaisesRegex(InputError, "手动"):
+            catalog_data.require_output_catalog(catalog, "AA1", colors=["R-Green"])
+        expected = {"Blue": ["B000000011"], "R-Blue": ["B000000012"], "R-Green": ["B000000013"],
+                    "Q-Blue": ["B000000015"], "Q-Pink": ["B000000016"]}
+        self.assertEqual(catalog["products"]["AA1"]["colors"], expected)
+        self.assertEqual({r["color"]: [r["asin"]] for r in catalog_data.manual_mapping_rows(catalog, "AA1")}, expected)
+        self.assertEqual(catalog_data.require_temporary_asin_ownership(
+            catalog, "AA1", {"MyBlue": ["B000000012", "B000000015"]}), [])
+        for asin in ("B000000017", "B000000010"):
+            with self.assertRaises(InputError):
+                catalog_data.require_temporary_asin_ownership(catalog, "AA1", {"MyBlue": [asin]})
+        with self.assertRaisesRegex(InputError, "多个颜色"):
+            catalog_data.require_temporary_asin_ownership(
+                catalog, "AA1", {"MyBlue": ["B000000012"], "Green": ["B000000012"]})
+
+    def test_different_single_letter_prefixes_need_no_plain_sibling_to_require_review(self):
+        catalog = self.import_rows([
+            ("AA1-N-Blue-M", "B000000011"), ("AA1-X-Blue-M", "B000000012"),
+        ])
+        self.assertTrue(catalog_data.manual_mapping_required(catalog, "AA1"))
+        self.assertEqual(catalog_data.confirmed_mapping(catalog, "AA1"), {})
+        self.assertFalse(catalog_data.review_items(catalog, "AA1"))
+
+    def test_explicit_manual_color_cannot_override_a_foreign_or_inconsistent_claim(self):
+        catalog = self.import_rows([
+            ("AA1-Blue-M", "B000000011"), ("AA1-P-Blue-L", "B000000012"),
+            ("AA1-R-Blue-L", "B000000013"), ("AA1-Wine-M", "B000000013"),
+            ("BB2-Blue-M", "B000000012"),
+        ])
+        self.assertTrue(catalog_data.manual_mapping_required(catalog, "AA1"))
+        for asin in ("B000000012", "B000000013"):
+            with self.assertRaisesRegex(InputError, "颜色归属冲突"):
+                catalog_data.require_temporary_asin_ownership(catalog, "AA1", {"Blue": [asin]})
+        self.assertEqual(catalog_data.confirmed_mapping(catalog, "BB2"), {})
+
+    def test_incremental_import_detects_prefix_collision_across_reports(self):
+        self.import_rows([("AA1-P-Blue-S", "B000000011")])
+        catalog = self.import_rows([("AA1-Blue-M", "B000000012")], incremental=True)
+        self.assertTrue(catalog_data.manual_mapping_required(catalog, "AA1"))
+        self.assertEqual({r["color"] for r in catalog_data.manual_mapping_rows(catalog, "AA1")},
+                         {"P-Blue", "Blue"})
+
+    def test_previous_snapshot_cannot_bypass_prefix_review_and_is_not_rewritten(self):
+        catalog = self.import_rows([
+            ("AA1-Blue-M", "B000000011"), ("AA1-R-Blue-M", "B000000012"),
+            ("AA1-R-Green-S", "B000000013"), ("BB2-White-M", "B000000014"),
+        ])
+        for row in catalog["records"]:
+            row.pop("source_color", None)
+            row.pop("manual_mapping_required", None)
+        catalog["cleaner_schema"] = 16
+        catalog.update(catalog_data.build_index(catalog["records"]))
+        before = deepcopy(catalog)
+        self.assertTrue(catalog_data.manual_mapping_required(catalog, "AA1"))
+        with self.assertRaisesRegex(InputError, "手动"):
+            catalog_data.mapping_for(catalog, "AA1")
+        self.assertEqual(catalog_data.require_temporary_asin_ownership(
+            catalog, "AA1", {"R-Blue": ["B000000012"]}), [])
+        self.assertEqual(before, catalog)
 
     def test_incremental_relisting_supersedes_only_the_reported_size(self):
         self.import_rows([("AA1-Red-S", "B000000011"), ("AA1-Red-M", "B000000012")])

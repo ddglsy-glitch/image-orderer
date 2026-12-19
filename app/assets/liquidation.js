@@ -150,7 +150,7 @@
     for (const problem of problems) {
       const row = document.createElement('li');
       row.textContent = [problem.input, problem.message].filter(Boolean).join(' — ');
-      if (incomplete && problem.product && window.reviewLiquidationProduct) {
+      if (incomplete && problem.product && !problem.manual_asins_required && window.reviewLiquidationProduct) {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = '处理此款';
@@ -192,7 +192,7 @@
     showProblems(next);
     const groups = $('liquidation-groups');
     groups.replaceChildren();
-    for (const {product, asins, parent_asin: parentAsin} of next.groups) {
+    for (const {product, asins, parent_asin: parentAsin, manual_mapping_required: manual} of next.groups) {
       const group = document.createElement('details');
       group.className = 'review-group';
       const summary = document.createElement('summary');
@@ -200,6 +200,10 @@
       summary.textContent = parentAsin
         ? `${product} · 父 ASIN ${parentAsin} · ${listedAsins.length} 个子 ASIN`
         : `${product || '指定 ASIN'} · ${listedAsins.length} 个 ASIN`;
+      if (manual) {
+        summary.textContent += ' · 颜色有歧义，请核对整款 ASIN';
+        group.open = true;
+      }
       const members = document.createElement('ul');
       members.className = 'liquidation-asins';
       for (const asin of listedAsins) {

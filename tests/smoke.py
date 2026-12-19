@@ -158,6 +158,9 @@ def fixture(base):
         ("ME2", "B000000020"), ("ME2-Red-S", "B000000021"),
         ("ME2-Red-M-T01", "B000000022"), ("ME2-Red-M-T02", "B000000023"),
         ("ME2-Red-M-T02-MFN", "B000000023"),
+        ("ME3", "B000000030"), ("ME3-Blue-S", "B000000031"),
+        ("ME3-A-Blue-S", "B000000032"), ("ME3-G-Blue-S", "B000000033"),
+        ("ME3-Blue-S-MFN", "B000000031"),
     ]:
         sheet.active.append(pair)
     sheet.save(report)
@@ -303,6 +306,32 @@ def sku_review_scenarios(folder):
     ]
 
 
+def manual_color_scenarios(folder):
+    return [
+        {"label": "WEBVIEW_MANUAL_STYLE", "paths": [str(folder)],
+         "before": "!S.session && mayReceiveDrop()", "after": "S.session?.product==='ME3' && !nativeDrop.busy",
+         "advance": "$('organize-package').click()",
+         "done": """$('sku-review-dialog').open && $('sku-review-title').textContent.includes('需要手动映射')
+             && $('sku-entry').open && $('sku-existing').hidden && !$('sku-source').hidden &&
+             $('sku-source-rows').children.length===3 && $('sku-source-rows').textContent.includes('ME3-G-Blue-S')"""},
+        {"label": "WEBVIEW_MANUAL_REJECT_TYPO", "paths": [],
+         "before": "$('sku-review-dialog').open", "after": "$('sku-review-list').children.length===0",
+         "advance": "$('sku-paste').value='Bleu, B000000032'; $('sku-review-ok').click()",
+         "done": "!$('sku-review-error').hidden && $('sku-review-error').textContent.includes('Bleu')"},
+        {"label": "WEBVIEW_MANUAL_EXCEL_PASTE", "paths": [],
+         "before": "$('sku-review-dialog').open", "after": "!$('sku-review-ok').disabled",
+         "advance": r"""$('sku-paste').value='图片颜色\tASIN\nBlue\tB000000032\nBlue\tB000000033';
+             $('sku-save').checked=true; $('sku-review-ok').click()""",
+         "done": """$('preview-dialog').open && S.preview.asin_count===2 &&
+             S.preview.asin_by_color.Blue.join(',')==='B000000032,B000000033'""",
+         "next": "$('execute').click()"},
+        {"label": "WEBVIEW_MANUAL_COMPLETE", "paths": [],
+         "before": "S.job?.status==='packaged' && !S.working",
+         "after": "S.job.asin_count===2 && S.job.pending_count===0",
+         "advance": "$('end-session').click()", "done": "!S.session && mayReceiveDrop()"},
+    ]
+
+
 def liquidation_scenarios(custom):
     show_default = """$('liquidation-dialog').open && $('liquidation-status').hidden &&
         $('liquidation-slots').querySelectorAll('input:checked').length===9 &&
@@ -436,6 +465,9 @@ def run_workflow(project):
     special = work / "ME2"
     special.mkdir()
     Image.new("RGB", (28, 22), "red").save(special / "Red-1.jpg")
+    manual = work / "ME3"
+    manual.mkdir()
+    Image.new("RGB", (28, 22), "blue").save(manual / "Blue-1.jpg")
     output = (work / "输出 ZIP").resolve()
     output.mkdir()
     custom = work / "合成粉图.png"
@@ -450,7 +482,8 @@ def run_workflow(project):
         run_entry(project, LAUNCH, "--no-browser")
         check(json.loads(runtime.read_text(encoding="utf-8")) == server, "Repeated launcher should reuse its own service")
         native_probe(project, work, origin, server["token"],
-                     drop_scenarios(original, extra, report) + sku_review_scenarios(special) + liquidation_scenarios(custom))
+                     drop_scenarios(original, extra, report) + sku_review_scenarios(special)
+                     + manual_color_scenarios(manual) + liquidation_scenarios(custom))
         for _ in range(50):
             if not runtime.exists():
                 break

@@ -95,6 +95,8 @@ def temporary_mapping(sessions, state, path, requested, *, sheet=None, colors=No
             state, catalog, requested,
             mismatch=mapping_label + "的款号与当前草稿不同，请先确认草稿款号或更换映射")
     if workbook:
+        require(not catalog_data.manual_mapping_required(catalog, canonical),
+                '本款需要手动映射，请在桌面导入图片颜色和 ASIN，或使用明确颜色的 JSON 映射')
         return image_zip.read_mapping(path, canonical, sheet=sheet, exact_product=exact, colors=colors,
                                       known_products=catalog["products"]), mapping_hash
     return image_zip.read_mapping(path), mapping_hash

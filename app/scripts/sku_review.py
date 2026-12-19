@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+import asin_ownership
 import catalog_data
 import image_zip
 import scope_v32 as scopes
@@ -22,14 +23,15 @@ def saved_path(workspace, version, product):
     return local_input_path(workspace / 'sku-mappings' / (_digest([version, product]) + '.json'))
 
 
-def saved_mapping(workspace, catalog, product):
+def saved_mapping(workspace, catalog, product, *, validate=True):
     path = saved_path(workspace, catalog['version'], product)
     if not path.exists():
         return None
-    value = load_json(path)
-    require(value['product'] == product and value['version'] == catalog['version']
-            and value['checksum'] == _digest({k: v for k, v in value.items() if k != 'checksum'}),
-            '已保存的 ASIN 对应表有变化，请重新核对')
+    value = asin_ownership.read_saved(path, catalog['version'], product)
+    if validate:
+        _validate_parent(catalog, product, value.get('parent_asin'))
+        asin_ownership.require_saved_ownership(workspace, catalog['version'], product, value['mapping'],
+                                               value.get('parent_asin'))
     return value
 
 
@@ -67,9 +69,18 @@ def _parent(catalog, product):
 
 
 def product_data(workspace, catalog, product):
-    saved = saved_mapping(workspace, catalog, product)
-    if saved:
+    # Loading the edit dialog must be possible even when a previous manual
+    # assignment now conflicts with another style. Validate again on submission.
+    saved = saved_mapping(workspace, catalog, product, validate=False)
+    manual_only = bool(catalog['version'] and catalog_data.manual_mapping_required(catalog, product))
+    if saved and (not manual_only or saved.get('manual_only')):
         return saved
+    if manual_only:
+        # Old adjustments may include inferred ASINs. Do not silently reuse
+        # them, but keep their checksum for an explicit replacement.
+        return {'version': catalog['version'], 'product': product, 'manual_only': True,
+                'mapping': {}, 'pending': [], 'parent_asin': _parent(catalog, product),
+                'checksum': saved.get('checksum') if saved else None}
     if catalog['version'] and catalog.get('cleaner_schema', 0) < catalog_data.SKU_RULES_SCHEMA:
         # An older snapshot can still use its original validated workflow.
         return None
@@ -97,9 +108,17 @@ def _photo_selection(pipeline, state, data):
              'file_id': r['file_id']} for r in photos if r['color']]
 
 
+def latest_delivery(pipeline, state):
+    """Publication may have finished without updating the draft's last-output pointer."""
+    completed = (task for task in pipeline.session_batches(state['session_id'], unreadable=[])
+                 if task['status'] in ('packaged', 'images-ready'))
+    return max(completed, default=None,
+               key=lambda task: (pipeline.output_started_at(task), task['task_id'] == state.get('last_output_job')))
+
+
 def _continuation(pipeline, state, task_id):
-    require(task_id == state.get('last_output_job'), '已有新的出图批次，请从最近成果继续')
-    task = pipeline.task(task_id)
+    task = latest_delivery(pipeline, state)
+    require(task and task_id == task['task_id'], '已有新的出图批次，请从最近成果继续')
     require(task['session_id'] == state['session_id'] and task['status'] in ('packaged', 'images-ready')
             and task.get('pending_count') and task['product'] == state['product']
             and task['catalog_version'] == state['catalog_version'], '本批次无法直接补生成，请核对款号和报告')
@@ -140,6 +159,8 @@ def _context(pipeline, data):
     if state:
         if data.get('resume_task'):
             prior = _continuation(pipeline, state, data['resume_task'])
+            require(not base.get('manual_only') or prior['selection'].get('manual_only'),
+                    '这款需要手动映射，请重新核对图片颜色和 ASIN 后预览')
             photos, delivered = prior['photos'], prior['delivered']
             if base.get('checksum') == prior.get('saved_checksum'):
                 base = {**prior['selection'], 'checksum': base.get('checksum')}
@@ -147,7 +168,9 @@ def _context(pipeline, data):
             photos = _photo_selection(pipeline, state, data)
     colors = list(dict.fromkeys(row['color'] for row in photos))
     mapping = base['mapping']
-    pending = list(base['pending'])
+    # Missing photo colors belong to a draft, never to the report. Rebuild
+    # them from the current scope, including when reusing a partial mapping.
+    pending = [row for row in base['pending'] if row['candidates']]
     known = {color_spelling(c) for c in mapping} | {color_spelling(row['color']) for row in pending}
     for color in colors:
         if color_spelling(color) not in known:
@@ -157,6 +180,8 @@ def _context(pipeline, data):
     result = {**base, 'colors': colors, 'photos': photos, 'pending': pending, 'delivered': delivered,
               'saved_checksum': base.get('checksum'), 'session_id': state['session_id'] if state else None,
               'revision': state['revision'] if state else None}
+    if base.get('manual_only'):
+        result['source_rows'] = catalog_data.manual_mapping_rows(catalog, product)
     result['token'] = _digest(result)
     return state, catalog, result
 
@@ -166,18 +191,17 @@ def inspect(pipeline, data):
         _, _, context = _context(pipeline, data)
         if context is None:
             return {'needed': False}
-        return {'needed': bool(context['pending'] or data.get('manual') or data.get('resume_task')),
-                'saved': bool(context.get('saved_checksum')),
+        return {'needed': bool(context['pending'] or data.get('manual') or data.get('resume_task')
+                               or (context.get('manual_only') and not context['mapping'])),
+                'saved': bool(context.get('saved_checksum') and context['mapping']),
+                'manual_only': bool(context.get('manual_only')), 'source_rows': context.get('source_rows', []),
                 **{key: context[key] for key in ('token', 'product', 'colors', 'pending', 'parent_asin', 'mapping',
                                                 'version', 'delivered')}}
 
 
 def _validate_parent(catalog, product, parent):
-    for row in catalog.get('records', ()):
-        if row['asin'] == parent and row.get('sku_role') in {'parent', 'child'}:
-            require(row['seller_sku'] == product and not row['spu'], f'父 ASIN {parent} 已关联其他 SKU，请核对')
-    require(not any(row['asin'] == parent for row in catalog.get('sku_conflict_asin_claims', ())),
-            '父 ASIN 与其他子体存在冲突')
+    if parent:
+        asin_ownership.require_parent_ownership(asin_ownership.report_owners(catalog), product, parent)
 
 
 def _answers(catalog, context, data):
@@ -189,6 +213,7 @@ def _answers(catalog, context, data):
     removed = data.get('remove', [])
     require(isinstance(removed, list) and set(removed) <= {a for values in mapping.values() for a in values},
             '待调整的 ASIN 列表已经变化，请重新核对')
+    require(not set(removed).intersection(context['delivered']), '不能移除本批已经生成的 ASIN')
     if removed:
         mapping = _without_delivered(mapping, set(removed))
     parent = context['parent_asin']
@@ -200,6 +225,7 @@ def _answers(catalog, context, data):
     remaining = []
     require(isinstance(data.get('extra', []), list), '请核对补录格式')
     additions = list(data.get('extra', []))
+    photo_labels = {color_spelling(label) for label in context['colors']}
     for row in context['pending']:
         answer = choices.get(row['id'])
         require(answer is None or isinstance(answer, dict), '请核对该项的选择')
@@ -208,6 +234,10 @@ def _answers(catalog, context, data):
         elif answer.get('skip') is True:
             continue
         else:
+            if photo_labels and color_spelling(row['color']) in photo_labels:
+                require(isinstance(answer.get('color'), str) and
+                        color_spelling(answer['color'].strip()) == color_spelling(row['color']),
+                        f"请为 {row['color']} 填写同一图片颜色，或暂缓此项")
             additions.append({**answer, 'size': row['size']})
     labels = {color_spelling(c): c for c in [*context['colors'], *mapping]}
     sizes = {}
@@ -219,6 +249,9 @@ def _answers(catalog, context, data):
         require(isinstance(addition, dict) and isinstance(addition.get('color'), str), '请为子体填写颜色')
         raw = addition['color'].strip()
         require(color_key(raw), '请选择或填写对应颜色')
+        if context['session_id']:
+            require(color_spelling(raw) in photo_labels,
+                    f'本次所选位置没有名为「{raw}」的图片颜色，请核对拼写或暂缓此项')
         color = labels.setdefault(color_spelling(raw), raw)
         asin = _asin(addition['asin'])
         require(isinstance(addition.get('size', ''), str), '尺码格式无效')
@@ -240,13 +273,18 @@ def _answers(catalog, context, data):
             require(seen.setdefault(asin, color) == color, f'同一 ASIN {asin} 不能分配到多个颜色')
     catalog_data.require_temporary_asin_ownership(catalog, product, mapping)
     return {'version': context['version'], 'product': product, 'parent_asin': parent,
-            'mapping': mapping, 'pending': remaining}
+            'mapping': mapping, 'pending': remaining,
+            **({'manual_only': True} if context.get('manual_only') else {})}
 
 
-def _store(workspace, context, selection):
+def _store(workspace, context, selection, catalog):
     path = saved_path(workspace, selection['version'], selection['product'])
+    _validate_parent(catalog, selection['product'], selection.get('parent_asin'))
     path.parent.mkdir(parents=True, exist_ok=True)
     with transaction(path):
+        # This lock covers the directory, including writes to different products.
+        asin_ownership.require_saved_ownership(workspace, selection['version'], selection['product'],
+                                               selection['mapping'], selection.get('parent_asin'))
         old = load_json(path) if path.exists() else {}
         require(old.get('checksum') == context.get('saved_checksum'), '其他窗口已调整 ASIN，请重新核对')
         checksum = _digest(selection)
@@ -276,6 +314,12 @@ def choose(pipeline, data):
         require(context and data.get('token') == context['token'], '报告、排图或已保存的 ASIN 已变化，请重新核对')
         selection = _answers(catalog, context, data)
         require(selection['mapping'], '请至少确认一个子 ASIN')
+        if state and not data.get('manual') and not data.get('resume_task'):
+            selected_labels = {color_spelling(label) for label in context['colors']}
+            require(any(color_spelling(label) in selected_labels for label in selection['mapping']),
+                    '本次范围还没有可用的子 ASIN，请补录对应的图片颜色和 ASIN')
+        asin_ownership.require_saved_ownership(sessions.workspace, selection['version'], selection['product'],
+                                               selection['mapping'], selection['parent_asin'])
         if data.get('resume_task'):
             require(state, '补生成需要原任务')
             colors = {color_spelling(label) for label in context['colors']}
@@ -285,7 +329,8 @@ def choose(pipeline, data):
             require(has_new or not outstanding, '请先为待补项选择 ASIN，或明确选择忽略')
         checksum = context['saved_checksum']
         if data.get('save') is True:
-            checksum = _store(sessions.workspace, context, selection)
+            reusable = {**selection, 'pending': [row for row in selection['pending'] if row['candidates']]}
+            checksum = _store(sessions.workspace, context, reusable, catalog)
         if not state:
             require(data.get('save') is True, '请先保存该款 ASIN')
             return {'saved': True, 'pending_count': len(selection['pending'])}
@@ -317,6 +362,10 @@ def reviewed_output(pipeline, data, options):
     require(_digest(receipt) == code and receipt['session_id'] == state['session_id']
             and receipt['revision'] == state['revision'] and selection['version'] == state['catalog_version']
             and selection['product'] == state['product'], '排图或商品报告已变化，请重新核对 ASIN')
+    if state['catalog_version'] and not selection.get('manual_only'):
+        catalog = pipeline.sessions.catalog(state['catalog_version'])
+        require(not catalog_data.manual_mapping_required(catalog, state['product']),
+                '这款需要手动映射，请重新核对图片颜色和 ASIN 后预览')
     if data.get('resume_task'):
         prior = _continuation(pipeline, state, data['resume_task'])
         require(prior['photos'] == receipt['photos'] and prior['delivered'] == receipt['delivered'], '补生成范围已变化')
@@ -359,7 +408,9 @@ def use_saved(pipeline, session_id, options, *, by_slot=False):
     if not state['product']:
         return
     catalog = sessions.catalog(state['catalog_version']) if state['catalog_version'] else empty_catalog()
-    saved = saved_mapping(sessions.workspace, catalog, state['product'])
+    # selected_asins and validate_review check the actual output colors.
+    # A conflict outside this scope must not stop a confirmed color.
+    saved = saved_mapping(sessions.workspace, catalog, state['product'], validate=False)
     if not saved:
         return
     data = {'session_id': session_id, 'revision': state['revision']}
@@ -369,6 +420,9 @@ def use_saved(pipeline, session_id, options, *, by_slot=False):
     else:
         data['scope'] = options.get('scope') or state['scope']
     _, _, context = _context(pipeline, data)
+    require(context and (not context.get('manual_only') or saved.get('manual_only')),
+            '该款需要手动映射，请在桌面重新核对图片颜色和 ASIN')
+    require(context['saved_checksum'] == saved['checksum'], '该款的 ASIN 对应表已更改，请重新预览')
     require(not context['pending'], '本款有待确认的 SKU，请在桌面核对后生成，或指定本次映射')
     data['review_id'] = _stage(sessions.workspace, context, saved, saved['checksum'])
     reviewed_output(pipeline, data, options)
@@ -383,19 +437,40 @@ def task_review(plan, receipt, asin_by_color):
                                 for item in receipt['selection']['pending'])
 
 
-def validate_review(sessions, plan):
+def validate_review(sessions, plan, *, retry=False, pipeline=None):
+    # A correction made in another window can affect automatic and temporary
+    # plans as well. Check only the ASINs assigned to photos in this output.
+    state = plan.get('before', plan)
+    version, product = state['catalog_version'], state['product']
+    selected = plan.get('asin_by_color', {})
+    if plan.get('operation') == 'export-only':
+        selected = {}
+        for row in plan['entries']:
+            selected.setdefault(row['color'], set()).add(row['asin'])
+    asin_ownership.require_saved_ownership(sessions.workspace, version, product, selected)
     receipt = plan.get('sku_review')
     if not receipt:
+        # An automatic preview also freezes the *absence* of a saved mapping.
+        # Explicit --mapping files and already accepted retries have their own
+        # frozen source and must not start using a new mapping implicitly.
+        if not retry and version:
+            pinned = sessions.workspace / 'catalogs' / version / 'catalog.json'
+            if local_input_path(plan['catalog_file']) == local_input_path(pinned):
+                require(not saved_path(sessions.workspace, version, product).exists(),
+                        '该款新增了 ASIN 对应表，请重新预览')
         return
     selection = receipt['selection']
-    version, product = selection['version'], selection['product']
+    require((version, product) == (selection['version'], selection['product']),
+            '预览与核对的款号或报告不符，请重新预览')
     catalog = sessions.catalog(version) if version else empty_catalog()
-    current = saved_mapping(sessions.workspace, catalog, product)
+    current = saved_mapping(sessions.workspace, catalog, product, validate=False)
     require((current or {}).get('checksum') == receipt['saved_checksum'],
             '该款的 ASIN 对应表已更改，请重新预览')
     if previous := receipt.get('resume_task'):
         state = sessions.load(plan['session_id'])
-        require(state.get('last_output_job') == previous, '已经有新的出图批次，请重新选择补生成范围')
+        latest = latest_delivery(pipeline, state) if pipeline else None
+        require(latest and latest['task_id'] == previous and latest.get('pending_count'),
+                '已经有新的出图批次或待补项已处理，请重新选择补生成范围')
 
 
 def resume_preview(pipeline, data):
