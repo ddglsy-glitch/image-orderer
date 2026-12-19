@@ -5,6 +5,7 @@ from functools import partial
 import os
 import secrets
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -56,12 +57,44 @@ class LocalServer(previous.LocalServer):
         self.token = token or secrets.token_hex(32)
         self.desktop_windows = desktop_window_directory(runtime_directory, self.token) if runtime_directory else None
         self.desktop_exit_guard = threading.Lock()
+        self.next_desktop_check = None
         self.picker_lock = threading.Lock()
         self.zip_downloads = ZipDownloadStatus()
         self.liquidation_thumbnails = OrderedDict()
         self.liquidation_thumbnail_lock = threading.Lock()
         ThreadingHTTPServer.__init__(self, ('127.0.0.1', port), Handler)
         self.origin = f'http://127.0.0.1:{self.server_port}'
+
+    def track_desktop_lifetime(self):
+        # The launcher reserves the lock before starting WebView2. A direct
+        # native host can instead register when opening the page. A headless
+        # server stays alive until explicitly stopped.
+        if self.next_desktop_check is None and self.desktop_windows is not None:
+            try:
+                if self.other_desktop_window_open(None):
+                    self.next_desktop_check = time.monotonic() + .5
+            except InputError:
+                pass  # Retry at page load if the registry was unavailable.
+
+    def service_actions(self):
+        # Use the existing server loop. The native lock is released at FormClosed,
+        # after save, download handling and any opportunity to cancel closing.
+        if self.next_desktop_check is None or self.stopping or time.monotonic() < self.next_desktop_check:
+            return
+        self.next_desktop_check = time.monotonic() + .5
+        if not self.pipeline.guard.acquire(blocking=False):
+            return
+        try:
+            with self.desktop_exit_guard:
+                if self.stopping or self.has_active_work() or self.other_desktop_window_open(None):
+                    return
+                self.stopping = True
+        except InputError:
+            return  # An unreadable window registry is not proof that all windows closed.
+        finally:
+            self.pipeline.guard.release()
+        # shutdown() waits for serve_forever, so it cannot run on this thread.
+        threading.Thread(target=self.shutdown, daemon=True).start()
 
 
 class Handler(previous.Handler):
@@ -142,6 +175,7 @@ class Handler(previous.Handler):
         try:
             if url.path == '/':
                 template = (previous.ASSETS / 'image-orderer-v34.html').read_text(encoding='utf-8')
+                self.server.track_desktop_lifetime()
                 self.send_page(template, VERSION, colorKeys=True)
             else:
                 self.authenticate()
@@ -184,6 +218,7 @@ class Handler(previous.Handler):
                     if self.server.stopping:
                         self.send_data({'status': 'stopping', 'error': '本机后台正在退出，请重新双击启动图序。'}, 409)
                         return
+                    self.server.track_desktop_lifetime()
                 result = {'status': 'ready'}
             elif path == '/api/color-key':
                 label = data.get('label')
@@ -214,13 +249,15 @@ class Handler(previous.Handler):
             elif action == 'template':
                 result = self.liquidation_template(*liquidation.thumbnail(workspace, template=data.get('template')))
             elif action == 'preview':
+                require('slots' not in data or data['slots'] is not None, '请选择至少一个清算位置')
                 result = liquidation.preview(workspace, mode=data['mode'], values=data['values'],
                                              template=data.get('template'), output_root=data.get('output_root'),
-                                             confirm_asins=data.get('confirm_asins', False))
+                                             confirm_asins=data.get('confirm_asins', False), slots=data.get('slots'))
                 if result.get('preview_id'):
                     result['template'] = self.liquidation_template(
                         *liquidation.thumbnail(workspace, preview_id=result['preview_id']))
             elif action == 'run':
+                require('slots' not in data, '清算位置已在预览中确认，修改位置请重新预览')
                 return self.send_persistent(liquidation.run, workspace, data['preview_id'])
             else:
                 directory = liquidation.finished_output(workspace, data['preview_id'])

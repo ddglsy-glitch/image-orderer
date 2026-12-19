@@ -90,14 +90,15 @@ class DesktopWorkflowCase(unittest.TestCase):
 
 
 class LiquidationTests(DesktopWorkflowCase):
-    def check_archives(self, result, asins, template, *, parts=1):
+    def check_archives(self, result, asins, template, *, parts=1, slots=SLOTS):
         self.assertEqual(result['asin_count'], len(asins))
-        self.assertEqual(result['image_count'], len(asins) * len(SLOTS))
+        self.assertEqual(result['slots'], slots)
+        self.assertEqual(result['image_count'], len(asins) * len(slots))
         self.assertEqual(result['zip_count'], parts)
         self.assertEqual(len(result['archives']), parts)
         delivery = Path(result['output_dir'])
         self.assertEqual(delivery.parent, self.output)
-        expected_names = {f'{asin}.{slot}{template.suffix}' for asin in asins for slot in SLOTS}
+        expected_names = {f'{asin}.{slot}{template.suffix}' for asin in asins for slot in slots}
         expected_bytes = template.read_bytes()
         observed_names = set()
         for part in result['archives']:
@@ -235,6 +236,76 @@ class LiquidationTests(DesktopWorkflowCase):
         self.assertEqual(preview['problems'], [])
         result = self.cli('liquidation-run', '--preview-id', preview['preview_id'])
         self.check_archives(result, asins, self.default, parts=2)
+
+    def test_selected_slots_are_frozen_for_parents_and_children_across_cli_and_http(self):
+        self.activate_report()
+        self.start_server()
+        preview = self.cli('liquidation-preview', '--product', 'AA1', '--slot', 'PT06', '--slot', 'PT03',
+                           '--output-root', self.output)
+        self.assertEqual(preview['slots'], ['PT03', 'PT06'])
+        self.assertEqual((preview['asin_count'], preview['image_count']), (4, 8))
+        preview_id = preview['preview_id']
+        self.cli('liquidation-run', '--preview-id', preview_id, '--slot', 'MAIN', expect=2)
+        status, result = self.request('/api/liquidation/run', {'preview_id': preview_id, 'slots': ['MAIN']})
+        self.assertEqual(status, 400, result)
+        self.assertEqual(list(self.output.iterdir()), [])
+        status, result = self.request('/api/liquidation/run', {'preview_id': preview_id})
+        self.assertEqual(status, 200, result)
+        self.check_archives(result, ['B000000010', 'B000000011', 'B000000012', 'B000000013'],
+                            self.default, slots=['PT03', 'PT06'])
+        self.assertEqual(self.cli('liquidation-run', '--preview-id', preview_id), result)
+
+    def test_custom_image_manual_asins_count_and_split_only_selected_slots(self):
+        self.start_server()
+        asins = [f'B{number:09d}' for number in range(126)]
+        for slots, parts in ((['MAIN'], 1), (SLOTS[1:], 2)):
+            with self.subTest(slots=slots):
+                status, preview = self.request('/api/liquidation/preview', {
+                    'mode': 'asin', 'values': '\n'.join(asins + [asins[0]]), 'template': str(self.custom),
+                    'output_root': str(self.output), 'slots': slots,
+                })
+                self.assertEqual(status, 200, preview)
+                self.assertEqual(preview['duplicate_count'], 1)
+                self.assertEqual(preview['zip_count'], parts)
+                self.assertEqual(preview['image_count'], len(asins) * len(slots))
+                result = self.cli('liquidation-run', '--preview-id', preview['preview_id'])
+                self.check_archives(result, asins, self.custom, parts=parts, slots=slots)
+
+    def test_invalid_or_empty_position_lists_never_default_to_all(self):
+        self.start_server()
+        for slots in (None, [], 'PT01', ['MAIN', 'MAIN'], ['PT09'], ['PT1'], ['MAIN', None], [1]):
+            with self.subTest(slots=slots):
+                status, error = self.request('/api/liquidation/preview', {
+                    'mode': 'asin', 'values': 'B000000010', 'output_root': str(self.output), 'slots': slots,
+                })
+                self.assertEqual(status, 400, error)
+        for args in (('--slot', ''), ('--slot', 'PT09'), ('--slot', 'MAIN', '--slot', 'MAIN')):
+            self.cli('liquidation-preview', '--asin', 'B000000010', '--output-root', self.output, *args, expect=2)
+        self.assertFalse((self.workspace / 'liquidation-previews').exists())
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_slot_edits_after_confirmation_are_rejected_even_if_counts_match(self):
+        preview = self.cli('liquidation-preview', '--asin', 'B000000010', '--slot', 'PT03', '--output-root', self.output)
+        preview_id = preview['preview_id']
+        record = self.workspace / 'liquidation-previews' / preview_id / 'preview.json'
+        plan = json.loads(record.read_text(encoding='utf-8'))
+        plan['slots'] = ['PT06']
+        record.write_text(json.dumps(plan), encoding='utf-8')
+        error = self.cli('liquidation-run', '--preview-id', preview_id, expect=2)
+        self.assertIn('请重新预览', error['error'])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_v2_preview_retains_its_original_nine_positions(self):
+        self.activate_report()
+        preview = self.cli('liquidation-preview', '--product', 'BB2', '--output-root', self.output)
+        preview_id = preview['preview_id']
+        record = self.workspace / 'liquidation-previews' / preview_id / 'preview.json'
+        legacy = json.loads(record.read_text(encoding='utf-8'))
+        legacy.pop('checksum')
+        legacy['format_version'] = 2
+        record.write_text(json.dumps(legacy), encoding='utf-8')
+        result = self.cli('liquidation-run', '--preview-id', preview_id)
+        self.check_archives(result, ['B000000020', 'B000000021'], self.default)
 
     def test_asin_input_resembling_a_product_requires_explicit_intent(self):
         code = 'AA12345678'

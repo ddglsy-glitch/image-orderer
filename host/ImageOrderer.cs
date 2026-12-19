@@ -286,7 +286,7 @@ namespace GlassBox.ImageOrderer
                 return;
             if (Object.Equals(kind, "glassbox-close-started"))
             {
-                if (closePhase == ClosePhase.Acknowledgement)
+                if (closePhase == ClosePhase.Acknowledgement || closePhase == ClosePhase.Choice)
                 {
                     closePhase = ClosePhase.Save;
                     closeWatchdog.Stop();
@@ -489,6 +489,12 @@ namespace GlassBox.ImageOrderer
                                  (requestedZipDownloads.TryGetValue(requestId, out request) && !request.BrowserRequested))
                             requestedZipDownloads.Remove(requestId);
                     }
+                    return;
+                }
+                if (Object.Equals(kind, "glassbox-exit-requested"))
+                {
+                    if (ReferenceEquals(core, mainCore) && closeRequest == null && !closePromptOpen)
+                        BeginInvoke(new Action(Close));
                     return;
                 }
                 if (Object.Equals(kind, "glassbox-close-started") || Object.Equals(kind, "glassbox-close-choice") ||

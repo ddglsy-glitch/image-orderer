@@ -18,7 +18,11 @@ function requireOutputProduct(action) {
     throw Error('款号输入与当前草稿不一致，请先点击「确认款号」或恢复原款号。');
   if (S.catalog?.reportError) throw Error(S.catalog.reportError);
 }
-function notice(text,error=false){$('notice').textContent=text;$('notice').className='notice'+(error?' error':'');$('notice').hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$('notice').hidden=true,error?12000:4500);}
+function notice(text,error=false){
+  if (error) S.alertRevision = (S.alertRevision || 0) + 1;
+  $('notice').textContent=text;$('notice').className='notice'+(error?' error':'');$('notice').hidden=false;
+  clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>$('notice').hidden=true,error?12000:4500);
+}
 function busy(value,text='正在处理…'){ $('busy').hidden=!value;$('busy-text').textContent=text; }
 async function apiJson(path, body, signal) {
   const response = await fetch(path, {
@@ -884,7 +888,7 @@ $('drag-behavior').onchange=e=>{remember();S.drag_behavior=e.target.value;change
 $('generate-images').onclick=guarded(()=>preview('images'));
 const reportDialog = $('report-dialog');
 const reportFields = ['report-sheet', 'report-sku', 'report-asin'];
-let reportPreview = null, reportRequest = 0, reportApplying = false;
+let reportPreview = null, reportRequest = 0, reportApplying = false, reportReading = null;
 
 function reportMappingChanges(changes) {
   const added = changes.mapping_conflicts_added || 0, removed = changes.mapping_conflicts_removed || 0;
@@ -908,6 +912,7 @@ function sameReportSelection(selection) {
 }
 function invalidateReportPreview() {
   reportPreview = null;
+  reportReading = null;
   $('report-apply').disabled = true;
   return ++reportRequest;
 }
@@ -975,11 +980,14 @@ async function previewReport(autoApply) {
   }
   $('report-summary').textContent = '正在识别报告并比较数据…';
   let value;
+  reportReading = request;
   try {
     value = await api('/api/report/preview', body);
   } catch (error) {
     if (reportRequestIsCurrent(request, selection)) $('report-summary').textContent = error.message;
     return;
+  } finally {
+    if (reportReading === request) reportReading = null;
   }
   if (!reportRequestIsCurrent(request, selection)) return;
   for (const [id, selected] of [['report-sku', value.sku_column], ['report-asin', value.asin_column]]) {

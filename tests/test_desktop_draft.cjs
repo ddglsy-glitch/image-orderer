@@ -526,6 +526,138 @@ test('native close settles queued edits, waits for the save response, and ignore
   assert.equal(h.$('busy').hidden, false);
 });
 
+test('desktop Exit uses the same close path as X and a read-only preview can stay open', async () => {
+  const h = fixture(async () => assert.fail('the last window stops the service after it actually closes'));
+  const close = nativeClose(h);
+  h.context.window.GLASSBOX_WINDOW_ID = 'a'.repeat(32);
+  h.context.window.chrome = {webview:h.context.closeBridge};
+  await h.$('exit-button').onclick();
+  assert.deepEqual(close.messages, [{kind:'glassbox-exit-requested'}]);
+  h.$('preview-dialog').showModal();
+  await close.request('preview');
+  assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result',request_id:'preview',approved:true});
+});
+
+test('one close waits for active work, then finishes without a second click', async () => {
+  for (const phase of ['organize','liquidation','drop']) {
+    const h = fixture(async () => assert.fail('unexpected request'));
+    const close = nativeClose(h);
+    function running(on) {
+      if (phase === 'organize') h.S.working = on;
+      if (phase === 'drop') vm.runInContext('nativeDrop.busy = ' + on, h.context);
+      if (phase === 'liquidation') {
+        h.$('liquidation-dialog').open = true;
+        h.$('liquidation-status').hidden = !on;
+      }
+    }
+    running(true);
+    const pending = close.request(phase);
+    await tick();
+    assert.ok(h.$('exit-wait-dialog').open);
+    await close.request('duplicate');
+    assert.equal(close.messages.at(-1).kind, 'glassbox-close-choice');
+    running(false);
+    h.timers.findLast(timer => timer.delay === 150).run();
+    await pending;
+    assert.equal(h.$('exit-wait-dialog').open, false);
+    assert.deepEqual(close.messages.at(-1), {kind:'glassbox-close-result',request_id:phase,approved:true});
+  }
+});
+
+test('canceling a delayed exit leaves the running task alone', async () => {
+  const h = fixture(async () => assert.fail('unexpected request'));
+  const close = nativeClose(h);
+  h.S.working = true;
+  const pending = close.request('during-work');
+  h.$('exit-wait-dialog').close();
+  h.timers.findLast(timer => timer.delay === 150).run();
+  await pending;
+  assert.equal(h.S.working, true);
+  assert.equal(close.messages.at(-1).approved, false);
+  h.S.working = false;
+  await close.request('finished');
+  assert.equal(close.messages.at(-1).approved, true);
+});
+
+test('a failed batch or ZIP generation cancels a queued exit and preserves the error', async () => {
+  for (const kind of ['batch','liquidation']) {
+    const h = fixture(async () => assert.fail('unexpected request'));
+    const close = nativeClose(h);
+    if (kind === 'batch') h.S.working = true;
+    else {
+      h.$('liquidation-dialog').showModal();
+      h.$('liquidation-status').hidden = false;
+    }
+    const pending = close.request(kind);
+    assert.ok(h.$('exit-wait-dialog').open);
+    if (kind === 'batch') {
+      h.S.job = {status:'package-failed'};
+      h.S.working = false;
+    } else {
+      h.$('liquidation-error').hidden = false;
+      h.$('liquidation-status').hidden = true;
+    }
+    h.timers.findLast(timer => timer.delay === 150).run();
+    await pending;
+    assert.equal(close.messages.at(-1).approved, false);
+    if (kind === 'liquidation') assert.ok(h.$('liquidation-dialog').open);
+  }
+});
+
+test('closing during automatic report recognition waits for activation or keeps the failed selection', async () => {
+  for (const success of [false, true]) {
+    let finish;
+    const h = fixture(async route => {
+      if (route === '/api/select') return {path:'report.txt'};
+      if (route === '/api/report/preview') return new Promise(resolve => { finish = resolve; });
+      if (route === '/api/report/apply') return {version:'v2'};
+      if (route === '/api/catalog') return {version:'v2'};
+      assert.fail(route);
+    });
+    vm.runInContext(section('const reportDialog =', "$('switch-catalog').onclick"), h.context);
+    h.$('report-button').onclick();
+    const select = h.$('report-select').onclick();
+    await tick();
+    const close = nativeClose(h);
+    const pending = close.request('import');
+    assert.ok(h.$('exit-wait-dialog').open);
+    finish({source_name:'report.txt', preview_id:'id', headers:['SKU','ASIN'], sheets:[], sku_column:0,
+            asin_column:1, records:2, products:1, usable_mappings:success ? 1 : 0,
+            changes:{added:1,removed:0,changed:0},change_details:{}});
+    await select;
+    h.timers.findLast(timer => timer.delay === 150).run();
+    await pending;
+    assert.equal(close.messages.at(-1).approved, success);
+    assert.equal(h.$('report-dialog').open, !success);
+  }
+});
+
+test('closing distinguishes pending ASIN edits from a passive review', async () => {
+  for (const kind of ['sku','liquidation','product']) {
+    const h = fixture(async () => assert.fail('unexpected request'));
+    const close = nativeClose(h);
+    h.context.setSession(draft());
+    if (kind === 'sku') {
+      h.$('sku-review-dialog').showModal();
+      h.$('sku-review-dialog').dataset.edited = 'true';
+    } else if (kind === 'liquidation') {
+      h.$('liquidation-dialog').showModal();
+      h.$('liquidation-setup').hidden = false;
+      h.$('liquidation-input').value = 'B000000001';
+    } else h.$('sku-input').value = 'OTHER';
+    const pending = close.request(kind);
+    const choice = h.$('draft-discard-dialog');
+    assert.ok(choice.open);
+    choice.close();
+    await pending;
+    assert.equal(close.messages.at(-1).approved, false);
+    const accepted = close.request('discard');
+    choice.close('discard');
+    await accepted;
+    assert.equal(close.messages.at(-1).approved, true);
+  }
+});
+
 test('native close offers to keep or explicitly discard unsaved layout after a fast save failure', async () => {
   let saves = 0;
   const h = fixture(async (route, body) => {

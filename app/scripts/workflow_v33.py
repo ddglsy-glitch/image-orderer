@@ -175,7 +175,7 @@ def main(session_type=Sessions, pipeline_type=Pipeline, serve_function=None, *, 
     scope_options.add_argument("--all-colors", action="store_true", help="本批处理全部颜色")
     parser.add_argument("--folder", action="append", help="合并源目录，可重复")
     parser.add_argument("--suffix")
-    parser.add_argument("--slot", action="append", help="只读输出槽位，例如 MAIN 或 PT03，可重复")
+    parser.add_argument("--slot", action="append", help="输出位置，例如 MAIN 或 PT03，可重复指定。清算默认全部位置")
     if folder_opener is not None:
         opening = parser.add_mutually_exclusive_group()
         opening.add_argument("--resume", action="store_true", help="open 继续同一目录上次的排图，保留空位")
@@ -375,12 +375,12 @@ def run_liquidation(parser, args):
         legacy.require_frozen_preview_arguments(parser, args)
         require(args.preview_id, 'liquidation-run 需要 --preview-id 指定已核对的清算图包预览')
         return legacy.print_execution_result(liquidation.run(args.workspace, args.preview_id), args.command)
-    legacy.require_only_arguments(parser, args, {'product', 'asin', 'template', 'output_root', 'confirm_asins'},
+    legacy.require_only_arguments(parser, args, {'product', 'asin', 'template', 'output_root', 'confirm_asins', 'slot'},
                                   'liquidation-preview 不支持这些选项：')
     require(args.product is not None or args.asin is not None, '请指定 --product 或 --asin')
     require(not args.confirm_asins or args.asin, '--confirm-asins 只适用于 --asin')
     mode, values = ('product', args.product) if args.product is not None else ('asin', args.asin)
-    result = liquidation.preview(args.workspace, mode=mode, values='\n'.join(values),
+    result = liquidation.preview(args.workspace, mode=mode, values='\n'.join(values), slots=args.slot,
                                  template=args.template, output_root=args.output_root, confirm_asins=args.confirm_asins)
     legacy.print_execution_result(result, args.command)
     return 0 if result['preview_id'] else 2

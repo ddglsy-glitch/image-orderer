@@ -29,6 +29,7 @@ window.desktopDraft = (() => {
   }
 
   return {
+    settled() { return pending; },
     last(browserKey) {
       if (Object.hasOwn(BOOT, 'lastSession')) return BOOT.lastSession;
       try { return localStorage.getItem(browserKey); } catch { return null; }

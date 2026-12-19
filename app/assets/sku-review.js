@@ -1,6 +1,7 @@
 (() => {
   const dialog = $('sku-review-dialog');
   const confirm = $('sku-review-ok');
+  dialog.addEventListener('input', () => { dialog.dataset.edited = 'true'; });
   let staged = null;
 
   function element(tag, text) {
@@ -148,6 +149,7 @@
       data.resume_task ? '预览补生成' : '预览已确认部分';
     confirm.disabled = false;
     $('sku-back').disabled = false;
+    delete dialog.dataset.edited;
     dialog.showModal();
     dialog.scrollTop = 0;
     return new Promise(resolve => {

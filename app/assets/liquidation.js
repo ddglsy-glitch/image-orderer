@@ -16,6 +16,42 @@
   let reviewedValues;
   let nativeReply;
 
+  const slotBoxes = Array.from({length:9}, (_, index) => {
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = M.slot(index + 1);
+    const label = document.createElement('label');
+    label.title = box.value;
+    label.append(box, slotName(box.value));
+    $('liquidation-slots').append(label);
+    return box;
+  });
+
+  function slotName(value) {
+    return value === 'MAIN' ? '主图' : '附图' + Number(value.slice(2));
+  }
+
+  function slotSummary(slots) {
+    if (slots.length === slotBoxes.length) return '全部 9 个位置（主图及附图1至8）';
+    return slots.map(value => slotName(value) + '（' + value + '）').join('、');
+  }
+
+  function selectedSlots() {
+    return slotBoxes.filter(box => box.checked).map(box => box.value);
+  }
+
+  function selectSlots(preset) {
+    for (const box of slotBoxes) {
+      box.checked = preset === 'all' || preset === (box.value === 'MAIN' ? 'main' : 'aux');
+    }
+    updateControls();
+  }
+
+  for (const preset of ['all', 'main', 'aux', 'none']) {
+    $('liquidation-slots-' + preset).onclick = () => selectSlots(preset);
+  }
+  $('liquidation-slots').onchange = updateControls;
+
   function showError(message = '') {
     const box = $('liquidation-error');
     box.textContent = message;
@@ -38,11 +74,13 @@
     $('liquidation-remaining').hidden = !result || !excluded.length;
     for (const button of $('liquidation-problems').querySelectorAll('button')) button.disabled = working;
     $('liquidation-remaining').disabled = working;
-    for (const id of ['close', 'back', 'open', 'select-template', 'choose-output', 'mode', 'input']) {
+    for (const id of ['close', 'back', 'open', 'select-template', 'choose-output', 'mode', 'input', 'slot-field']) {
       $('liquidation-' + id).disabled = working;
     }
+    const count = selectedSlots().length;
+    $('liquidation-slot-count').textContent = `已选 ${count}/${slotBoxes.length}` + (count ? '' : '，请至少选择一个位置');
     $('liquidation-default-template').disabled = working || template?.is_default === true;
-    $('liquidation-preview').disabled = working || !template || !input.value.trim();
+    $('liquidation-preview').disabled = working || !template || !input.value.trim() || !count;
     $('liquidation-run').disabled = working || !plan?.preview_id;
   }
 
@@ -146,9 +184,10 @@
     const duplicate = next.duplicate_count ? `，输入去重 ${next.duplicate_count} 项` : '';
     const end = count > 0 ? `，${next.image_count} 张图片（${next.zip_count} 个 ZIP）` : '';
     const matched = next.mode === 'product' && next.problems.length ? '已齐款号共' : '识别到';
-    $('liquidation-review-hint').textContent = '本批所有主图和附图均使用上方图片。' +
+    $('liquidation-review-hint').textContent = '本批所选位置均使用上方图片。' +
       (next.mode === 'asin' ? parentReminder : '');
-    $('liquidation-review-summary').textContent = `${matched} ${count} 个 ASIN${roles}${end}${duplicate}。` + exclusionNote();
+    $('liquidation-review-summary').textContent = `${matched} ${count} 个 ASIN${roles}${end}${duplicate}。` +
+      '\n生成位置　' + slotSummary(next.slots) + exclusionNote();
     $('liquidation-review-output').textContent = '输出目录 ' + next.output_root;
     showProblems(next);
     const groups = $('liquidation-groups');
@@ -177,7 +216,8 @@
 
   function displayResult(result) {
     $('liquidation-result-summary').textContent =
-      `已为 ${result.asin_count} 个 ASIN 生成 ${result.image_count} 张图片，共 ${result.zip_count} 个 ZIP。` + exclusionNote();
+      `已为 ${result.asin_count} 个 ASIN 生成 ${result.image_count} 张图片，共 ${result.zip_count} 个 ZIP。` +
+      '\n生成位置　' + slotSummary(plan.slots) + exclusionNote();
     $('liquidation-result-path').textContent = result.output_dir;
     const archives = $('liquidation-archives');
     archives.replaceChildren();
@@ -200,7 +240,7 @@
     showTemplate(null);
     showOutput(S.output_root);
     updateInputHint();
-    updateControls();
+    selectSlots('all');
     dialog.showModal();
     await operate('正在读取默认纯白图和输出设置…', async () => {
       const [picture, settings] = await Promise.allSettled([loadTemplate(), api('/api/settings')]);
@@ -242,10 +282,16 @@
     if (await chooseOutput()) showOutput(S.output_root);
   });
   async function loadReview(values, skipped, confirmAsins = false) {
+    const slots = selectedSlots();
+    if (!slots.length) throw Error('请至少选择一个清算位置。');
     const next = await api('/api/liquidation/preview', {
-      mode:mode(), values, output_root:outputRoot, confirm_asins:confirmAsins,
+      mode:mode(), values, slots, output_root:outputRoot, confirm_asins:confirmAsins,
       template:template.is_default ? undefined : template.path,
     });
+    if (!Array.isArray(next.slots) || next.slots.length !== slots.length ||
+        next.slots.some((value, i) => value !== slots[i])) {
+      throw Error('后台返回的位置与选择不一致，请重启图序后重新预览。');
+    }
     reviewedValues = values;
     excluded = skipped;
     displayReview(next);

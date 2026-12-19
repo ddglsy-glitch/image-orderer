@@ -305,6 +305,7 @@ def sku_review_scenarios(folder):
 
 def liquidation_scenarios(custom):
     show_default = """$('liquidation-dialog').open && $('liquidation-status').hidden &&
+        $('liquidation-slots').querySelectorAll('input:checked').length===9 &&
         $('liquidation-mode').querySelector('[value="asin"]').checked &&
         $('liquidation-input-tip').textContent.includes('父 ASIN') &&
         $('liquidation-template-name').textContent==='默认纯白图' &&
@@ -348,10 +349,19 @@ def liquidation_scenarios(custom):
          "advance": "$('liquidation-default-template').click()", "done": show_default},
         {"label": "WEBVIEW_LIQUIDATION_CUSTOM_ASIN_ZIP", "paths": [str(custom)],
          "drop_target": "liquidation-template", "before": show_default, "after": show_custom,
-         "advance": """$('liquidation-mode').querySelector('[value="asin"]').click();"""
+         "advance": """$('liquidation-mode').querySelector('[value="asin"]').click();
+             $('liquidation-slots-none').click();
+             for (const slot of ['PT06','PT03']) $('liquidation-slots').querySelector('[value='+slot+']').click();"""
                     + enter("B000000001 \t b000000002"),
-         "done": """!$('liquidation-run').disabled && $('liquidation-review-summary').textContent.includes('18 张图片') &&
+         "done": """!$('liquidation-run').disabled && $('liquidation-review-summary').textContent.includes('4 张图片') &&
+             $('liquidation-review-summary').textContent.includes('PT03') &&
+             $('liquidation-review-summary').textContent.includes('PT06') &&
              $('liquidation-groups').textContent.includes('B000000002')""",
+         "next": "$('liquidation-back').click()"},
+        {"label": "WEBVIEW_LIQUIDATION_RETAIN_SELECTED", "paths": [],
+         "before": "!$('liquidation-setup').hidden", "after": "$('liquidation-slots').querySelectorAll('input:checked').length===2",
+         "advance": "$('liquidation-preview').click()",
+         "done": "!$('liquidation-run').disabled && $('liquidation-review-summary').textContent.includes('4 张图片')",
          "next": "$('liquidation-run').click()"},
         {"label": "WEBVIEW_LIQUIDATION_ARCHIVES_AND_RESET", "paths": [],
          "before": "!$('liquidation-result').hidden", "after": "$('liquidation-archives').children.length===1",
@@ -387,6 +397,14 @@ def native_probe(project, work, origin, token, scenarios):
     print(log.rstrip(), flush=True)
     check(result == 0 and log.count(" PASS") == len(scenarios), "Native Shell probe did not finish all scenarios")
     check(windows.is_dir() and not any(windows.glob("*.lock")), "The deep-path window registration was not released")
+    # This second window uses the real desktop registry of the isolated service.
+    windows = project / ".local/runtime/desktop-windows" / hashlib.sha256(token.encode("ascii")).hexdigest()
+    scenario.write_text("[]", encoding="utf-8")
+    result = run_isolated([str(executable), f"http://{origin}/?key={token}", str(work / "exit-profile"),
+                           str(scenario), "exit", str(output), str(windows)], bin_dir)
+    log = output.read_text(encoding="utf-8-sig") if output.exists() else ""
+    print(log.rstrip(), flush=True)
+    check(result == 0 and "WEBVIEW_EXIT_BUTTON PASS" in log, "Exit did not close the registered desktop window")
 
 
 def verify_zip(task, expected, output):
@@ -433,6 +451,12 @@ def run_workflow(project):
         check(json.loads(runtime.read_text(encoding="utf-8")) == server, "Repeated launcher should reuse its own service")
         native_probe(project, work, origin, server["token"],
                      drop_scenarios(original, extra, report) + sku_review_scenarios(special) + liquidation_scenarios(custom))
+        for _ in range(50):
+            if not runtime.exists():
+                break
+            time.sleep(.1)
+        check(not runtime.exists(), "Last registered window left the desktop backend running")
+        print("PASS last registered window stopped its local backend")
     except Exception:
         service_log = runtime.with_name("server.log")
         if service_log.exists():
@@ -441,13 +465,14 @@ def run_workflow(project):
         raise
     finally:
         try:
-            connection.request("POST", "/api/exit", body=b"{}", headers={
-                "Origin": "http://" + origin, "Content-Type": "application/json",
-                "X-Glassbox-Token": server["token"],
-            })
-            response = connection.getresponse()
-            response.read()
-            check(response.status == 200, "Could not stop the synthetic workspace's service")
+            if runtime.exists():
+                connection.request("POST", "/api/exit", body=b"{}", headers={
+                    "Origin": "http://" + origin, "Content-Type": "application/json",
+                    "X-Glassbox-Token": server["token"],
+                })
+                response = connection.getresponse()
+                response.read()
+                check(response.status == 200, "Could not stop the synthetic workspace's service")
         finally:
             connection.close()
         for _ in range(40):
@@ -455,6 +480,13 @@ def run_workflow(project):
                 break
             time.sleep(0.1)
         check(not runtime.exists(), "Synthetic workspace's service did not stop")
+        # The service unregisters before Python releases the redirected log.
+        for _ in range(40):
+            try:
+                runtime.with_name("server.log").unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(.1)
 
     liquidation_files = list(output.glob("清算图包-*/*.zip"))
     check(len(liquidation_files) == 2, "The desktop should publish two distinct liquidation ZIPs")
@@ -463,12 +495,12 @@ def run_workflow(project):
         with zipfile.ZipFile(path) as archive:
             by_count[len(archive.namelist())] = path
     slots = ["MAIN", *(f"PT{number:02d}" for number in range(1, 9))]
-    for asins, template in [
-        (["B012345688", "B012345678", "B087654321", "B012345679", "B012345670"], default),
-        (["B000000001", "B000000002"], custom),
+    for asins, template, selected_slots in [
+        (["B012345688", "B012345678", "B087654321", "B012345679", "B012345670"], default, slots),
+        (["B000000001", "B000000002"], custom, ["PT03", "PT06"]),
     ]:
         expected_liquidation = {
-            f"{asin}.{slot}{template.suffix}": sha256(template) for asin in asins for slot in slots
+            f"{asin}.{slot}{template.suffix}": sha256(template) for asin in asins for slot in selected_slots
         }
         size = len(expected_liquidation)
         check(size in by_count, f"Missing liquidation ZIP with {size} images")

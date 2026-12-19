@@ -158,6 +158,10 @@ class LocalServer(ThreadingHTTPServer):
             with self.pipeline.guard:
                 self.active_requests -= 1
 
+    def has_active_work(self):
+        # Read under pipeline.guard so no new write can race a shutdown decision.
+        return bool(self.active_requests or self.sessions.busy or self.pipeline.reviewed_pack_jobs)
+
     def other_desktop_window_open(self, current_window):
         if self.desktop_windows is None:
             return False
@@ -580,8 +584,7 @@ class Handler(BaseHTTPRequestHandler):
                     with self.server.desktop_exit_guard or nullcontext():
                         require(not self.server.other_desktop_window_open(data.get("window_id")),
                                 "还有其他图序窗口在使用后台。可从标题栏关闭当前窗口，或关闭其他窗口后再退出后台。")
-                        require(not self.server.active_requests and not self.server.sessions.busy and not self.server.pipeline.reviewed_pack_jobs,
-                                busy_message)
+                        require(not self.server.has_active_work(), busy_message)
                         self.send_data({"status": "stopping"})
                         self.server.stopping = True
                 finally:

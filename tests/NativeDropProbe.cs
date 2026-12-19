@@ -131,6 +131,20 @@ internal static class NativeDropProbe
                     for (int n = 0; view.CoreWebView2 == null && n < 130; n++) await Task.Delay(100);
                     var core = view.CoreWebView2;
                     if (core == null) throw new TimeoutException("The private WebView did not start");
+                    if (args[3] == "exit")
+                    {
+                        await Wait(core, "typeof mayReceiveDrop==='function' && mayReceiveDrop() && !!window.GLASSBOX_WINDOW_ID");
+                        var started = DateTime.UtcNow;
+                        form.FormClosed += (sender, evt) => {
+                            if ((DateTime.UtcNow - started).TotalMilliseconds >= 300)
+                            {
+                                Console.WriteLine("WEBVIEW_EXIT_BUTTON PASS");
+                                result = 0;
+                            }
+                        };
+                        await core.ExecuteScriptAsync("busy(true);setTimeout(()=>busy(false),400);$('exit-button').click()");
+                        return;
+                    }
                     IOleWebView target = null;
                     if (args[3] == "ole")
                     {
@@ -177,12 +191,17 @@ internal static class NativeDropProbe
                         }
                         Console.WriteLine(args[3] + " " + (string)c["label"] + " PASS");
                     }
+                    await Wait(view.CoreWebView2, "typeof mayReceiveDrop==='function' && mayReceiveDrop()");
+                    await view.CoreWebView2.ExecuteScriptAsync("$('help-dialog').showModal()");
                     result = 0;
                 }
-                catch (Exception ex) { Console.Error.WriteLine(ex.ToString()); }
+                catch (Exception ex) {
+                    Console.Error.WriteLine(ex.ToString());
+                    if (args[3] == "exit") form.Close();
+                }
                 finally {
                     if (composition != null) composition.Close();
-                    form.Close();
+                    if (args[3] != "exit") form.Close();
                 }
             };
             Application.Run(form);

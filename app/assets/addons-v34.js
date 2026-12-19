@@ -771,6 +771,7 @@ function beginNativeCloseSave(message = '正在保存当前排图…') {
     S.working = true;
     render();
     await flush();
+    await window.desktopDraft?.settled?.();
   }).then(
     () => ({saved:true}),
     error => ({error}),
@@ -803,7 +804,57 @@ function cancelNativeClose(request) {
   attempt.cancel({canceled:true});
   const dialog = $('draft-discard-dialog');
   if (attempt.choosing && dialog?.open) dialog.close();
+  if (attempt.waiting && $('exit-wait-dialog').open) $('exit-wait-dialog').close();
   releaseNativeCloseControls();
+}
+
+function readingReport() {
+  return (typeof reportReading !== 'undefined' && reportReading !== null) ||
+    (typeof reportApplying !== 'undefined' && reportApplying);
+}
+
+function operationBeforeClose() {
+  if ($('sku-review-dialog').open) return $('sku-review-ok').disabled;
+  return (S.batchWorking && !canLeaveFailedSync()) || nativeDrop.busy || !$('busy').hidden ||
+    ($('liquidation-dialog').open && !$('liquidation-status').hidden) ||
+    readingReport();
+}
+
+async function waitForOperationBeforeClose(attempt, bridge) {
+  const dialog = $('exit-wait-dialog');
+  const alertBefore = S.alertRevision;
+  const report = readingReport();
+  const liquidating = $('liquidation-dialog').open;
+  const working = S.batchWorking;
+  attempt.waiting = true;
+  bridge.postMessage({kind:'glassbox-close-choice', request_id:attempt.id});
+  dialog.showModal();
+  try {
+    while (dialog.open && operationBeforeClose())
+      await new Promise(resolve => setTimeout(resolve, 150));
+    if (!dialog.open || nativeCloseRequest !== attempt) return false;
+    // Never hide a failed operation, or a report requiring a sheet/column choice.
+    if (S.alertRevision !== alertBefore || (report && $('report-dialog').open) ||
+        (liquidating && !$('liquidation-error').hidden) ||
+        ($('sku-review-dialog').open && !$('sku-review-error').hidden) ||
+        (working && (S.session?.batch_sync_error || S.job?.status?.endsWith('failed'))) ||
+        (working && typeof T33 !== 'undefined' && T33.prepError)) return false;
+    bridge.postMessage({kind:'glassbox-close-started', request_id:attempt.id});
+    return true;
+  } finally {
+    attempt.waiting = false;
+    if (nativeCloseRequest === attempt && dialog.open) dialog.close();
+  }
+}
+
+function unsubmittedInput() {
+  if ($('sku-review-dialog').open && $('sku-review-dialog').dataset.edited)
+    return '核对窗口里还有未应用的 ASIN 调整。';
+  if ($('liquidation-dialog').open && !$('liquidation-setup').hidden && $('liquidation-input').value.trim())
+    return '已输入的清算款号或 ASIN 尚未生成图包。';
+  const product = $('sku-input').value?.trim();
+  if (S.session && product && product !== S.session.product) return '输入的新款号还没有确认。';
+  return '';
 }
 
 async function confirmNativePageClose(attempt, bridge, canceled, message, labels) {
@@ -831,9 +882,15 @@ async function requestNativeClose(request, bridge) {
         {title:'退出本机服务尚未确认', stay:'继续等待', leave:'关闭窗口'});
       return;
     }
-    if (serviceExitState === 'pending' || (!nativeCloseSave && !mayLeaveSession())) {
-      notice('请完成或关闭当前操作后，再关闭图序窗口。', true);
-      return;
+    if (serviceExitState === 'pending' || $('draft-discard-dialog').open) return;
+    if (!nativeCloseSave && operationBeforeClose() && !await waitForOperationBeforeClose(attempt, bridge)) return;
+    const unsaved = unsubmittedInput();
+    if (unsaved) {
+      const discard = await confirmNativePageClose(attempt, bridge, canceled,
+        unsaved + '退出会放弃这部分输入，已排好的图片仍会保存。',
+        {title:'还有未提交的内容', stay:'返回继续', leave:'放弃输入并退出'});
+      if (!discard || nativeCloseRequest !== attempt) return;
+      bridge.postMessage({kind:'glassbox-close-started', request_id:request});
     }
     const outcome = await waitForCloseSave(beginNativeCloseSave(), canceled);
     if (outcome.canceled || nativeCloseRequest !== attempt) return;
@@ -922,6 +979,10 @@ $('draft-backup').onclick = guarded(() => {
 });
 
 $('exit-button').onclick = guarded(async () => {
+  if (window.chrome?.webview && window.GLASSBOX_WINDOW_ID) {
+    window.chrome.webview.postMessage({kind:'glassbox-exit-requested'});
+    return;
+  }
   if (!mayLeaveSession()) return;
   serviceExitState = 'pending';
   let timer;

@@ -26,7 +26,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from image_zip import InputError
 from launch_support import (PROCESS_CREATION_FIELD, OutdatedService, WindowAdmissionError, ensure_service, read_runtime,
-                            registered_process_exited,
+                            registered_process_exited, reserve_desktop_window,
                             runtime_process_fields, service_request, source_fingerprint, verify_window_admission,
                             windows_process_state)
 from launch_v34 import launch
@@ -89,6 +89,54 @@ class DesktopLaunchTests(unittest.TestCase):
 
         self.addCleanup(close_backend)
         return server, info
+
+    def load_home(self, info):
+        with closing(HTTPConnection('127.0.0.1', info['port'], timeout=3)) as connection:
+            connection.request('GET', '/?key=' + info['token'])
+            response = connection.getresponse()
+            response.read()
+            self.assertEqual(response.status, 200)
+
+    def test_headless_service_does_not_exit_after_home_request(self):
+        server, info = self.existing_backend()
+        self.assertTrue(verify_window_admission(info))
+        self.load_home(info)
+        self.assertIsNone(server.next_desktop_check)
+        self.assertEqual(service_request(info, 'GET', '/api/health')[0], 200)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows native window registration uses file sharing')
+    def test_window_closed_before_webview_loaded_stops_service(self):
+        server, info = self.existing_backend()
+        with reserve_desktop_window(server.desktop_windows):
+            self.assertTrue(verify_window_admission(info))
+        self.wait_for_desktop_shutdown()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows native window registration uses file sharing')
+    def test_last_registered_window_stops_service_after_active_work_only(self):
+        server, info = self.existing_backend()
+        with server.shutdown_protected_request():
+            with reserve_desktop_window(server.desktop_windows):
+                self.load_home(info)
+                self.assertIsNotNone(server.next_desktop_check)
+            time.sleep(.6)
+            self.assertEqual(service_request(info, 'GET', '/api/health')[0], 200)
+        self.wait_for_desktop_shutdown()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows native window registration uses file sharing')
+    def test_closing_second_then_last_window_stops_desktop_service(self):
+        server, info = self.existing_backend()
+        with reserve_desktop_window(server.desktop_windows):
+            with reserve_desktop_window(server.desktop_windows):
+                self.load_home(info)
+            time.sleep(.6)
+            self.assertEqual(service_request(info, 'GET', '/api/health')[0], 200)
+        self.wait_for_desktop_shutdown()
+
+    def wait_for_desktop_shutdown(self):
+        deadline = time.monotonic() + 4
+        while self.runtime.exists() and time.monotonic() < deadline:
+            time.sleep(.025)
+        self.assertFalse(self.runtime.exists(), 'last window left an idle desktop service running')
 
     @unittest.skipUnless(os.name == 'nt', 'Windows installer runtime registry check')
     def test_setup_distinguishes_missing_and_outdated_webview_runtime(self):

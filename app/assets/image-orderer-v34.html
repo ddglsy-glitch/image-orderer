@@ -105,11 +105,16 @@
 <dialog id="drop-dialog"><h2 id="drop-title"></h2><p id="drop-summary" class="plain-summary"></p><div id="drop-conflicts"></div>
 <div class="actions"><button data-close>取消</button><button id="drop-new" hidden>重新按文件名排</button><button id="drop-resume" class="primary" hidden>继续上次排图</button><button id="drop-open-folder" hidden>保存当前款，打开新款</button><button id="drop-apply" class="primary" hidden>确认补图</button></div></dialog>
 <div id="notice" class="notice" hidden role="status" aria-live="polite"></div><div id="busy" class="busy" hidden><p id="busy-text">正在处理…</p><small>全部在本机完成，不访问卖家后台</small></div>
+<dialog id="exit-wait-dialog" aria-labelledby="exit-wait-title">
+  <h2 id="exit-wait-title">当前操作完成后将自动退出</h2>
+  <p>正在处理的文件会继续完成。取消退出不会中断任务。</p>
+  <div class="actions"><button data-close autofocus>取消退出</button></div>
+</dialog>
 <dialog id="draft-discard-dialog"><h2>放弃尚未保存的排图？</h2><p>继续会放弃这个窗口里的修改。你也可以返回当前画面，下载排图查看备份。</p><div class="actions"><button data-close autofocus>保留当前排图</button><button id="draft-discard-confirm">放弃并继续</button></div></dialog>
 <dialog id="preview-dialog" class="wide-dialog"><h2 id="preview-title">检查后再执行</h2><p id="preview-root" class="path"></p><p id="preview-summary" class="plain-summary"></p><div id="preview-rows" class="review-groups"></div><div class="actions"><button data-close>返回调整</button><button id="export-confirmed">导出给 Codex</button><button id="execute" class="primary">确认执行</button></div></dialog>
 <dialog id="color-dialog"><h2>搜索或添加颜色</h2><div class="actions"><input id="color-search" type="text" placeholder="搜索英文 / 中文，或输入新名称" style="flex:1"><button id="use-color" class="primary">使用这个名称</button></div><div id="color-library" class="library"></div><div class="actions"><button data-close>关闭</button></div></dialog>
 <dialog id="zoom-dialog"><h3 id="zoom-name"></h3><img id="zoom-image" class="zoom-image" alt="放大预览"><div class="actions"><button data-close>关闭</button></div></dialog>
-<dialog id="help-dialog"><h2>图序 3.6.0 使用方式</h2><div style="line-height:2">顶部“清算图包”可按款号为父体和所有子体生成白图，也可直接输入 ASIN。默认使用纯白图，可更换图片，预览确认后生成每个 ASIN 的主图和全部 8 张附图。<br>合并素材：顶部“文件夹准备”默认复制合并多个目录，自动避让重名；也可切换快捷加后缀，预览后改名并保留撤销。<br>只要几个位置，点底部“按位置生成”。默认选主图并沿用主界面指定的颜色，也可另外选择。只生成成品，原图与排图不动。<br>① 把商品文件夹拖到首页开工，也可点顶部“原图与输出路径”粘贴目录。继续上次排图保留原槽位和空格，重新按文件名排会按相对路径连续填格，有变化时先核对差异再确认。排图时再拖文件夹或图片会补进当前款，原有位置保留。点款号旁的“结束本次”就能保存草稿并回首页换款。<br>② 可处理全部颜色，或勾选指定颜色。未选颜色保持原样。每色九格，默认插入顺移，满格时末尾图片退到额外区，也可切换交换。点“批量与改名”可批量指定位置或替换文件名。<br>图片可直接拖到左侧颜色：保留中间空位，接在最后已占槽位之后；末尾已到PT08时放入该色额外区。同色放回不变，支持撤销。<br>③ 首次选择输出目录，以后自动记住。点“更改”可切换目录。<br>④ 可直接生成 ZIP，或先生成 ASIN 图片，检查后再打包，也可自行打包。<br>⑤ 选择完整商品报告可自动导入，已有任务可查看差异后切换。出图时可核对特殊 SKU，或点“调整 ASIN”批量补录。<br>⑥ 普通“整理并生成”预览确认后才整理原图，未选图保留原名放入备用目录。命名撤销不删除成品。<br>只处理本地文件，由你手动上传。</div><div class="actions"><button data-close>知道了</button></div></dialog>
+<dialog id="help-dialog"><h2>图序 3.6.0 使用方式</h2><div style="line-height:2">顶部“清算图包”可按款号为父体和所有子体生成白图，也可直接输入 ASIN。默认使用纯白图，可更换图片，默认生成每个 ASIN 的主图和全部 8 张附图，也可在“生成位置”只选需要的位置。<br>合并素材：顶部“文件夹准备”默认复制合并多个目录，自动避让重名；也可切换快捷加后缀，预览后改名并保留撤销。<br>只要几个位置，点底部“按位置生成”。默认选主图并沿用主界面指定的颜色，也可另外选择。只生成成品，原图与排图不动。<br>① 把商品文件夹拖到首页开工，也可点顶部“原图与输出路径”粘贴目录。继续上次排图保留原槽位和空格，重新按文件名排会按相对路径连续填格，有变化时先核对差异再确认。排图时再拖文件夹或图片会补进当前款，原有位置保留。点款号旁的“结束本次”就能保存草稿并回首页换款。<br>② 可处理全部颜色，或勾选指定颜色。未选颜色保持原样。每色九格，默认插入顺移，满格时末尾图片退到额外区，也可切换交换。点“批量与改名”可批量指定位置或替换文件名。<br>图片可直接拖到左侧颜色：保留中间空位，接在最后已占槽位之后；末尾已到PT08时放入该色额外区。同色放回不变，支持撤销。<br>③ 首次选择输出目录，以后自动记住。点“更改”可切换目录。<br>④ 可直接生成 ZIP，或先生成 ASIN 图片，检查后再打包，也可自行打包。<br>⑤ 选择完整商品报告可自动导入，已有任务可查看差异后切换。出图时可核对特殊 SKU，或点“调整 ASIN”批量补录。<br>⑥ 普通“整理并生成”预览确认后才整理原图，未选图保留原名放入备用目录。命名撤销不删除成品。<br>点击右上角 × 或“退出”会保存当前排图，若有任务正在执行会等完成后退出。<br>只处理本地文件，由你手动上传。</div><div class="actions"><button data-close>知道了</button></div></dialog>
 <dialog id="report-dialog"><h2>更新店铺商品报告</h2><p class="muted">选择完整商品报告后自动识别并启用。多工作表或字段不明确时，请核对后启用。</p><div class="actions"><input id="report-path" type="text" style="flex:1" placeholder="报告完整路径（TXT/CSV/TSV/XLSX）"><button id="report-select">选择文件</button></div><details id="report-options"><summary>工作表与字段</summary><div class="actions"><label>工作表 <select id="report-sheet"><option value="">首个工作表 / 文本报告</option></select></label><label>SKU 列 <select id="report-sku"><option value="">自动识别</option></select></label><label>子 ASIN 列 <select id="report-asin"><option value="">自动识别</option></select></label></div></details><p id="report-summary" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:45vh;overflow:auto;margin-top:16px"></p><div class="actions"><button data-close>关闭</button><button id="report-preview">识别并预览</button><button id="report-apply" class="primary" disabled>确认启用报告</button></div></dialog>
 <dialog id="switch-dialog"><h2>切换本任务的商品数据</h2><p id="switch-summary" style="white-space:pre-line"></p><div class="actions"><button data-close>取消</button><button id="switch-apply" class="primary">确认切换，重新预览</button></div></dialog>
 <dialog id="pack-dialog"><h2>检查本批 ASIN 图片再打包</h2><p id="pack-path" class="path"></p><p id="pack-summary" style="white-space:pre-line;margin-top:15px"></p><div class="actions"><button data-close>取消</button><button id="pack-apply" class="primary">确认按当前图片生成 ZIP</button></div></dialog>
@@ -168,9 +173,20 @@
       <label><input type="radio" name="liquidation-mode" value="product"> 按款号清算</label>
     </fieldset>
     <label id="liquidation-input-label" class="liquidation-label" for="liquidation-input">ASIN</label>
-    <textarea id="liquidation-input" rows="4" autocomplete="off" spellcheck="false"
+    <textarea id="liquidation-input" rows="3" autocomplete="off" spellcheck="false"
               aria-describedby="liquidation-input-tip"></textarea>
     <small id="liquidation-input-tip"></small>
+    <fieldset id="liquidation-slot-field" aria-labelledby="liquidation-slot-title">
+      <div class="actions">
+        <b id="liquidation-slot-title">生成位置</b>
+        <small id="liquidation-slot-count" role="status"></small>
+        <button id="liquidation-slots-all" type="button">全部位置</button>
+        <button id="liquidation-slots-main" type="button">仅主图</button>
+        <button id="liquidation-slots-aux" type="button">仅附图</button>
+        <button id="liquidation-slots-none" type="button">清空</button>
+      </div>
+      <div id="liquidation-slots"></div>
+    </fieldset>
     <div class="liquidation-output">
       <div><b>输出目录</b><p id="liquidation-output-root" class="path"></p></div>
       <button id="liquidation-choose-output" type="button">更改</button>

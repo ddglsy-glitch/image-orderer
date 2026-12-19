@@ -1,4 +1,4 @@
-"""Build a complete set of ASIN images from one local replacement image."""
+"""Build the chosen ASIN image positions from one local replacement image."""
 
 from collections import Counter
 from contextlib import ExitStack, contextmanager
@@ -23,7 +23,7 @@ from path_identity import local_input_path
 from picture_move import open_stable_reader
 from project_paths import LOCAL_DIRECTORY, PROJECT_ROOT
 from rename_files import create_owned_json, durable_json
-from session_v3 import existing_directory, slot
+from session_v3 import existing_directory, position, slot
 from task_journal import file_claim
 
 
@@ -32,7 +32,7 @@ BUNDLED_TEMPLATE = PROJECT_ROOT / 'app' / 'assets' / 'liquidation-white-1244x161
 SLOTS = tuple(slot(position) for position in range(1, 10))
 ASIN_PATTERN = re.compile(r'[A-Z0-9]{10}', re.ASCII)
 TITLE = '清算图包'
-PREVIEW_VERSION = 2
+PREVIEW_VERSION = 3
 
 
 def _template_snapshot(path):
@@ -249,6 +249,13 @@ def _selection(workspace, mode, values, *, confirm_asins=False):
     return list(groups.values()), problems, len(requested), duplicates, report
 
 
+def _selected_slots(values):
+    require(isinstance(values, list) and values, '请选择至少一个清算位置')
+    numbers = [position(value) for value in values]
+    require(len(set(numbers)) == len(numbers), '清算位置重复，请核对')
+    return [slot(number) for number in sorted(numbers)]
+
+
 def _entries(plan):
     source = Path(plan['template']['path'])
     evidence = {key: plan['template_receipt'][key] for key in ('file_id', 'size', 'sha256')}
@@ -256,7 +263,7 @@ def _entries(plan):
     return [
         {**evidence, 'source': source.name, 'target': f'{asin}.{position}{source.suffix.lower()}'}
         for asin in asins
-        for position in SLOTS
+        for position in plan['slots']
     ]
 
 
@@ -301,8 +308,13 @@ def _hold_report(workspace, report):
         yield
 
 
-def preview(workspace, *, mode, values, template=None, output_root=None, confirm_asins=False):
+def _preview_checksum(plan):
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def preview(workspace, *, mode, values, template=None, output_root=None, confirm_asins=False, slots=None):
     workspace = local_input_path(workspace)
+    selected = list(SLOTS) if slots is None else _selected_slots(slots)
     public_template, template_receipt = _template_snapshot(template)
     groups, problems, input_count, duplicate_count, report = _selection(workspace, mode, values, confirm_asins=confirm_asins)
     output = _output_root(workspace, output_root)
@@ -311,12 +323,12 @@ def preview(workspace, *, mode, values, template=None, output_root=None, confirm
         'template_receipt': template_receipt, 'report': report, 'groups': groups,
         'output_root': str(output), 'output_root_id': preview_output_id(output),
         'problems': problems, 'input_count': input_count, 'duplicate_count': duplicate_count,
-        'slots': list(SLOTS),
+        'slots': selected,
     }
     entries = _entries(plan)
     batches = archive_stage.split_entries(entries)
     plan.update(
-        preview_id=None, asin_count=len(entries) // len(SLOTS), image_count=len(entries), zip_count=len(batches),
+        preview_id=None, asin_count=len(entries) // len(selected), image_count=len(entries), zip_count=len(batches),
     )
     if entries and not problems:
         preview_id = uuid.uuid4().hex
@@ -325,7 +337,7 @@ def preview(workspace, *, mode, values, template=None, output_root=None, confirm
         records = _record_folder(workspace, preview_id)
         with _hold_report(workspace, report):
             records.mkdir(parents=True)
-            create_owned_json(records / 'preview.json', plan)
+            create_owned_json(records / 'preview.json', {**plan, 'checksum': _preview_checksum(plan)})
     return {key: value for key, value in plan.items()
             if key not in {'format_version', 'template_receipt', 'report', 'output_root_id', 'delivery_name'}}
 
@@ -334,7 +346,15 @@ def _load_plan(records, preview_id):
     path = archive_stage.output_entry(records / 'preview.json')
     require(path.is_file(), '找不到清算预览，请重新预览')
     plan = confirmed_preview(load_json(path), preview_id)
-    require(plan.get('format_version') in (1, PREVIEW_VERSION) and not plan['problems'] and plan['groups']
+    if plan.get('format_version') == PREVIEW_VERSION:
+        checksum = plan.pop('checksum', None)
+        require(checksum == _preview_checksum(plan) and _selected_slots(plan.get('slots')) == plan['slots'],
+                '清算预览记录已变化，请重新预览')
+    else:
+        # Versions 1 and 2 always wrote all nine positions, regardless of the UI.
+        require(plan.get('format_version') in (1, 2) and plan.get('slots') == list(SLOTS),
+                '清算预览版本或位置无效，请重新预览')
+    require(not plan['problems'] and plan['groups']
             and all(ASIN_PATTERN.fullmatch(asin) for group in plan['groups'] for asin in group['asins']),
             '清算预览无效，请重新预览')
     require(re.fullmatch(r'清算图包-\d{8}-\d{6}-' + preview_id[:12], plan['delivery_name']), '清算输出目录名无效')
@@ -409,7 +429,7 @@ def _publish(workspace, plan, stage, output, receipt):
 def _completed_result(plan, output, packages):
     archives = [{'path': str(output / entry['name']), 'name': entry['name'], 'count': entry['images'],
                  'bytes': entry['bytes'], 'sha256': entry['sha256']} for entry in packages]
-    return {**{key: plan[key] for key in ('preview_id', 'asin_count', 'image_count', 'zip_count')},
+    return {**{key: plan[key] for key in ('preview_id', 'asin_count', 'image_count', 'zip_count', 'slots')},
             'status': 'packaged', 'output_dir': str(output), 'archives': archives}
 
 
@@ -431,7 +451,7 @@ def run(workspace, preview_id):
                 stage.discard()
             else:
                 if plan['mode'] == 'product':
-                    require(plan['format_version'] == PREVIEW_VERSION, '清算规则已更新，请重新预览')
+                    require(plan['format_version'] >= 2, '清算规则已更新，请重新预览')
                     require(all(len(group['asins']) > 1 and group['asins'][0] == group.get('parent_asin')
                                 for group in plan['groups']), '按款号清算预览缺少父体，请重新预览')
                 packages = _publish(workspace, plan, stage, output, receipt)

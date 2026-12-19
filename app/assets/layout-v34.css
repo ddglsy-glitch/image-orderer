@@ -305,6 +305,19 @@ dialog > .actions:last-child { position: sticky; bottom: -22px; background: whit
 .liquidation-label { font-weight: 600; }
 #liquidation-mode legend { margin-bottom: 5px; padding: 0; }
 #liquidation-input { margin: 6px 0 4px; min-height: 58px; }
+#liquidation-slot-field { margin: 14px 0; padding: 0; min-width: 0; border: 0; }
+#liquidation-slot-field .actions { margin: 0 0 6px; justify-content: flex-start; gap: 6px; }
+#liquidation-slot-count { margin-right: auto; }
+#liquidation-slot-field button { padding: 4px 9px; font-size: 12px; }
+#liquidation-slots {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(64px, 1fr)); gap: 5px;
+}
+#liquidation-slots label {
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  min-height: 30px; border-radius: 6px; font-size: 13px; white-space: nowrap; cursor: pointer;
+}
+#liquidation-slots label:has(:checked) { color: var(--green); background: #eaf3ea; }
+#liquidation-slots input { margin: 0; }
 .liquidation-output {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   margin: 14px 0 10px;
